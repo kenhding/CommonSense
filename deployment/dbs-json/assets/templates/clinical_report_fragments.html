@@ -1,0 +1,64 @@
+<!-- @fragment empty_metadata -->
+<div class="empty-note">No metadata available</div>
+<!-- @endfragment -->
+
+<!-- @fragment kv_row -->
+<div class="kv-row"><span class="kv-key">$key</span><span class="kv-val">$val</span></div>
+<!-- @endfragment -->
+
+<!-- @fragment config_pill -->
+<div class="config-pill"><span class="pill-label">$label</span><span class="pill-value">$value</span></div>
+<!-- @endfragment -->
+
+<!-- @fragment config_box -->
+<div class="readonly-config-box">
+  <div class="readonly-config-header">
+    <span class="lock-badge">[Locked] Read-Only Snapshot Configuration</span>
+    <span class="readonly-hint">Exact parameters, filters &amp; weights active at export</span>
+  </div>
+  <div class="config-pills-grid">$pills</div>
+</div>
+<!-- @endfragment -->
+
+<!-- @fragment chart_subtitle -->
+<h4 class="chart-subtitle">$subtitle</h4>
+<!-- @endfragment -->
+
+<!-- @fragment chart_card -->
+<div class="chart-card">$subtitle_block$chart_div</div>
+<!-- @endfragment -->
+
+<!-- @fragment chart_error -->
+<div class="chart-card">Unable to serialize figure: $error</div>
+<!-- @endfragment -->
+
+<!-- @fragment empty_charts -->
+<div class="empty-note">No chart rendered for current selection.</div>
+<!-- @endfragment -->
+
+<!-- @fragment modality_section -->
+<section class="modality-section">
+  <div class="section-title-bar">
+    <h2>$section_name</h2>
+  </div>
+  $badges_block
+  <div class="charts-stack">
+    $charts_block
+  </div>
+</section>
+<!-- @endfragment -->
+
+<!-- @fragment empty_sections -->
+<div class="meta-card">No active visualizations selected at the time of export.</div>
+<!-- @endfragment -->
+
+<!-- @fragment notes_banner -->
+<div class="notes-banner"><strong>Clinician Snapshot Notes:</strong> $notes</div>
+<!-- @endfragment -->
+
+<!-- @fragment emr_card -->
+<details class="meta-card emr-details-card">
+  <summary class="emr-summary-title">Structured Hospital EMR / Clinical Progress Note (Click to Expand &amp; Copy)</summary>
+  <pre class="emr-pre-box">$emr_text</pre>
+</details>
+<!-- @endfragment -->

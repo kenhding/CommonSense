@@ -1,0 +1,54 @@
+name: Quality Gate & Unit Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  qa-and-test:
+    name: Lint, Pylint (Google 80-col), Typecheck, Security & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies & QA tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r docs/requirements.txt ruff pylint mypy bandit coverage "tornado>=6.4,<7"
+
+      - name: Verify Documentation Build (MkDocs Strict)
+        env:
+          NO_MKDOCS_2_WARNING: "1"
+        run: |
+          mkdocs build --strict
+
+      - name: Run Ruff, Google Pylint (80-col), Mypy, Bandit & Localization Audit
+        run: |
+          ruff check .
+          ruff format --check .
+          pylint --rcfile=.pylintrc *.py core/*.py dsp/*.py views/*.py tools/*.py
+          mypy --config-file pyproject.toml .
+          bandit -c pyproject.toml -r .
+          python tools/audit_localization.py
+          python tools/audit_rendered_language_purity.py
+
+      - name: Verify Deployment Bundle Parity (62-File Manifest)
+        run: |
+          python tools/build_deployment.py --check
+
+      - name: Run Unit & Contract Test Suite with Branch Coverage Gate
+        run: |
+          coverage run --rcfile=pyproject.toml -m unittest discover -s unit_tests -p "test_*.py"
+          coverage report --rcfile=pyproject.toml

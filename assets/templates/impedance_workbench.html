@@ -1,0 +1,58 @@
+<style>
+$mcr_css
+</style>
+
+<div id="$dom_id">
+  <div class="mcr-grid">
+    <div class="mcr-stage-card">
+      <div class="mcr-stage-hdr">
+        <span class="mcr-stage-title">$hemi_esc$target_part — $orient_hdr_esc · $lead_model_esc ($port_lbl_esc)</span>
+        <span class="mcr-stage-hint">Hover or Click Contact to Inspect</span>
+      </div>
+      <div id="${dom_id}_svg_mount"></div>
+    </div>
+
+    <div class="mcr-col-wrap">
+      <div class="mcr-inspector">
+        <div class="mcr-pill-bar">$pill_buttons_html</div>
+        <div class="mcr-insp-top">
+          <div>
+            <div class="mcr-insp-cid" id="${dom_id}_cid">Contact $d0_hemi_esc</div>
+            <div class="mcr-insp-sub" id="${dom_id}_sub">$d0_sub_esc</div>
+          </div>
+          <div class="mcr-insp-badge $d0_badge_cls" id="${dom_id}_badge">$d0_badge_esc</div>
+        </div>
+
+        <div class="mcr-kv-grid mcr-kv-grid--flush">
+          <div class="mcr-kv-box">
+            <div class="mcr-kv-k">Case–Contact Impedance<span class="mcr-qhelp" data-tip="Monopolar impedance measured between IPG Case (+) and this physical lead contact (−). Nominal Percept operating window: 250–3,000 Ω.">?</span></div>
+            <div class="mcr-kv-v" id="${dom_id}_ohm">$d0_ohm_esc</div>
+          </div>
+          <div class="mcr-kv-box">
+            <div class="mcr-kv-k">Longitudinal Δ vs. Visit 1<span class="mcr-qhelp" data-tip="Change in monopolar impedance relative to the earliest uploaded clinical visit for this contact.">?</span></div>
+            <div class="mcr-kv-v" id="${dom_id}_delta">$d0_delta_esc</div>
+          </div>
+          <div class="mcr-kv-box">
+            <div class="mcr-kv-k">Bipolar Pairs Sharing Contact<span class="mcr-qhelp" data-tip="Number and min–max range of adjacent/ring bipolar impedance pairs involving this contact in the current session.">?</span></div>
+            <div class="mcr-kv-v" id="${dom_id}_bipolar">$d0_bipolar_esc</div>
+          </div>
+          <div class="mcr-kv-box">
+            <div class="mcr-kv-k">Active Clinical Therapy<span class="mcr-qhelp" data-tip="Active stimulation cathode (Cathode − in mA) or lead return anode (Anode +) configured in the session therapy group.">?</span></div>
+            <div class="mcr-kv-v" id="${dom_id}_therapy">$d0_therapy_esc</div>
+          </div>
+        </div>
+
+        <div class="imp-gauge-section">
+          <div class="imp-gauge-hdr">
+            <span>Dorsal → Ventral Contact Profile</span>
+            <span class="imp-gauge-sub">Dashed band: 250–3,000 Ω nominal</span>
+          </div>
+          <div class="imp-gauge-list">$gauge_rows_html</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+<script>
+$script_body
+</script>

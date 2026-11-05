@@ -1,0 +1,138 @@
+<!-- @fragment script_block -->
+<script>
+$script_body
+</script>
+<!-- @endfragment -->
+
+<!-- @fragment hero_banner -->
+<div class="dbs-hero-banner"><div class="dbs-hero-logo-box">$hero_svg</div><div class="dbs-hero-title-col"><h1 class="dbs-hero-title">CommonSense</h1></div></div>
+<!-- @endfragment -->
+
+<!-- @fragment hero_subtitle -->
+<div class="dbs-hero-subtitle">$subtitle_esc</div>
+<!-- @endfragment -->
+
+<!-- @fragment sb_stack_adder_state -->
+<div class="dbs-stack-adder-state" data-dbs-stack-full="$is_full" data-dbs-add-ph="$add_ph"></div>
+<!-- @endfragment -->
+
+<!-- @fragment sb_battery_bar -->
+<div class='dbs-sb-batt-track'><div class='dbs-sb-batt-fill' style='width:$b_pct_int%;background:$b_bar_col;'></div></div><div class='dbs-sb-batt-meta'>$longevity_str</div>
+<!-- @endfragment -->
+
+<!-- @fragment imp_gauge_row -->
+<div class="mcr-contact-node imp-gauge-row$active_cls" data-contact="$cid"><span class="imp-gauge-cid">$hemi_lbl_esc</span><div class="imp-gauge-track"><div class="imp-gauge-nom-band" style="left:$nom_left_pct%;width:$nom_width_pct%;"></div><div class="imp-gauge-fill" style="width:$bar_pct%;background:$bar_hex;"></div></div><span class="imp-gauge-val">$ohm_full_esc</span></div>
+<!-- @endfragment -->
+
+<!-- @fragment imp_kpi_grid -->
+<div class='dbs-kpi-grid dbs-kpi-grid--4col'><div class='dbs-kpi-card dbs-kpi-card--$tone'><div class='dbs-kpi-hdr'><span class='dbs-kpi-title'>Lead Hardware Health</span><span class='dbs-kpi-badge dbs-kpi-badge--$tone'>Device: $fw_lbl</span></div><div class='dbs-kpi-val dbs-kpi-val--compact'>$badge_lbl</div><div class='dbs-kpi-sub'>Nominal range: 250 – 3,000 Ω</div></div><div class='dbs-kpi-card dbs-kpi-card--blue'><div class='dbs-kpi-hdr'><span class='dbs-kpi-title'>Diagnostic Pulse</span><span class='dbs-kpi-badge dbs-kpi-badge--blue'>Percept™</span></div><div class='dbs-kpi-val dbs-kpi-val--pulse'>$curr_disp_esc</div><div class='dbs-kpi-sub'>$sess_short_esc</div></div><div class='dbs-kpi-card dbs-kpi-card--$l_tone'><div class='dbs-kpi-hdr'><span class='dbs-kpi-title'>Left Lead (Monopolar)</span><span class='dbs-kpi-badge dbs-kpi-badge--$l_tone'>$l_bdg_esc</span></div><div class='dbs-kpi-val dbs-kpi-val--compact'>$l_rng_esc</div><div class='dbs-kpi-sub'>Case vs. physical contacts</div></div><div class='dbs-kpi-card dbs-kpi-card--$r_tone'><div class='dbs-kpi-hdr'><span class='dbs-kpi-title'>Right Lead (Monopolar)</span><span class='dbs-kpi-badge dbs-kpi-badge--$r_tone'>$r_bdg_esc</span></div><div class='dbs-kpi-val dbs-kpi-val--compact'>$r_rng_esc</div><div class='dbs-kpi-sub'>Case vs. physical contacts</div></div></div>
+<!-- @endfragment -->
+
+<!-- @fragment mcr_kpi_grid -->
+<div class="dbs-kpi-grid dbs-kpi-grid--mcr">
+  <div class="dbs-kpi-card dbs-kpi-card--gradient dbs-kpi-card--rose">
+    <div class="dbs-kpi-hdr">
+      <span class="dbs-kpi-title">$kpi_t1_title</span>
+      <span class="dbs-kpi-badge dbs-kpi-badge--rose">$top1_tier_lbl</span>
+    </div>
+    <div class="dbs-kpi-val">$top1_cid_lbl</div>
+    <div class="dbs-kpi-sub">$t1_rel_str</div>
+  </div>
+  <div class="dbs-kpi-card dbs-kpi-card--gradient dbs-kpi-card--amber">
+    <div class="dbs-kpi-hdr">
+      <span class="dbs-kpi-title">$kpi_t2_title</span>
+      <span class="dbs-kpi-badge dbs-kpi-badge--amber">$top2_badge_lbl</span>
+    </div>
+    <div class="dbs-kpi-val">$top2_cid_lbl</div>
+    <div class="dbs-kpi-sub">$t2_rel_str</div>
+  </div>
+  <div class="dbs-kpi-card dbs-kpi-card--gradient dbs-kpi-card--blue">
+    <div class="dbs-kpi-hdr">
+      <span class="dbs-kpi-title">Window Stability &amp; Cross-Method Check</span>
+      <span class="dbs-kpi-badge dbs-kpi-badge--blue">$ens_vtype</span>
+    </div>
+    <div class="dbs-kpi-val">$stab_disp_str</div>
+    <div class="dbs-kpi-sub">$ens_sub_lbl</div>
+  </div>
+</div>
+<!-- @endfragment -->
+
+<!-- @fragment mcr_method_matrix -->
+<div class="mcr-method-matrix-wrap"><div class="mcr-method-matrix-hdr"><span><strong>$ag_hdr_lbl:</strong> <span class="mcr-matrix-ag-badge">$ag_pres</span>$sec_ag_html</span><span class="mcr-matrix-unit">$rel_unit_lbl</span></div><div class="mcr-method-matrix-scroll"><table class="mcr-method-matrix"><thead><tr><th>$m_th_lbl</th>$th_cells<th>$ldr_th_lbl</th></tr></thead><tbody>$tr_rows_html</tbody></table></div></div>
+<!-- @endfragment -->
+
+<!-- @fragment streaming_titration_kpi_grid -->
+<div class="dbs-kpi-grid dbs-kpi-grid--4col">
+  <div class="dbs-kpi-card dbs-kpi-card--slate">
+    <div class="dbs-kpi-hdr">
+      <span class="dbs-kpi-title">$bl_step_lbl</span>
+      <span class="dbs-kpi-badge dbs-kpi-badge--slate">$ref_bdg_lbl</span>
+    </div>
+    <div class="dbs-kpi-val">$cur_b_ma mA</div>
+    <div class="dbs-kpi-sub">$bl_lfp_lbl <b>$b_lfp_s</b> · $tested_rng_lbl</div>
+  </div>
+  <div class="dbs-kpi-card dbs-kpi-card--amber" title="$imin_tip_lbl">
+    <div class="dbs-kpi-hdr">
+      <span class="dbs-kpi-title">$onset_step_lbl</span>
+      <span class="dbs-kpi-badge dbs-kpi-badge--amber">$cur_imin_badge_lbl</span>
+    </div>
+    <div class="dbs-kpi-val">$imin_s<span class="dbs-kpi-val-unit">$imin_pct_s</span></div>
+    <div class="dbs-kpi-sub">$sug_up_lbl $up_s</div>
+  </div>
+  <div class="dbs-kpi-card dbs-kpi-card--emerald" title="$imax_tip_lbl">
+    <div class="dbs-kpi-hdr">
+      <span class="dbs-kpi-title">$knee_step_lbl</span>
+      <span class="dbs-kpi-badge dbs-kpi-badge--emerald">$cur_imax_badge_lbl</span>
+    </div>
+    <div class="dbs-kpi-val">$imax_s<span class="dbs-kpi-val-unit">$imax_pct_s</span></div>
+    <div class="dbs-kpi-sub">$sug_lo_lbl $lo_s</div>
+  </div>
+  <div class="dbs-kpi-card dbs-kpi-card--blue">
+    <div class="dbs-kpi-hdr">
+      <span class="dbs-kpi-title">$peak_supp_lbl</span>
+      <span class="dbs-kpi-badge dbs-kpi-badge--blue">$pk_bdg_lbl</span>
+    </div>
+    <div class="dbs-kpi-val">$cur_max_supp%</div>
+    <div class="dbs-kpi-sub">$peak_at_lbl <b>$cur_peak_ma mA</b> ($max_tst_lbl <b>$cur_max_tested_ma mA</b>)</div>
+  </div>
+</div>
+<!-- @endfragment -->
+
+<!-- @fragment tl_legend_swatch_item -->
+<span class="dbs-legend-item"><span class="dbs-legend-swatch" style="background:$swatch_color;"></span><span><b>$item_label</b></span></span>
+<!-- @endfragment -->
+
+<!-- @fragment tl_legend_line_item -->
+<span class="dbs-legend-item"><svg width="24" height="6"><line x1="0" y1="3" x2="24" y2="3" stroke="$stroke_color" stroke-width="2.4" stroke-dasharray="$dasharray"/></svg><span><b>$item_label</b></span></span>
+<!-- @endfragment -->
+
+<!-- @fragment tl_legend_adbs_item -->
+<span class="dbs-legend-item"><span class="dbs-legend-box"></span><span><b>Adaptive DBS</b></span></span>
+<!-- @endfragment -->
+
+<!-- @fragment tl_legend_bar -->
+<div class="dbs-legend-bar"><div class="dbs-legend-title"><span>Shared Legend:</span></div>$items_html</div>
+<!-- @endfragment -->
+
+<!-- @fragment plotly_subplot_title_single -->
+<b>$hemi_disp</b> <span style="font-size:11px;font-weight:500;color:#64748b;">· $lbl</span>
+<!-- @endfragment -->
+
+<!-- @fragment plotly_subplot_title_reprog -->
+<b>$hemi_disp</b> <span style="font-size:11px;font-weight:600;color:#b45309;">· $reprog_lbl $shift_str</span>
+<!-- @endfragment -->
+
+<!-- @fragment residency_hemi_card -->
+<div class="dbs-residency-hemi-card dbs-residency-hemi-card--$hemi_mod"><div class="dbs-residency-hdr"><span class="dbs-residency-hemi-title"><span class="dbs-residency-hemi-tag dbs-residency-hemi-tag--$hemi_mod">$hemi_short</span>$hemi_hdr_txt</span><span class="dbs-residency-pills"><span class="$regime_pill_cls">$regime_lbl</span><span class="dbs-residency-src-pill">$src_lbl</span></span></div><div class="dbs-residency-meta">$meta_esc</div><div class="dbs-residency-bar-wrap"><div class="dbs-residency-bar-lbl"><span>$awake_hdr_txt</span><span>$awake_n_txt</span></div><div class="dbs-residency-bar"><div class="dbs-residency-seg dbs-residency-seg--below" style="width:$w_blw%"></div><div class="dbs-residency-seg dbs-residency-seg--hold" style="width:$w_btw%"></div><div class="dbs-residency-seg dbs-residency-seg--above" style="width:$w_abv%"></div></div></div><div class="dbs-residency-zones"><div class="dbs-residency-zone"><div class="dbs-residency-zone-hdr"><span class="dbs-res-dot dbs-res-dot--sky"></span><span class="dbs-residency-zone-label">$blw_hdr_txt</span></div><div class="dbs-residency-zone-val">$val_blw_txt</div><div class="dbs-residency-zone-sub">24h: <b>$pct_blw_24h%</b> (&lt; $lo_t_int)</div></div><div class="dbs-residency-zone dbs-residency-zone--hold"><div class="dbs-residency-zone-hdr"><span class="dbs-res-dot dbs-res-dot--emerald"></span><span class="dbs-residency-zone-label">$hld_hdr_txt</span></div><div class="dbs-residency-zone-val">$val_btw_txt</div><div class="dbs-residency-zone-sub">24h: <b>$pct_btw_24h%</b> ($lo_t_int–$up_t_int)</div></div><div class="dbs-residency-zone"><div class="dbs-residency-zone-hdr"><span class="dbs-res-dot dbs-res-dot--rose"></span><span class="dbs-residency-zone-label">$abv_hdr_txt</span></div><div class="dbs-residency-zone-val">$val_abv_txt</div><div class="dbs-residency-zone-sub">24h: <b>$pct_abv_24h%</b> (&gt; $up_t_int)</div></div></div><div class="dbs-residency-sleep-strip"><span><b>$slp_hdr_txt</b> (22:00–08:00)</span><span><b>$slp_blw_txt</b> · $slp_n_txt</span></div>$contemp_html$guidance_html</div>
+<!-- @endfragment -->
+
+<!-- @fragment peri_event_kpi_card -->
+<div class="dbs-kpi-card $accent_cls">
+  <div class="dbs-kpi-hdr">
+    <span class="dbs-kpi-title dbs-kpi-title--bold">$ev_hdr_txt</span>
+    <span class="dbs-kpi-badge $badge_cls">$mon_lbl_txt</span>
+  </div>
+  <div class="dbs-kpi-val">$win_pct% <span class="dbs-kpi-val-unit">$ev_win_unit</span></div>
+  <div class="dbs-kpi-sub">$spread_loc &nbsp;·&nbsp; <b>$nadir_loc</b></div>
+</div>
+<!-- @endfragment -->

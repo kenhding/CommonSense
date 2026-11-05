@@ -1,0 +1,91 @@
+<style>
+$mcr_css
+</style>
+
+<div id="$dom_id">
+  $algo_switcher_html
+  $matrix_html  <div class="mcr-grid">
+    <div class="mcr-stage-card">
+      <div class="mcr-stage-hdr">
+        <span class="mcr-stage-title">$stage_title</span>
+        <span class="mcr-stage-hint">$stage_hint</span>
+      </div>
+      <div id="${dom_id}_svg_mount"></div>
+    </div>
+
+    <div class="mcr-col-wrap">
+      <div class="mcr-inspector">
+        <div class="mcr-pill-bar">$pill_buttons_html</div>
+        <div class="mcr-insp-top">
+          <div>
+            <div class="mcr-insp-cid" id="${dom_id}_cid">$d0_cid_esc</div>
+            <div class="mcr-insp-sub" id="${dom_id}_cluster">$d0_cl_esc</div>
+          </div>
+          <div class="mcr-insp-badge" id="${dom_id}_rank">$d0_rank_html</div>
+        </div>
+
+        <div class="mcr-kv-box mcr-kv-box--summary">
+          <div class="mcr-kv-k">$per_method_hdr_esc<span class="mcr-qhelp" data-tip="Individual rank and relative score (method maximum = 100) of this contact under each eligible projection method.">?</span></div>
+          <div class="mcr-kv-v" id="${dom_id}_method_ranks">$d0_m_ranks_html</div>
+        </div>
+
+        <div class="mcr-bar-row">
+          <div class="mcr-bar-lbl">
+            <span>$rel_bar_lbl<span class="mcr-qhelp" data-tip="Normalized pseudo-monopolar score (100 = highest contact for the selected method). Not a clinical benefit percentage or confidence score.">?</span></span>
+            <span id="${dom_id}_rel_val">$d0_rel_str</span>
+          </div>
+          <div class="mcr-bar-track">
+            <div class="mcr-bar-fill" id="${dom_id}_rel_bar" style="width:${d0_rel_w}%; background:${d0_fill};"></div>
+          </div>
+        </div>
+
+        <div class="mcr-bar-row">
+          <div class="mcr-bar-lbl">
+            <span>FOOOF Periodic Power (1/f Removed)<span class="mcr-qhelp" data-tip="Pure oscillatory Beta power strictly above the fitted 1/f^χ background slope. Eliminates contact surface-area and impedance baseline bias.">?</span></span>
+            <span id="${dom_id}_fooof_val">${d0_fooof}%</span>
+          </div>
+          <div class="mcr-bar-track">
+            <div class="mcr-bar-fill mcr-bar-fill--fooof" id="${dom_id}_fooof_bar" style="width:${d0_fooof_w}%;"></div>
+          </div>
+        </div>
+
+        <div class="mcr-bar-row">
+          <div class="mcr-bar-lbl">
+            <span>Raw Uncorrected Band Power<span class="mcr-qhelp" data-tip="Total Welch PSD in the target band before subtracting the 1/f^χ background. Can be artificially inflated on smaller high-impedance directional segments.">?</span></span>
+            <span id="${dom_id}_raw_val">${d0_raw}%</span>
+          </div>
+          <div class="mcr-bar-track">
+            <div class="mcr-bar-fill mcr-bar-fill--raw" id="${dom_id}_raw_bar" style="width:${d0_raw_w}%;"></div>
+          </div>
+        </div>
+
+        <div class="mcr-kv-grid">
+          <div class="mcr-kv-box">
+            <div class="mcr-kv-k">1/f Impedance Bias Shift<span class="mcr-qhelp" data-tip="Rank change after FOOOF removed the 1/f impedance floor. E.g. 'Raw #1 (-1)' means Raw power ranked this contact #1 due to a higher 1/f floor, whereas FOOOF ranked it #2.">?</span></div>
+            <div class="mcr-kv-v" id="${dom_id}_shift">$d0_shift_html</div>
+          </div>
+          <div class="mcr-kv-box">
+            <div class="mcr-kv-k">Active Clinical Therapy<span class="mcr-qhelp" data-tip="Active stimulation cathode (Cathode − in mA) or bipolar return anode (Anode +) parsed from the Percept JSON therapy group.">?</span></div>
+            <div class="mcr-kv-v" id="${dom_id}_clin">$d0_clin_esc</div>
+          </div>
+          <div class="mcr-kv-box">
+            <div class="mcr-kv-k">Return Path (IPG Case / Anode)<span class="mcr-qhelp" data-tip="Electrical return path for stimulation: Case (+) Monopolar (chest IPG can is return anode) vs. Bipolar (another lead contact is return anode).">?</span></div>
+            <div class="mcr-kv-v" id="${dom_id}_ret">$d0_ret_esc</div>
+          </div>
+          <div class="mcr-kv-box">
+            <div class="mcr-kv-k">Monopolar Z (Case–Contact Ω)<span class="mcr-qhelp" data-tip="Physical Case-to-Contact monopolar impedance (Ω) from SessionImpedance.Monopolar. Flags high/open (>4,000 Ω) or short (<250 Ω) circuits.">?</span></div>
+            <div class="mcr-kv-v" id="${dom_id}_imp">$d0_imp_esc</div>
+          </div>
+          <div class="mcr-kv-box">
+            <div class="mcr-kv-k">Prolonged Bursts · Stability<span class="mcr-qhelp" data-tip="Bursts >400ms: % of recording spent in pathological long Beta bursts. Window Stability: % of 4s sliding windows where this contact ranked in Top-2 (Not assessable when fewer than 2 valid windows exist).">?</span></div>
+            <div class="mcr-kv-v" id="${dom_id}_burst">${d0_burst}% · $d0_stab_esc</div>
+          </div>
+          <div class="mcr-kv-box">
+            <div class="mcr-kv-k">LZC Complexity · 1/f χ<span class="mcr-qhelp" data-tip="LZC (Lempel-Ziv Complexity): time-domain regularity (lower = more rhythmic Beta synchronization). χ (1/f Exponent): steepness of the aperiodic background slope.">?</span></div>
+            <div class="mcr-kv-v" id="${dom_id}_lzc">LZC $d0_lzc · χ=$d0_exp</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>

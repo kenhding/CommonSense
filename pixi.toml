@@ -1,0 +1,27 @@
+[workspace]
+name = "dbs-json"
+version = "0.2.0"
+description = "CommonSense: Longitudinal LFP Recordings and Adaptive Deep Brain Stimulation Analytics"
+authors = ["CommonSense Team"]
+channels = ["conda-forge"]
+platforms = ["win-64", "linux-64", "osx-arm64"]
+
+[dependencies]
+python = "3.11.*"
+numpy = "==2.4.6"
+pandas = "==3.0.5"
+scipy = "==1.17.1"
+matplotlib = "==3.11.1"
+plotly = "==6.9.0"
+pyinstaller = ">=6.22.0,<=6.22.2"
+fooof = "==1.1.1"
+
+[pypi-dependencies]
+streamlit = ">=1.61.1,<=1.62.0"
+streamlit-aggrid = "==1.2.1.post2"
+PyWavelets = "==1.9.0"
+
+[tasks]
+app = "streamlit run main.py"
+bundle = "python tools/build_deployment.py"
+test = "python -m unittest discover -s unit_tests -p 'test_*.py'"

@@ -1,0 +1,124 @@
+[project]
+name = "dbs-json"
+version = "0.2.0"
+description = "CommonSense: Longitudinal LFP Recordings and Adaptive Deep Brain Stimulation Analytics"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+    "fooof==1.1.1",
+    "matplotlib==3.11.1",
+    "numpy==2.4.6",
+    "pandas==3.0.5",
+    "plotly==6.9.0",
+    "PyWavelets==1.9.0",
+    "scipy==1.17.1",
+    "streamlit>=1.61.1,<=1.62.0",
+    "streamlit-aggrid==1.2.1.post2",
+]
+
+[project.optional-dependencies]
+dev = [
+    "bandit>=1.9.4,<2",
+    "coverage>=7.17.0,<=7.17.1",
+    "mypy>=2.4.0,<3",
+    "pylint>=4.1.3,<5",
+    "ruff>=0.17.3,<1",
+    "tornado>=6.4,<7",
+]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 80
+exclude = [
+    ".git",
+    ".pixi",
+    "__pycache__",
+    "deployment",
+    "site",
+]
+
+[tool.ruff.lint]
+select = [
+    "E501",
+    "E9",
+    "F",
+    "B006",
+    "B009",
+    "B010",
+    "B015",
+    "B018",
+    "B023",
+    "S105",
+    "S324",
+]
+
+[tool.ruff.lint.pycodestyle]
+ignore-overlong-task-comments = true
+
+[tool.ruff.lint.per-file-ignores]
+"unit_tests/*.py" = ["E501"]
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+implicit_optional = true
+check_untyped_defs = true
+exclude = '(deployment|\.pixi|unit_tests|tools|site)'
+disable_error_code = [
+    "var-annotated",
+    "assignment",
+    "index",
+    "no-redef",
+    "call-overload",
+    "misc",
+]
+
+[[tool.mypy.overrides]]
+module = [
+    "core.config",
+    "core.asset_loader",
+    "core.diagnostics",
+    "core.session_store",
+    "dsp.stim_artifact_remover",
+    "dsp.pats",
+    "dsp.fooof_analyzer",
+]
+check_untyped_defs = true
+enable_error_code = [
+    "arg-type",
+    "operator",
+    "assignment",
+    "return-value",
+]
+
+[tool.bandit]
+exclude_dirs = [
+    ".pixi",
+    "deployment",
+    "unit_tests",
+    "site",
+]
+skips = [
+    "B101",
+    "B311",
+]
+
+[tool.coverage.run]
+branch = true
+concurrency = ["thread"]
+source = ["."]
+omit = [
+    ".pixi/*",
+    "deployment/*",
+    "unit_tests/*",
+    "tools/*",
+    "site/*",
+]
+
+[tool.coverage.report]
+fail_under = 100
+show_missing = true
+skip_empty = false
+exclude_also = [
+    "if __name__ == .__main__.:",
+    "if TYPE_CHECKING:",
+]

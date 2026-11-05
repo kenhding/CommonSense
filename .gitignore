@@ -1,0 +1,89 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# C extensions
+*.so
+
+# Distribution / packaging
+.Python
+build/
+develop-eggs/
+dist/
+dist_installer/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+pip-wheel-metadata/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# PyInstaller
+*.manifest
+*.spec
+
+# Installer logs
+pip-log.txt
+pip-delete-this-directory.txt
+
+# Unit test / coverage reports
+htmlcov/
+.tox/
+.nox/
+.coverage
+.coverage.*
+.cache
+nosetests.xml
+coverage.xml
+*.cover
+*.py,cover
+.hypothesis/
+.pytest_cache/
+
+# Environments, Secrets & Session Artifacts
+.env
+.env.*
+.streamlit/secrets.toml
+*.pem
+*.key
+*.p12
+*.pfx
+*.dbs_session
+.venv
+env/
+venv/
+ENV/
+env.bak/
+venv.bak/
+deployment/percept-app/
+
+# Spyder & IDE project settings
+.spyderproject
+.spyproject
+.idea/
+.vscode/
+
+# Temp test folders, benchmark CSVs & raw patient JSON exports (>10 MB belong in Materials/data/)
+json_tests/
+Anonymous.json
+*benchmark_results*.csv
+dev_reference/
+
+# macOS & Tooling caches
+.DS_Store
+.pixi/
+.mypy_cache/
+.ruff_cache/
+
+# MkDocs generated static site
+site/

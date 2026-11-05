@@ -1,0 +1,523 @@
+#{{DOM_ID}} {
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  background: #FFFFFF;
+  border: 1px solid #E2E8F0;
+  border-radius: 12px;
+  padding: 14px 16px;
+  margin-bottom: 12px;
+  box-sizing: border-box;
+  color: #0F172A;
+}
+#{{DOM_ID}} .mcr-algo-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 12px;
+  padding: 8px 10px;
+  background: #F8FAFC;
+  border: 1px solid #E2E8F0;
+  border-radius: 9px;
+}
+#{{DOM_ID}} .mcr-algo-bar-lbl {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #475569;
+  margin-right: 4px;
+}
+#{{DOM_ID}} .mcr-algo-btn {
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid #CBD5E1;
+  background: #FFFFFF;
+  color: #334155;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+#{{DOM_ID}} .mcr-algo-btn:hover {
+  border-color: #1A73E8;
+  color: #1A73E8;
+}
+#{{DOM_ID}} .mcr-algo-btn.mcr-algo-active {
+  border-color: #1A73E8;
+  background: #1A73E8;
+  color: #FFFFFF;
+  box-shadow: 0 2px 6px rgba(26, 115, 232, 0.25);
+}
+#{{DOM_ID}} .mcr-algo-btn.mcr-algo-disabled,
+#{{DOM_ID}} .mcr-algo-btn[disabled] {
+  border-color: #E2E8F0;
+  background: #F1F5F9;
+  color: #94A3B8;
+  cursor: not-allowed;
+  opacity: 0.72;
+}
+#{{DOM_ID}} .mcr-method-matrix-wrap {
+  margin-top: 8px;
+  margin-bottom: 8px;
+  padding: 6px 8px;
+  background: #FFFFFF;
+  border: 1px solid #E2E8F0;
+  border-radius: 8px;
+  overflow-x: auto;
+}
+#{{DOM_ID}} .mcr-method-matrix-hdr {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  margin-bottom: 6px;
+  font-size: 11px;
+  color: #334155;
+}
+#{{DOM_ID}} .mcr-matrix-ag-badge {
+  font-weight: 700;
+  color: #0F172A;
+}
+#{{DOM_ID}} .mcr-matrix-unit {
+  font-size: 10.5px;
+  color: #64748B;
+}
+#{{DOM_ID}} .mcr-method-matrix {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 10.5px;
+}
+#{{DOM_ID}} .mcr-method-matrix th {
+  font-weight: 700;
+  color: #475569;
+  text-align: center;
+  padding: 3px 4px;
+  border-bottom: 1px solid #E2E8F0;
+}
+#{{DOM_ID}} .mcr-method-matrix .mcr-matrix-mhdr {
+  font-weight: 700;
+  color: #1E293B;
+  text-align: left;
+  padding: 4px 6px 4px 2px;
+  white-space: nowrap;
+}
+#{{DOM_ID}} .mcr-method-matrix .mcr-matrix-cell {
+  padding: 2px 3px;
+  text-align: center;
+}
+#{{DOM_ID}} .mcr-method-matrix .mcr-matrix-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  width: 100%;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 2px 4px;
+  border-radius: 5px;
+  border: 1px solid #E2E8F0;
+  background: #F8FAFC;
+  color: #334155;
+  cursor: pointer;
+}
+#{{DOM_ID}} .mcr-method-matrix .mcr-matrix-cell--top1 .mcr-matrix-btn {
+  border-color: #D93025;
+  background: #FEF2F2;
+  color: #B91C1C;
+  font-weight: 700;
+}
+#{{DOM_ID}} .mcr-method-matrix .mcr-matrix-cell--top2 .mcr-matrix-btn,
+#{{DOM_ID}} .mcr-method-matrix .mcr-matrix-cell--tied .mcr-matrix-btn {
+  border-color: #D97706;
+  background: #FFFBEB;
+  color: #B45309;
+  font-weight: 700;
+}
+#{{DOM_ID}} .mcr-method-matrix .mcr-matrix-btn.mcr-active,
+#{{DOM_ID}} .mcr-method-matrix .mcr-matrix-btn:hover {
+  border-color: #1A73E8;
+  box-shadow: 0 0 0 1px rgba(26, 115, 232, 0.35);
+}
+#{{DOM_ID}} .mcr-method-matrix .mcr-matrix-unavail {
+  font-size: 10px;
+  font-weight: 600;
+  color: #64748B;
+  background: #F8FAFC;
+  padding: 4px 6px;
+  text-align: left;
+  border-radius: 5px;
+}
+#{{DOM_ID}} .mcr-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.38fr) minmax(0, 1fr);
+  gap: 14px;
+  align-items: stretch;
+}
+#{{DOM_ID}} .mcr-grid > div {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+@media (max-width: 860px) {
+  #{{DOM_ID}} .mcr-grid {
+    grid-template-columns: 1fr;
+  }
+}
+#{{DOM_ID}} .mcr-stage-card {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  height: 100%;
+  box-sizing: border-box;
+  background: #F8FAFC;
+  border: 1px solid #E2E8F0;
+  border-radius: 10px;
+  padding: 10px 12px 8px 12px;
+  min-width: 0;
+}
+#{{DOM_ID}}_svg_mount {
+  width: 100%;
+  min-height: 430px;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+}
+#{{DOM_ID}} .mcr-col-wrap {
+  min-width: 0;
+}
+#{{DOM_ID}} .mcr-insp-sub {
+  font-size: 11.5px;
+  color: #475569;
+  font-weight: 600;
+  margin-top: 2px;
+}
+#{{DOM_ID}} .mcr-kv-box--summary {
+  margin-bottom: 10px;
+  background: #F1F5F9;
+}
+#{{DOM_ID}} .mcr-kv-grid--flush {
+  margin-top: 0;
+}
+#{{DOM_ID}} .mcr-bar-fill--fooof {
+  background: #059669;
+}
+#{{DOM_ID}} .mcr-bar-fill--raw {
+  background: #94A3B8;
+}
+#{{DOM_ID}} .mcr-stage-hdr {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+  padding: 0 4px;
+}
+#{{DOM_ID}} .mcr-stage-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: #0F172A;
+}
+#{{DOM_ID}} .mcr-stage-hint {
+  font-size: 11px;
+  color: #1A73E8;
+  font-weight: 600;
+  background: #E8F0FE;
+  padding: 2px 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+#{{DOM_ID}} .mcr-contact-node {
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+#{{DOM_ID}} .mcr-contact-node:hover .mcr-contact-shape,
+#{{DOM_ID}} .mcr-contact-node.mcr-active .mcr-contact-shape {
+  stroke: #1A73E8 !important;
+  stroke-width: 3.4px !important;
+  filter: drop-shadow(0px 2px 5px rgba(26, 115, 232, 0.35));
+}
+#{{DOM_ID}} .mcr-pill-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 10px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid #E2E8F0;
+}
+#{{DOM_ID}} .mcr-pill {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid #CBD5E1;
+  background: #FFFFFF;
+  color: #334155;
+}
+#{{DOM_ID}} .mcr-pill:hover,
+#{{DOM_ID}} .mcr-pill.mcr-active {
+  border-color: #1A73E8;
+  background: #E8F0FE;
+  color: #1A73E8;
+}
+#{{DOM_ID}} .mcr-contact-lbl {
+  font-size: 11px;
+  font-weight: 700;
+  pointer-events: none;
+  user-select: none;
+}
+#{{DOM_ID}} .mcr-contact-sub {
+  font-size: 9.5px;
+  font-weight: 600;
+  pointer-events: none;
+  user-select: none;
+}
+#{{DOM_ID}} .mcr-svg-callout {
+  font-size: 10.5px;
+  font-weight: 700;
+  fill: #1E293B;
+}
+#{{DOM_ID}} .mcr-inspector {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  height: 100%;
+  box-sizing: border-box;
+  background: #F8FAFC;
+  border: 1px solid #CBD5E1;
+  border-radius: 10px;
+  padding: 14px 16px;
+  min-width: 0;
+}
+#{{DOM_ID}} .mcr-insp-top {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  border-bottom: 1px solid #E2E8F0;
+  padding-bottom: 10px;
+  margin-bottom: 10px;
+}
+#{{DOM_ID}} .mcr-insp-cid {
+  font-size: 16px;
+  font-weight: 800;
+  color: #0F172A;
+}
+#{{DOM_ID}} .mcr-insp-badge {
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: #E8F0FE;
+  color: #1A73E8;
+  white-space: nowrap;
+}
+#{{DOM_ID}} .mcr-bar-row {
+  margin-bottom: 9px;
+}
+#{{DOM_ID}} .mcr-bar-lbl {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #334155;
+  margin-bottom: 3px;
+}
+#{{DOM_ID}} .mcr-bar-track {
+  height: 7px;
+  background: #E2E8F0;
+  border-radius: 999px;
+  overflow: hidden;
+}
+#{{DOM_ID}} .mcr-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.2s ease;
+}
+#{{DOM_ID}} .mcr-kv-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-top: 10px;
+}
+#{{DOM_ID}} .mcr-kv-box {
+  background: #FFFFFF;
+  border: 1px solid #E2E8F0;
+  border-radius: 7px;
+  padding: 6px 9px;
+  min-width: 0;
+}
+#{{DOM_ID}} .mcr-kv-k {
+  font-size: 10px;
+  color: #64748B;
+  font-weight: 600;
+  text-transform: uppercase;
+}
+#{{DOM_ID}} .mcr-kv-v {
+  font-size: 12px;
+  color: #0F172A;
+  font-weight: 700;
+  margin-top: 1px;
+}
+#{{DOM_ID}} .mcr-qhelp {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  margin-left: 4px;
+  border-radius: 50%;
+  background: #E8F0FE;
+  color: #1A73E8;
+  border: 1px solid #A8C7FA;
+  font-size: 9.5px;
+  font-weight: 800;
+  cursor: help;
+  position: relative;
+  vertical-align: middle;
+  text-transform: none;
+}
+#{{DOM_ID}} .mcr-qhelp:hover {
+  background: #1A73E8;
+  color: #FFFFFF;
+}
+#{{DOM_ID}} .mcr-qhelp::after {
+  content: attr(data-tip);
+  position: absolute;
+  bottom: calc(100% + 7px);
+  left: 0;
+  width: 245px;
+  padding: 7px 10px;
+  background: rgba(15, 23, 42, 0.96);
+  color: #F8FAFC;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.38;
+  border-radius: 7px;
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.22);
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.12s ease;
+  z-index: 9999;
+  white-space: normal;
+  text-align: left;
+}
+#{{DOM_ID}} .mcr-kv-box:nth-child(even) .mcr-qhelp::after {
+  left: auto;
+  right: 0;
+}
+#{{DOM_ID}} .mcr-qhelp:hover::after {
+  opacity: 1;
+  visibility: visible;
+}
+#{{DOM_ID}} .imp-badge--nominal {
+  background: #EFF6FF;
+  color: #0B57D0;
+  border: 1px solid #BFDBFE;
+}
+#{{DOM_ID}} .imp-badge--elevated {
+  background: #FEF3C7;
+  color: #92400E;
+  border: 1px solid #FCD34D;
+}
+#{{DOM_ID}} .imp-badge--critical {
+  background: #FFE4E6;
+  color: #BE123C;
+  border: 1px solid #FDA4AF;
+}
+#{{DOM_ID}} .imp-badge--critical-cvd {
+  background: #FFEDD5;
+  color: #9A3412;
+  border: 1px solid #FDBA74;
+}
+#{{DOM_ID}} .imp-badge--missing {
+  background: #F1F5F9;
+  color: #475569;
+  border: 1px solid #CBD5E1;
+}
+#{{DOM_ID}} .imp-gauge-section {
+  margin-top: auto;
+  padding-top: 10px;
+  border-top: 1px solid #E2E8F0;
+}
+#{{DOM_ID}} .imp-gauge-hdr {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: #475569;
+  margin-bottom: 6px;
+}
+#{{DOM_ID}} .imp-gauge-sub {
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: none;
+  letter-spacing: 0;
+  color: #64748B;
+}
+#{{DOM_ID}} .imp-gauge-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2.5px;
+}
+#{{DOM_ID}} .imp-gauge-row {
+  display: grid;
+  grid-template-columns: 56px minmax(0, 1fr) 86px;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 7px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: rgba(255, 255, 255, 0.55);
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+#{{DOM_ID}} .imp-gauge-row:hover,
+#{{DOM_ID}} .imp-gauge-row.mcr-active {
+  background: #FFFFFF;
+  border-color: #93C5FD;
+  box-shadow: 0 1px 4px rgba(26, 115, 232, 0.12);
+}
+#{{DOM_ID}} .imp-gauge-cid {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #0F172A;
+  white-space: nowrap;
+}
+#{{DOM_ID}} .imp-gauge-track {
+  position: relative;
+  height: 8px;
+  background: #E2E8F0;
+  border-radius: 999px;
+  overflow: hidden;
+}
+#{{DOM_ID}} .imp-gauge-nom-band {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: rgba(59, 130, 246, 0.10);
+  border-left: 1px dashed rgba(100, 116, 139, 0.55);
+  border-right: 1px dashed rgba(100, 116, 139, 0.55);
+  pointer-events: none;
+}
+#{{DOM_ID}} .imp-gauge-fill {
+  position: relative;
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.18s ease;
+}
+#{{DOM_ID}} .imp-gauge-val {
+  font-size: 11px;
+  font-weight: 700;
+  color: #1E293B;
+  text-align: right;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}

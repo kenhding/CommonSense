@@ -1,0 +1,225 @@
+name: Build & Release Cross-Platform Binaries
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact_name: dbs-json-windows-amd64
+            asset_name: dbs-json-windows-amd64.zip
+            binary_name: dbs-json-windows-amd64.exe
+          - os: ubuntu-latest
+            artifact_name: dbs-json-linux-x86_64
+            asset_name: dbs-json-linux-x86_64.tar.gz
+            binary_name: dbs-json-linux-x86_64
+          - os: macos-latest
+            artifact_name: dbs-json-macos-arm64
+            asset_name: dbs-json-macos-arm64.tar.gz
+            binary_name: dbs-json-macos-arm64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Pixi Environment
+        uses: prefix-dev/setup-pixi@v0.8.1
+        with:
+          pixi-version: latest
+          manifest-path: 'pixi.toml'
+          cache: true
+
+      - name: Build Executable with PyInstaller (Windows Single File EXE)
+        if: matrix.os == 'windows-latest'
+        shell: powershell
+        run: |
+          New-Item -ItemType Directory -Force -Path "demo_data_bundle" | Out-Null
+          Get-ChildItem -Path "demo_data/*.json" | Where-Object { $_.Name -ne "demo.json" } | Copy-Item -Destination "demo_data_bundle/"
+          $iconArg = if (Test-Path "assets/app_icon.ico") { "--icon=assets/app_icon.ico" } else { "" }
+          pixi run pyinstaller --noconfirm --onefile --name "${{ matrix.artifact_name }}" $iconArg `
+            --collect-all streamlit `
+            --collect-all st_aggrid `
+            --collect-all plotly `
+            --collect-all scipy `
+            --collect-all fooof `
+            --collect-all pywt `
+            --collect-all matplotlib `
+            --hidden-import "scipy.signal" `
+            --hidden-import "scipy.ndimage" `
+            --hidden-import "scipy.fft" `
+            --hidden-import "scipy.special" `
+            --add-data "main.py;." `
+            --add-data "model.py;." `
+            --add-data "view.py;." `
+            --add-data "controller.py;." `
+            --add-data "processor.py;." `
+            --add-data "core;core" `
+            --add-data "dsp;dsp" `
+            --add-data "views;views" `
+            --add-data "assets;assets" `
+            --add-data "demo_data_bundle;demo_data" `
+            --add-data ".streamlit;.streamlit" `
+            entrypoint.py
+
+      - name: Build Windows Setup Installer Wizard (Inno Setup)
+        if: matrix.os == 'windows-latest'
+        shell: powershell
+        run: |
+          choco install innosetup -y
+          $tagVersion = if ($env:GITHUB_REF -like "refs/tags/v*") { $env:GITHUB_REF.Substring(11) } else { "0.2.0" }
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAppVersion=$tagVersion installer.iss
+          Get-ChildItem -Path dist_installer
+
+      - name: Build Executable with PyInstaller (Linux / macOS Single File Binary)
+        if: matrix.os != 'windows-latest'
+        shell: bash
+        run: |
+          mkdir -p demo_data_bundle
+          for f in demo_data/*.json; do
+            [ "$(basename "$f")" = "demo.json" ] && continue
+            cp "$f" demo_data_bundle/
+          done
+          ICON_ARG=""
+          if [ -f "assets/app_icon.png" ]; then ICON_ARG="--icon=assets/app_icon.png"; fi
+          pixi run pyinstaller --noconfirm --onefile --name "${{ matrix.artifact_name }}" $ICON_ARG \
+            --collect-all streamlit \
+            --collect-all st_aggrid \
+            --collect-all plotly \
+            --collect-all scipy \
+            --collect-all fooof \
+            --collect-all pywt \
+            --collect-all matplotlib \
+            --hidden-import "scipy.signal" \
+            --hidden-import "scipy.ndimage" \
+            --hidden-import "scipy.fft" \
+            --hidden-import "scipy.special" \
+            --add-data "main.py:." \
+            --add-data "model.py:." \
+            --add-data "view.py:." \
+            --add-data "controller.py:." \
+            --add-data "processor.py:." \
+            --add-data "core:core" \
+            --add-data "dsp:dsp" \
+            --add-data "views:views" \
+            --add-data "assets:assets" \
+            --add-data "demo_data_bundle:demo_data" \
+            --add-data ".streamlit:.streamlit" \
+            entrypoint.py
+
+      - name: Build Ubuntu / Debian .deb Package
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            TAG_VER="${GITHUB_REF#refs/tags/v}"
+          else
+            TAG_VER="0.2.0"
+          fi
+          mkdir -p deb_pkg/usr/local/bin deb_pkg/DEBIAN
+          cp dist/dbs-json-linux-x86_64 deb_pkg/usr/local/bin/commonsense
+          chmod +x deb_pkg/usr/local/bin/commonsense
+          cat << DEBEOF > deb_pkg/DEBIAN/control
+          Package: commonsense
+          Version: ${TAG_VER}
+          Section: utils
+          Priority: optional
+          Architecture: amd64
+          Maintainer: CommonSense Team <Hao.ding@acm.org>
+          Description: CommonSense DBS Analytics App
+          DEBEOF
+          dpkg-deb --build deb_pkg Setup_CommonSense_ubuntu_amd64.deb
+
+      - name: Build macOS .dmg Disk Image
+        if: matrix.os == 'macos-latest'
+        shell: bash
+        run: |
+          brew install create-dmg || true
+          mkdir -p dmg_src
+          cp dist/dbs-json-macos-arm64 dmg_src/CommonSense
+          chmod +x dmg_src/CommonSense
+          if command -v create-dmg >/dev/null 2>&1; then
+            create-dmg \
+              --volname "CommonSense" \
+              --window-pos 200 120 \
+              --window-size 600 400 \
+              --icon-size 100 \
+              --app-drop-link 450 185 \
+              "Setup_CommonSense_macos_arm64.dmg" \
+              "dmg_src/" || hdiutil create -volname "CommonSense" -srcfolder dmg_src -ov -format UDZO "Setup_CommonSense_macos_arm64.dmg"
+          else
+            hdiutil create -volname "CommonSense" -srcfolder dmg_src -ov -format UDZO "Setup_CommonSense_macos_arm64.dmg"
+          fi
+          test -s "Setup_CommonSense_macos_arm64.dmg"
+
+      - name: Compress Build Artifact (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: powershell
+        run: |
+          Compress-Archive -Path "dist/${{ matrix.binary_name }}" -DestinationPath "${{ matrix.asset_name }}"
+
+      - name: Compress Build Artifact (Linux / macOS)
+        if: matrix.os != 'windows-latest'
+        shell: bash
+        run: |
+          tar -czvf ${{ matrix.asset_name }} -C dist ${{ matrix.binary_name }}
+
+      - name: Upload Artifact (Windows)
+        if: matrix.os == 'windows-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: |
+            ${{ matrix.asset_name }}
+            dist_installer/*.exe
+
+      - name: Upload Artifact (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: |
+            ${{ matrix.asset_name }}
+            Setup_CommonSense_ubuntu_amd64.deb
+
+      - name: Upload Artifact (macOS)
+        if: matrix.os == 'macos-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: |
+            ${{ matrix.asset_name }}
+            *.dmg
+
+  release:
+    name: Create GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/')
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+
+      - name: Create GitHub Release and Upload Assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dbs-json-windows-amd64/dbs-json-windows-amd64.zip
+            dbs-json-windows-amd64/*.exe
+            dbs-json-linux-x86_64/dbs-json-linux-x86_64.tar.gz
+            dbs-json-linux-x86_64/*.deb
+            dbs-json-macos-arm64/dbs-json-macos-arm64.tar.gz
+            dbs-json-macos-arm64/*.dmg
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1,0 +1,178 @@
+site_name: CommonSense
+site_description: Clinical user manual and validated signal-processing documentation for Medtronic Percept PC/RC Deep Brain Stimulation (DBS) analytics.
+site_author: NESA-AI, Department of Neurology, University Hospital Würzburg
+site_url: https://commonsense-dbs.readthedocs.io/
+repo_name: kenhding/CommonSense
+repo_url: https://github.com/kenhding/CommonSense
+edit_uri: edit/main/docs/
+
+hooks:
+  - tools/docs_hooks.py
+
+theme:
+  name: material
+  language: en
+  logo: assets/logo.png
+  favicon: assets/logo.png
+  font:
+    text: Inter
+    code: JetBrains Mono
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: white
+      accent: custom
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+  features:
+    - navigation.tabs
+    - navigation.tabs.sticky
+    - navigation.sections
+    - navigation.path
+    - navigation.top
+    - navigation.footer
+    - navigation.indexes
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.tabs.link
+    - toc.integrate
+    - toc.follow
+
+plugins:
+  - search
+  - autorefs:
+      resolve_closest: true
+  - i18n:
+      docs_structure: suffix
+      fallback_to_default: true
+      reconfigure_material: true
+      reconfigure_search: true
+      languages:
+        - locale: en
+          default: true
+          build: true
+          name: English
+        - locale: de
+          build: true
+          name: Deutsch
+          site_description: Klinisches Benutzerhandbuch und validierte Signalverarbeitungs-Dokumentation für Medtronic Percept PC/RC Tiefe Hirnstimulation (THS / DBS).
+          nav_translations:
+            Quick Start: Schnellstart
+            Overview: Übersicht
+            Installation & Launch: Installation & Start
+            3-Visit Demo Dataset Tour: 3-Visiten-Demo-Rundgang
+            User Manual: Benutzerhandbuch
+            Workspace, Multi-JSON Upload & Layout: Arbeitsbereich, Multi-JSON-Upload & Layout
+            Chronic LFP Timeline & Adaptive DBS: Chronische LFP-Timeline & Adaptive THS (aDBS)
+            250 Hz Streaming, Denoising & Dose-Response: 250-Hz-Streaming, Artefaktbereinigung & Dosis-Wirkung
+            Directional Contact Ranking (MCR) & Impedance: Direktionales Kontaktranking (MCR) & Impedanzen
+            Reports, Snapshots & Accessibility: Berichte, Snapshots & Barrierefreiheit
+            Clinical FAQ & Glossary: Klinische FAQ & Glossar
+            Units, Metrics & Clinical Terms: Einheiten, Metriken & Fachbegriffe
+            Technical & Methods: Technik & Methoden
+            Signal Physics, Algorithms & Benchmarks: Signalphysik, Algorithmen & Benchmarks
+            Software Architecture & Zero-PHI Diagnostics: Software-Architektur & Zero-PHI-Diagnostik
+            Core DSP Reference: DSP-API-Referenz
+        - locale: zh
+          build: true
+          name: 简体中文
+          site_description: Medtronic Percept™ PC/RC 脑深部电刺激（DBS）临床用户手册与经验证信号处理技术文档。
+          nav_translations:
+            Quick Start: 快速入门
+            Overview: 总览
+            Installation & Launch: 安装与启动
+            3-Visit Demo Dataset Tour: 3 次随访示例数据集导览
+            User Manual: 用户手册
+            Workspace, Multi-JSON Upload & Layout: 工作区、多文件上传与界面布局
+            Chronic LFP Timeline & Adaptive DBS: LFP Timeline 与自适应 DBS (aDBS)
+            250 Hz Streaming, Denoising & Dose-Response: 250 Hz Streaming、伪迹去除与量效关系
+            Directional Contact Ranking (MCR) & Impedance: 方向性触点排序 (MCR) 与 Impedance
+            Reports, Snapshots & Accessibility: 临床报告、快照与无障碍支持
+            Clinical FAQ & Glossary: 临床常见问题与术语解析
+            Units, Metrics & Clinical Terms: 物理单位、核心指标与临床术语
+            Technical & Methods: 算法原理与技术参考
+            Signal Physics, Algorithms & Benchmarks: 信号物理机制、核心算法与基准验证
+            Software Architecture & Zero-PHI Diagnostics: 软件架构与零隐私泄露诊断
+            Core DSP Reference: 核心 DSP 接口参考
+  - mkdocstrings:
+      default_handler: python
+      handlers:
+        python:
+          paths: ["."]
+          options:
+            docstring_style: google
+            show_source: false
+            show_root_heading: true
+            show_root_full_path: false
+            show_symbol_type_heading: true
+            show_symbol_type_toc: true
+            members_order: source
+            separate_signature: true
+            show_signature_annotations: true
+            signature_crossrefs: false
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - def_list
+  - footnotes
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+      toc_depth: 3
+  - pymdownx.arithmatex:
+      generic: true
+  - pymdownx.betterem
+  - pymdownx.details
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.keys
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed:
+      alternate_style: true
+
+extra_css:
+  - stylesheets/extra.css
+
+extra_javascript:
+  - javascripts/mathjax.js
+  - https://unpkg.com/mathjax@3.2.2/es5/tex-mml-chtml.js
+
+extra:
+  generator: false
+
+nav:
+  - Quick Start:
+      - Overview: index.md
+      - Installation & Launch: getting-started/installation.md
+      - 3-Visit Demo Dataset Tour: getting-started/demo-tour.md
+  - User Manual:
+      - Workspace, Multi-JSON Upload & Layout: clinical-manual/workspace-and-upload.md
+      - Chronic LFP Timeline & Adaptive DBS: clinical-manual/chronic-lfp-and-adbs.md
+      - 250 Hz Streaming, Denoising & Dose-Response: clinical-manual/streaming-and-titration.md
+      - Directional Contact Ranking (MCR) & Impedance: clinical-manual/directional-mcr-and-impedance.md
+      - Reports, Snapshots & Accessibility: clinical-manual/reports-and-accessibility.md
+  - Clinical FAQ & Glossary:
+      - Units, Metrics & Clinical Terms: faq.md
+  - Technical & Methods:
+      - Signal Physics, Algorithms & Benchmarks: technical/methods-and-validation.md
+      - Software Architecture & Zero-PHI Diagnostics: technical/architecture-and-ui.md
+      - Core DSP Reference: technical/dsp-reference.md

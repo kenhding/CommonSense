@@ -1,0 +1,796 @@
+/* ==========================================================================
+   CommonSense Documentation — Clinical UI Theme
+   Neutral Surface & Clinical Blue (#1A73E8) Design Tokens
+   aligned with assets/styles/clinical_theme.css
+   ========================================================================== */
+
+:root,
+[data-md-color-scheme="default"],
+[data-md-color-scheme="default"][data-md-color-primary="white"] {
+  --cs-primary: #1A73E8;
+  --cs-primary-dark: #0B57D0;
+  --cs-tonal-bg: #E8F0FE;
+  --cs-tonal-border: #C2D7FA;
+  --cs-surface: #FFFFFF;
+  --cs-surface-subtle: #F8FAFC;
+  --cs-surface-muted: #F1F5F9;
+  --cs-border: #E2E8F0;
+  --cs-border-strong: #CBD5E1;
+  --cs-ink: #0F172A;
+  --cs-ink-body: #1E293B;
+  --cs-ink-muted: #475569;
+  --cs-ink-subtle: #64748B;
+
+  --md-primary-fg-color: #FFFFFF;
+  --md-primary-bg-color: #0F172A;
+  --md-primary-bg-color--light: #64748B;
+  --md-accent-fg-color: #1A73E8;
+  --md-typeset-a-color: #1A73E8;
+  --md-default-bg-color: #FFFFFF;
+  --md-default-fg-color: #0F172A;
+  --md-default-fg-color--light: #475569;
+  --md-default-fg-color--lighter: #64748B;
+  --md-default-fg-color--lightest: #E2E8F0;
+  --md-code-bg-color: #F8FAFC;
+  --md-code-fg-color: #0F172A;
+}
+
+[data-md-color-scheme="slate"] {
+  --cs-primary: #669DF6;
+  --cs-primary-dark: #8AB4F8;
+  --cs-tonal-bg: rgba(102, 157, 246, 0.14);
+  --cs-tonal-border: rgba(102, 157, 246, 0.30);
+  --cs-surface: #0F172A;
+  --cs-surface-subtle: #131D33;
+  --cs-surface-muted: #1E293B;
+  --cs-border: #1E293B;
+  --cs-border-strong: #334155;
+  --cs-ink: #F8FAFC;
+  --cs-ink-body: #E2E8F0;
+  --cs-ink-muted: #94A3B8;
+  --cs-ink-subtle: #64748B;
+
+  --md-primary-fg-color: #0F172A;
+  --md-primary-bg-color: #F8FAFC;
+  --md-primary-bg-color--light: #94A3B8;
+  --md-accent-fg-color: #8AB4F8;
+  --md-typeset-a-color: #8AB4F8;
+  --md-default-bg-color: #0B1120;
+  --md-code-bg-color: #131D33;
+  --md-code-fg-color: #E2E8F0;
+}
+
+/* --------------------------------------------------------------------------
+   1. Frosted Surface Header & Underline Navigation Tabs
+   -------------------------------------------------------------------------- */
+.md-header {
+  background-color: rgba(255, 255, 255, 0.94);
+  backdrop-filter: saturate(180%) blur(12px);
+  -webkit-backdrop-filter: saturate(180%) blur(12px);
+  color: var(--cs-ink);
+  box-shadow: none;
+  border-bottom: 1px solid var(--cs-border);
+}
+
+[data-md-color-scheme="slate"] .md-header {
+  background-color: rgba(15, 23, 42, 0.92);
+}
+
+.md-header--shadow {
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
+}
+
+/* Transparent-background brand logo sizing & dark-mode legibility */
+.md-header__button.md-logo {
+  padding: 0.25rem;
+  margin-right: 0.2rem;
+}
+
+.md-header__button.md-logo img,
+.md-header__button.md-logo svg {
+  height: 1.75rem;
+  width: auto;
+  display: block;
+}
+
+[data-md-color-scheme="slate"] .md-header__button.md-logo img {
+  filter: brightness(1.38) contrast(1.06);
+}
+
+/* Product brand wordmark + compact "User Manual" tonal pill badge */
+.md-header__title {
+  font-weight: 700;
+  font-size: 0.96rem;
+  letter-spacing: -0.02em;
+  color: var(--cs-ink);
+}
+
+.md-header__topic:first-child {
+  align-items: center;
+  height: 100%;
+}
+
+.md-header__topic:first-child .md-ellipsis {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.48rem;
+}
+
+.md-header__topic:first-child .md-ellipsis::after {
+  content: "User Manual";
+  display: inline-flex;
+  align-items: center;
+  height: 1.05rem;
+  line-height: 1;
+  padding: 0 0.46rem;
+  font-size: 0.56rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--cs-primary-dark);
+  background: var(--cs-tonal-bg);
+  border: 1px solid var(--cs-tonal-border);
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+:lang(de) .md-header__topic:first-child .md-ellipsis::after {
+  content: "Benutzerhandbuch";
+}
+
+:lang(zh) .md-header__topic:first-child .md-ellipsis::after {
+  content: "用户手册";
+}
+
+@media screen and (max-width: 44.9375em) {
+  .md-header__topic:first-child .md-ellipsis::after {
+    display: none;
+  }
+}
+
+.md-header__button,
+.md-source {
+  color: var(--cs-ink-muted);
+}
+
+.md-header__button:hover,
+.md-source:hover {
+  color: var(--cs-primary);
+}
+
+/* Hairline between top brand/search row and secondary tab bar */
+.md-header--lifted > .md-header__inner {
+  border-bottom: 1px solid rgba(226, 232, 240, 0.72);
+}
+
+[data-md-color-scheme="slate"] .md-header--lifted > .md-header__inner {
+  border-bottom: 1px solid rgba(51, 65, 85, 0.65);
+}
+
+/* Sticky Secondary Tab Bar — Optically Centered + 3px Active Indicator */
+.md-tabs {
+  background-color: transparent;
+  color: var(--cs-ink-muted);
+  border-bottom: none;
+}
+
+.md-header + .md-tabs {
+  background-color: var(--cs-surface);
+  border-bottom: 1px solid var(--cs-border);
+}
+
+.md-tabs__list {
+  gap: 0.95rem;
+  align-items: stretch;
+  margin-left: 0 !important;
+}
+
+.md-tabs__item {
+  height: 2.35rem;
+  padding-left: 0.35rem;
+  padding-right: 0.35rem;
+  display: flex;
+  align-items: stretch;
+}
+
+.md-tabs__link {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  height: 100%;
+  margin-top: 0 !important;
+  padding: 0 0.25rem;
+  font-size: 0.74rem;
+  font-weight: 550;
+  color: var(--cs-ink-muted);
+  opacity: 1;
+  transition: color 140ms ease;
+}
+
+.md-tabs__link:hover {
+  color: var(--cs-ink);
+}
+
+.md-tabs__item--active .md-tabs__link,
+.md-tabs__link--active {
+  color: var(--cs-primary);
+  font-weight: 650;
+}
+
+.md-tabs__item--active .md-tabs__link::after,
+.md-tabs__link--active::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  border-radius: 3px 3px 0 0;
+  background-color: var(--cs-primary);
+}
+
+/* Tonal Pill Search Bar */
+[data-md-color-scheme="default"] [data-md-toggle="search"]:not(:checked) ~ .md-header .md-search__form {
+  background-color: var(--cs-surface-muted);
+  border: 1px solid var(--cs-border);
+  border-radius: 999px;
+  color: var(--cs-ink);
+  transition: background-color 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+}
+
+[data-md-color-scheme="default"] [data-md-toggle="search"]:not(:checked) ~ .md-header .md-search__form:hover {
+  background-color: #FFFFFF;
+  border-color: var(--cs-border-strong);
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.06);
+}
+
+[data-md-color-scheme="default"] [data-md-toggle="search"]:not(:checked) ~ .md-header .md-search__input::placeholder,
+[data-md-color-scheme="default"] [data-md-toggle="search"]:not(:checked) ~ .md-header .md-search__icon {
+  color: var(--cs-ink-subtle);
+}
+
+[data-md-color-scheme="slate"] [data-md-toggle="search"]:not(:checked) ~ .md-header .md-search__form {
+  background-color: var(--cs-surface-muted);
+  border: 1px solid var(--cs-border-strong);
+  border-radius: 999px;
+  color: var(--cs-ink);
+}
+
+/* --------------------------------------------------------------------------
+   2. 2-Column Layout: Tonal Left Sidebar + Integrated Section Guide Rail
+   -------------------------------------------------------------------------- */
+@media screen and (min-width: 60em) {
+  .md-sidebar--primary {
+    border-right: 1px solid var(--cs-border);
+    padding-right: 0.65rem;
+  }
+
+  .md-sidebar--primary:not([hidden]) ~ .md-content > .md-content__inner {
+    margin-left: 1.65rem;
+    margin-right: 0.85rem;
+  }
+}
+
+.md-nav--primary > .md-nav__title {
+  display: none;
+}
+
+/* Section Overlines */
+.md-nav--primary .md-nav__item--section > .md-nav__link,
+.md-nav--primary .md-nav__item--section > .md-nav__container > .md-nav__link {
+  font-size: 0.65rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--cs-ink-subtle);
+  margin-top: 0.85rem;
+  margin-bottom: 0.25rem;
+  padding-left: 0.6rem;
+}
+
+/* Page Navigation Links as Smooth Tonal Pills (excluding integrated TOC sub-anchors) */
+.md-nav--primary .md-nav__item:not(.md-nav__item--section) > .md-nav__link,
+.md-nav--primary .md-nav__item:not(.md-nav__item--section) > .md-nav__container > .md-nav__link {
+  padding: 0.40rem 0.68rem;
+  margin: 0.08rem 0;
+  border-radius: 8px;
+  font-size: 0.74rem;
+  font-weight: 490;
+  color: var(--cs-ink-muted);
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.md-nav--primary .md-nav__item:not(.md-nav__item--section) > .md-nav__link:hover,
+.md-nav--primary .md-nav__item:not(.md-nav__item--section) > .md-nav__container > .md-nav__link:hover {
+  background-color: var(--cs-surface-muted);
+  color: var(--cs-ink);
+}
+
+.md-nav--primary .md-nav__item--active:not(.md-nav__item--section) > .md-nav__link,
+.md-nav--primary .md-nav__item--active:not(.md-nav__item--section) > .md-nav__container > .md-nav__link,
+.md-nav--primary .md-nav__item:not(.md-nav__item--section) > .md-nav__link--active {
+  background-color: var(--cs-tonal-bg);
+  color: var(--cs-primary-dark);
+  font-weight: 630;
+}
+
+/* Integrated "On this page" Section Tree inside Left Sidebar (toc.integrate) */
+.md-nav--secondary,
+.md-nav--integrated {
+  margin-top: 0.2rem;
+  margin-bottom: 0.45rem;
+}
+
+.md-nav--secondary > .md-nav__title {
+  display: none;
+}
+
+.md-nav--secondary .md-nav__list {
+  border-left: 1.5px solid var(--cs-border);
+  margin-left: 0.88rem;
+  padding-left: 0.1rem;
+  padding-bottom: 0.1rem;
+}
+
+/* Nested H3 list inside integrated TOC */
+.md-nav--secondary .md-nav__list .md-nav__list {
+  border-left: none;
+  margin-left: 0.55rem;
+  padding-left: 0;
+}
+
+.md-nav--primary .md-nav--secondary .md-nav__item > .md-nav__link {
+  background-color: transparent !important;
+  border-radius: 0 !important;
+  font-size: 0.695rem;
+  font-weight: 460;
+  line-height: 1.38;
+  color: var(--cs-ink-subtle);
+  padding: 0.22rem 0.55rem;
+  margin: 0.02rem 0;
+  border-left: 2px solid transparent;
+  margin-left: -1.5px;
+}
+
+.md-nav--primary .md-nav--secondary .md-nav__item > .md-nav__link:hover {
+  background-color: transparent !important;
+  color: var(--cs-ink);
+}
+
+.md-nav--primary .md-nav--secondary .md-nav__item > .md-nav__link--active,
+.md-nav--primary .md-nav--secondary .md-nav__link--active {
+  background-color: transparent !important;
+  color: var(--cs-primary) !important;
+  font-weight: 610;
+  border-left-color: var(--cs-primary);
+}
+
+/* Breadcrumb Path Above H1 */
+.md-path__list {
+  font-size: 0.69rem;
+  font-weight: 550;
+  color: var(--cs-ink-subtle);
+}
+
+/* --------------------------------------------------------------------------
+   3. Industrial Clinical Typography & Instrument Parameter Chips
+   -------------------------------------------------------------------------- */
+.md-grid {
+  max-width: 71rem;
+}
+
+.md-typeset {
+  font-size: 0.81rem;
+  line-height: 1.68;
+  color: var(--cs-ink-body);
+}
+
+.md-typeset h1 {
+  font-size: 1.78rem;
+  font-weight: 750;
+  letter-spacing: -0.025em;
+  line-height: 1.24;
+  color: var(--cs-ink);
+  margin: 0 0 0.85em;
+}
+
+.md-typeset h2 {
+  font-size: 1.24rem;
+  font-weight: 680;
+  letter-spacing: -0.016em;
+  color: var(--cs-ink);
+  border-bottom: 1px solid var(--cs-border);
+  padding-bottom: 0.35em;
+  margin-top: 2.0em;
+  margin-bottom: 0.8em;
+}
+
+.md-typeset h3 {
+  font-size: 0.98rem;
+  font-weight: 640;
+  letter-spacing: -0.01em;
+  color: var(--cs-ink);
+  margin-top: 1.45em;
+  margin-bottom: 0.55em;
+}
+
+.md-typeset hr {
+  border-bottom: 1px solid var(--cs-border);
+  margin: 1.9em 0;
+}
+
+.md-typeset a {
+  font-weight: 520;
+  text-decoration: none;
+}
+
+.md-typeset a:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+/* Inline Code — Styled as Clean Clinical Parameter / Button Keycaps */
+.md-typeset :not(pre) > code {
+  background-color: var(--cs-surface-muted);
+  border: 1px solid var(--cs-border);
+  color: var(--cs-ink);
+  border-radius: 5px;
+  padding: 0.08em 0.42em;
+  font-size: 0.84em;
+  font-weight: 520;
+}
+
+/* Code Blocks */
+.md-typeset pre > code {
+  border: 1px solid var(--cs-border);
+  border-radius: 10px;
+  font-size: 0.76rem;
+  padding: 0.9rem 1.1rem;
+}
+
+/* --------------------------------------------------------------------------
+   4. Executive Clinical Hero Banner & Bento Navigation Cards (index.md)
+   -------------------------------------------------------------------------- */
+.cs-hero {
+  position: relative;
+  background: linear-gradient(180deg, var(--cs-surface-subtle) 0%, var(--cs-surface) 100%);
+  border: 1px solid var(--cs-border);
+  border-radius: 16px;
+  padding: 2.1rem 2.2rem 1.75rem;
+  margin-bottom: 1.8rem;
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.03);
+}
+
+.cs-hero__eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.67rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--cs-primary-dark);
+  background: var(--cs-tonal-bg);
+  border: 1px solid var(--cs-tonal-border);
+  padding: 0.22rem 0.68rem;
+  border-radius: 999px;
+  margin-bottom: 0.85rem;
+}
+
+.cs-hero h1 {
+  font-size: 1.95rem;
+  font-weight: 780;
+  letter-spacing: -0.028em;
+  margin: 0 0 0.6rem;
+  color: var(--cs-ink);
+}
+
+.cs-hero__lead {
+  font-size: 0.88rem;
+  line-height: 1.65;
+  color: var(--cs-ink-muted);
+  max-width: 54rem;
+  margin: 0 0 1.35rem;
+}
+
+.cs-hero__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.7rem;
+  margin-bottom: 1.4rem;
+}
+
+.md-typeset a.cs-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.42rem;
+  padding: 0.52rem 1.1rem;
+  border-radius: 999px;
+  font-size: 0.76rem;
+  font-weight: 620;
+  text-decoration: none;
+  transition: transform 120ms ease, box-shadow 120ms ease, background-color 120ms ease;
+}
+
+.md-typeset a.cs-btn--primary {
+  background-color: #1A73E8;
+  color: #FFFFFF;
+  border: 1px solid #1A73E8;
+  box-shadow: 0 1px 3px rgba(26, 115, 232, 0.24);
+}
+
+.md-typeset a.cs-btn--primary:hover {
+  background-color: #1557B0;
+  border-color: #1557B0;
+  color: #FFFFFF;
+  text-decoration: none;
+}
+
+.md-typeset a.cs-btn--tonal {
+  background-color: var(--cs-tonal-bg);
+  color: var(--cs-primary-dark);
+  border: 1px solid var(--cs-tonal-border);
+}
+
+.md-typeset a.cs-btn--tonal:hover {
+  background-color: #D2E3FC;
+  text-decoration: none;
+}
+
+[data-md-color-scheme="slate"] .md-typeset a.cs-btn--tonal:hover {
+  background-color: rgba(102, 157, 246, 0.24);
+}
+
+.md-typeset a.cs-btn--ghost {
+  background-color: transparent;
+  color: var(--cs-ink-muted);
+  border: 1px solid var(--cs-border-strong);
+}
+
+.md-typeset a.cs-btn--ghost:hover {
+  color: var(--cs-ink);
+  background-color: var(--cs-surface-muted);
+  text-decoration: none;
+}
+
+/* Clinical Hardware & Privacy Spec Strip inside Hero */
+.cs-spec-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+  gap: 0.75rem;
+  padding-top: 1.15rem;
+  border-top: 1px solid var(--cs-border);
+}
+
+.cs-spec-item__k {
+  display: block;
+  font-size: 0.64rem;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--cs-ink-subtle);
+}
+
+.cs-spec-item__v {
+  display: block;
+  font-size: 0.76rem;
+  font-weight: 620;
+  color: var(--cs-ink);
+  margin-top: 0.1rem;
+}
+
+/* Bento Grid Cards */
+.md-typeset .grid.cards > ul {
+  gap: 0.9rem;
+}
+
+.md-typeset .grid.cards > ul > li {
+  background-color: var(--cs-surface);
+  border: 1px solid var(--cs-border);
+  border-radius: 12px;
+  padding: 1.05rem 1.15rem;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+  transition: border-color 150ms ease, box-shadow 150ms ease, transform 150ms ease;
+}
+
+.md-typeset .grid.cards > ul > li:hover {
+  border-color: var(--cs-primary);
+  box-shadow: 0 6px 18px rgba(26, 115, 232, 0.08);
+  transform: translateY(-1px);
+}
+
+.md-typeset .grid.cards > ul > li > p:first-child {
+  font-size: 0.86rem;
+  color: var(--cs-ink);
+}
+
+.md-typeset .grid.cards > ul > li hr {
+  margin: 0.65em 0;
+}
+
+/* --------------------------------------------------------------------------
+   5. Elevated Clinical Tables, Calm Tonal Callouts & Segmented Tabs
+   -------------------------------------------------------------------------- */
+.md-typeset__table {
+  width: 100%;
+  margin: 1.1em 0;
+}
+
+.md-typeset table:not([class]) {
+  display: table;
+  width: 100%;
+  border: 1px solid var(--cs-border);
+  border-radius: 12px;
+  overflow: hidden;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.03);
+  font-size: 0.76rem;
+}
+
+.md-typeset table:not([class]) th {
+  background-color: var(--cs-surface-subtle);
+  color: var(--cs-ink-muted);
+  font-size: 0.68rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  padding: 0.72rem 0.95rem;
+  border-bottom: 1px solid var(--cs-border);
+}
+
+.md-typeset table:not([class]) td {
+  padding: 0.72rem 0.95rem;
+  border-top: 1px solid var(--cs-border);
+  vertical-align: top;
+}
+
+.md-typeset table:not([class]) tbody tr:hover {
+  background-color: var(--cs-surface-subtle);
+}
+
+/* Tonal Admonitions & FAQ Accordions */
+.md-typeset .admonition,
+.md-typeset details {
+  background-color: var(--cs-surface-subtle);
+  border: 1px solid var(--cs-border);
+  border-left-width: 3.5px;
+  border-radius: 10px;
+  box-shadow: none;
+  padding: 0 0.95rem;
+  margin: 1.15em 0;
+  font-size: 0.78rem;
+}
+
+.md-typeset .admonition-title,
+.md-typeset summary {
+  background-color: transparent !important;
+  border-bottom: none;
+  font-weight: 640;
+  font-size: 0.80rem;
+  color: var(--cs-ink);
+  padding-top: 0.65rem;
+  padding-bottom: 0.55rem;
+}
+
+.md-typeset details[open] > summary {
+  border-bottom: 1px solid var(--cs-border);
+  margin-bottom: 0.55rem;
+}
+
+/* Segmented Control Content Tabs (Windows / macOS / Linux, Focus / Stack) */
+.md-typeset .tabbed-set {
+  border: 1px solid var(--cs-border);
+  border-radius: 12px;
+  background-color: var(--cs-surface);
+  overflow: hidden;
+  margin: 1.15em 0;
+}
+
+.md-typeset .tabbed-labels {
+  background-color: var(--cs-surface-subtle);
+  padding: 0.35rem 0.45rem;
+  gap: 0.25rem;
+  box-shadow: inset 0 -1px 0 var(--cs-border);
+}
+
+.md-typeset .tabbed-labels > label {
+  border-radius: 8px;
+  border-bottom: none !important;
+  padding: 0.42rem 0.88rem;
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: var(--cs-ink-muted);
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.md-typeset .tabbed-labels--linked > label > a {
+  padding: 0;
+}
+
+.md-typeset .tabbed-set > input:first-child:checked ~ .tabbed-labels > :first-child,
+.md-typeset .tabbed-set > input:nth-child(2):checked ~ .tabbed-labels > :nth-child(2),
+.md-typeset .tabbed-set > input:nth-child(3):checked ~ .tabbed-labels > :nth-child(3),
+.md-typeset .tabbed-set > input:nth-child(4):checked ~ .tabbed-labels > :nth-child(4) {
+  background-color: var(--cs-surface);
+  color: var(--cs-primary);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08), 0 0 0 1px var(--cs-border);
+}
+
+.md-typeset .tabbed-content {
+  padding: 0.25rem 1.15rem 0.65rem;
+}
+
+/* Clean mkdocstrings API Cards */
+.doc-object {
+  border-top: 1px solid var(--cs-border);
+  padding-top: 1.1rem;
+  margin-top: 1.4rem;
+}
+
+.doc-heading {
+  font-size: 0.94rem;
+}
+
+/* --------------------------------------------------------------------------
+   6. Script-Generated Clinical Vector Figure Cards (.cs-figure)
+   -------------------------------------------------------------------------- */
+.md-main__inner {
+  margin-top: 1.35rem;
+}
+
+.md-typeset figure.cs-figure {
+  display: block;
+  width: 100%;
+  margin: 1.35rem 0 1.55rem;
+  border: 1px solid var(--cs-border);
+  border-radius: 12px;
+  overflow: hidden;
+  background-color: var(--cs-surface);
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.04);
+}
+
+.md-typeset figure.cs-figure .cs-figure__canvas {
+  background-color: #FFFFFF;
+  padding: 0.85rem 1rem;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+}
+
+.md-typeset figure.cs-figure img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0 auto;
+}
+
+.md-typeset figure.cs-figure figcaption {
+  max-width: 100%;
+  margin: 0;
+  padding: 0.68rem 1.05rem;
+  background-color: var(--cs-surface-subtle);
+  border-top: 1px solid var(--cs-border);
+  font-size: 0.73rem;
+  line-height: 1.55;
+  color: var(--cs-ink-muted);
+  font-style: normal;
+  text-align: left;
+}
+
+.md-typeset figure.cs-figure figcaption strong {
+  color: var(--cs-ink);
+}
+
+/* Clean Footer */
+.md-footer {
+  background-color: var(--cs-surface-subtle);
+  color: var(--cs-ink-muted);
+  border-top: 1px solid var(--cs-border);
+}
+
+.md-footer-meta {
+  background-color: var(--cs-surface-subtle);
+}
+
+.md-footer__link {
+  color: var(--cs-ink);
+}

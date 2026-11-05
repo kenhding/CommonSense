@@ -1,0 +1,44 @@
+{
+  "suite_name": "CommonSense Flagship 3-Visit STN Demo Suite",
+  "subject_label": "DEMO_SUBJECT, STN_01",
+  "patient_id": "DEMO-STN-001",
+  "device_serial": "DEMO-IPG-0001",
+  "ipg_model": "Percept RC (B35300)",
+  "ipg_location": "CHEST_LEFT",
+  "lead_model": "SenSight B33005 (Directional 1-3-3-1, 0.5 mm)",
+  "target": "Bilateral STN",
+  "zero_phi_verified": true,
+  "data_governance": {
+    "data_origin": "deidentified_clinical_recordings",
+    "public_redistribution_authorized": true,
+    "deidentification_summary": {
+      "subject_identifiers": "Replaced across demo_visit1..3 (DEMO_SUBJECT, STN_01 / DEMO-STN-001) and demo.json (DEMO_SUBJECT, VALIDATION_00 / DEMO-VAL-000) with synthetic DOB 1965-01-01T00:00:00Z",
+      "device_serials_and_counters": "Replaced IPG serials with synthetic DEMO-IPG-0001 / DEMO-IPG-0000, stripped lead/extension serials, and replaced cumulative therapy counters with synthetic round values",
+      "timezone_neutralization": "Neutralized ProgrammerTimezoneId and ProgrammerTimezone to UTC and ProgrammerUtcOffset to +00:00 across all demo files",
+      "calendar_date_shifting": "Shifted all session, implant, trend, event, and streaming timestamps by uniform integer-second offsets onto synthetic 2025+ UTC timelines while preserving exact inter-sample and inter-event intervals",
+      "free_text_and_group_labels": "Replaced all hospital/clinician GroupName, ProgramName, DeviceName, and ProgrammerName strings with generic English placeholders and cleared all ClinicianNotes",
+      "physiological_signal_integrity": "100% of intracranial LFP waveforms, FFT spectra, trend logs, stimulation parameters, packet sizes, and contact impedances preserved bit-identically"
+    }
+  },
+  "files": [
+    {
+      "filename": "demo_visit1_mapping.json",
+      "session_date": "2025-01-15T09:30:00.000Z",
+      "size_mb": 2.764,
+      "clinical_stage": "Visit 1 (Baseline): Post-Op 30-Ch Directional Survey + 6-Ch Indefinite Streaming + 8-Day Home cDBS & Wearing-Off"
+    },
+    {
+      "filename": "demo_visit2_titration_calibration.json",
+      "session_date": "2025-04-15T10:00:00.000Z",
+      "size_mb": 2.912,
+      "clinical_stage": "Visit 2 (+3 Months): 7-Step Dose-Response + PATS/PARRM + 15-Day cDBS Run-In to Initial Dual-Threshold aDBS"
+    },
+    {
+      "filename": "demo_visit3_chronic_adbs.json",
+      "session_date": "2025-07-15T11:00:00.000Z",
+      "size_mb": 0.832,
+      "clinical_stage": "Visit 3 (+6 Months): 15-Day Recalibrated aDBS + 48h Outpatient cDBS Fallback + Multi-Symptom FFTs & Impedance"
+    }
+  ],
+  "total_size_mb": 6.508
+}
