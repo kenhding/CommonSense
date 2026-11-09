@@ -1866,6 +1866,51 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
         },
     }
 
+    _MULLER_ELIMINATION_TREE: dict[str, dict[str, str | dict[str, str]]] = {
+        "01": {
+            "23": "0&3",
+            "13": {"23": "0&3", "03": "0", "12": "0", "02": "0"},
+            "03": {"23": "0&3", "13": "0", "12": "0", "02": "0&1"},
+            "12": {"23": "0&3", "13": "0", "03": "0&1", "02": "0&1"},
+            "02": "0&1",
+        },
+        "02": {
+            "23": "3",
+            "13": {"23": "3", "03": "0", "12": "0", "01": "0"},
+            "03": {"23": "0&3", "13": "0", "12": "0", "01": "0&1"},
+            "12": {"23": "0&3", "13": "0", "03": "0", "01": "0&1"},
+            "01": "0&1",
+        },
+        "12": {
+            "13": "3",
+            "23": {"13": "2&3", "03": "3", "02": "3", "01": "0&3"},
+            "03": {"23": "3", "13": "3", "02": "0", "01": "0"},
+            "01": {"23": "0&3", "13": "0", "03": "0", "02": "0&1"},
+            "02": "0",
+        },
+        "03": {
+            "13": "3",
+            "23": {"13": "2&3", "12": "3", "02": "3", "01": "0&3"},
+            "12": {"23": "3", "13": "3", "02": "0", "01": "0"},
+            "01": {"23": "0&3", "13": "0", "12": "0", "02": "0&1"},
+            "02": "0",
+        },
+        "13": {
+            "23": "2&3",
+            "03": {"23": "2&3", "12": "3", "02": "3", "01": "0&3"},
+            "12": {"23": "2&3", "03": "3", "02": "3", "01": "0&3"},
+            "02": {"23": "3", "03": "3", "12": "3", "01": "0"},
+            "01": "0",
+        },
+        "23": {
+            "13": "2&3",
+            "03": {"13": "2&3", "12": "3", "02": "3", "01": "0&3"},
+            "12": {"13": "2&3", "03": "2&3", "02": "3", "01": "0&3"},
+            "02": {"13": "3", "03": "3", "12": "3", "01": "0&3"},
+            "01": "0&3",
+        },
+    }
+
     @classmethod
     def extract_muller_psd_features(
         cls,
@@ -1936,7 +1981,7 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
             selected_pair = sel_node[ranked_desc[2]]
             selection_depth = 3
 
-        elim_node = cls._MULLER_SELECTION_TREE[ranked_asc[0]][ranked_asc[1]]
+        elim_node = cls._MULLER_ELIMINATION_TREE[ranked_asc[0]][ranked_asc[1]]
         if isinstance(elim_node, str):
             eliminated_pair = elim_node
             elimination_depth = 2
@@ -2058,6 +2103,8 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
         arr4_4x4[1, 2] = arr_4x4[0, 1]  # P_02 -> Ring 1
         arr4_4x4[2, 1] = arr_4x4[1, 0]  # P_13 -> Ring 2
         arr_tot_4x4 = np.maximum(arr3_4x4, arr4_4x4)
+        arr_tot_4x4[0, 3] = arr3_4x4[0, 3]
+        arr_tot_4x4[3, 0] = arr3_4x4[3, 0]
 
         m1_vec = arr3_4x4[idx4, anti_idx4]
         m2_vec = arr4_4x4[idx4, anti_idx4]
@@ -3965,6 +4012,22 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                         ),
                     ),
                 }
+                if (
+                    methods["strelow"]["status"] == "missing_inputs"
+                    and strelow_variant == "endpoint_all"
+                    and "strelow_variant" not in p
+                    and all(pk in pure_linear_in for pk in MCR_DIR_HORIZ_PAIRS)
+                ):
+                    methods["strelow"] = (
+                        cls.compute_strelow_directional_estimates(
+                            pure_linear_in,
+                            lead_code,
+                            variant="horizontal_only_2026",
+                            seg_d_override=strelow_horiz_override,
+                            r_mm=r_mm,
+                            band_hz=beta_band,
+                        )
+                    )
                 if extended_8contact:
                     methods["behnke_8contact"] = (
                         cls.compute_behnke_directional_estimates(
@@ -4263,11 +4326,17 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
             ):
                 stab_method = avail_ids[0]
 
+            eff_strelow_variant = (
+                "horizontal_only_2026"
+                if methods["strelow"].get("protocol_id")
+                == "strelow_directional_horizontal_2026_v1"
+                else strelow_variant
+            )
             if stab_method in ("strelow_ring", "muller_ring"):
                 stab_req_pairs: tuple[str, ...] = MCR_RING_REQUIRED_PAIRS
                 stab_contacts: tuple[str, ...] = MCR_RING_4_CONTACTS
             elif stab_method == "strelow" and (
-                strelow_variant == "horizontal_only_2026"
+                eff_strelow_variant == "horizontal_only_2026"
             ):
                 stab_req_pairs = MCR_DIR_HORIZ_PAIRS
                 stab_contacts = MCR_DIR_6SEG_CONTACTS
@@ -4366,7 +4435,7 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                         w_res = cls.compute_strelow_directional_estimates(
                             w_in,
                             lead_code,
-                            variant=strelow_variant,
+                            variant=eff_strelow_variant,
                             seg_d_override=strelow_horiz_override,
                             r_mm=r_mm,
                         )
@@ -4447,6 +4516,24 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                 ]
                 for m_k in agreeing_ids
             ]
+            r2_maj_matches = [
+                (
+                    c,
+                    [
+                        m_k
+                        for m_k, s_r2 in zip(agreeing_ids, agree_r2_sets)
+                        if s_r2 == [c]
+                    ],
+                )
+                for c in contacts
+            ]
+            maj_r2_pairs = [
+                (c, ms)
+                for c, ms in r2_maj_matches
+                if top1_contact is not None
+                and len(ms) >= 2
+                and len(ms) > len(agreeing_ids) / 2.0
+            ]
             single_r2_cands = (
                 [
                     c
@@ -4468,16 +4555,7 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                     dissent_cands[0]
                     if len(dissent_cands) == 1
                     else (
-                        agree_r2_sets[0][0]
-                        if (
-                            top1_contact is not None
-                            and agree_r2_sets
-                            and all(
-                                len(s) == 1 and s[0] == agree_r2_sets[0][0]
-                                for s in agree_r2_sets
-                            )
-                        )
-                        else None
+                        maj_r2_pairs[0][0] if len(maj_r2_pairs) == 1 else None
                     )
                 )
             )
@@ -4495,7 +4573,7 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                             if c_v == top2_contact
                         )
                         if len(dissent_cands) == 1
-                        else f"agreed_rank2:{','.join(agreeing_ids)}"
+                        else f"agreed_rank2:{','.join(maj_r2_pairs[0][1])}"
                     )
                 )
             )
@@ -4766,21 +4844,31 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                     "busch",
                 ):
                     mo = methods[mk]
+                    c_lookup = (
+                        c[0]
+                        if (
+                            mk in ("strelow_ring", "muller_ring")
+                            and len(c) == 2
+                        )
+                        else c
+                    )
                     if (
                         mo["status"] == "available"
                         and mo["ranks"]
-                        and c in mo["ranks"]
+                        and c_lookup in mo["ranks"]
                     ):
                         method_cells[mk] = {
                             "status": "available",
-                            "rank": int(mo["ranks"][c]),
+                            "rank": int(mo["ranks"][c_lookup]),
                             "is_tied_top": bool(
-                                c in mo["top_contacts"]
+                                c_lookup in mo["top_contacts"]
                                 and len(mo["top_contacts"]) > 1
                             ),
-                            "is_top": bool(c in mo["top_contacts"]),
-                            "raw_score": float(mo["raw_scores"][c]),
-                            "relative_score": float(mo["relative_scores"][c]),
+                            "is_top": bool(c_lookup in mo["top_contacts"]),
+                            "raw_score": float(mo["raw_scores"][c_lookup]),
+                            "relative_score": float(
+                                mo["relative_scores"][c_lookup]
+                            ),
                         }
                     else:
                         method_cells[mk] = {
@@ -4816,6 +4904,7 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                         ("behnke", "Behnke"),
                         ("strelow", "Strelow"),
                         ("busch", "Busch"),
+                        ("muller_ring", f"Muller ({c[0]})"),
                     ):
                         mc_i = method_cells[mk_i]
                         if (
@@ -4827,7 +4916,7 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                                 f"{lbl_i} #{mc_i['rank']}{t_tag} "
                                 f"({mc_i['relative_score']:.0f})"
                             )
-                        else:
+                        elif mk_i != "muller_ring":
                             pm_parts.append(f"{lbl_i}: Unavailable")
                     pm_ranks_str = " · ".join(pm_parts)
 

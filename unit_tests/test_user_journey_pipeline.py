@@ -2199,7 +2199,7 @@ class TestUserJourneyPipeline(unittest.TestCase):
         )
         self.assertEqual(
             list(mcr_grid["df"]["Rank"]),
-            ["#2 (Agreed)", "#1 (Agreed)", "—", "—", "—", "—"],
+            ["2nd (Agreed)", "1st (Agreed)", "—", "—", "—", "—"],
         )
 
         # Verify nested secondary sub-tab synchronization across channel tabs

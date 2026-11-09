@@ -2,11 +2,11 @@
 
 Verifies exact numerical consistency (rtol=1e-12, atol=1e-12) between CommonSense's
 vectorized Python implementation and the reference MATLAB implementation by
-Muller et al. (2025), npj Parkinson's Disease 11, 210
+Muller et al. (2025), npj Parkinson's Disease 11:234 (https://doi.org/10.1038/s41531-025-01092-y)
 (OSF: https://doi.org/10.17605/OSF.IO/FZN8D):
   - Extract_PSDFeatures.m + Matlab files - FOOOF/fooof.m + fooof_get_model.m
-  - Compute_PSDFeatures.m (4x4 Arr, Arr1, Arr2, Arr3, Arr4, Arr_tot = max(Arr3, Arr4))
-  - Figure 4 Online Decision Tree (Selection Tree [Top-3] & Elimination Tree [Bottom-3])
+  - Compute_PSDFeatures.m (4x4 Arr, Arr1, Arr2, Arr3, Arr4, Arr_tot)
+  - Figure 4 & Supplementary Fig. 2–3 Online Decision Tree (Selection Tree [Top-3] & Elimination Tree [Bottom-3])
 """
 
 from __future__ import annotations
@@ -141,7 +141,16 @@ def _matlab_compute_psd_features_oracle(
     # MATLAB Arr4(3, 2) = Arr(2, 1) -> 0-based Arr4[2, 1] = Arr[1, 0] (pair 13 -> ring 2)
     arr4[2, 1] = arr[1, 0]
 
-    arr_tot = np.maximum(arr3, arr4)
+    # Compute_PSDFeatures.m lines 133-136:
+    #   Arr_tot(1, 4) = Arr3(1, 4);
+    #   Arr_tot(2, 3) = max(Arr3(2, 3), Arr4(2, 3));
+    #   Arr_tot(3, 2) = max(Arr3(3, 2), Arr4(3, 2));
+    #   Arr_tot(4, 1) = Arr3(4, 1);
+    arr_tot = np.zeros((4, 4), dtype=float)
+    arr_tot[0, 3] = arr3[0, 3]
+    arr_tot[1, 2] = max(float(arr3[1, 2]), float(arr4[1, 2]))
+    arr_tot[2, 1] = max(float(arr3[2, 1]), float(arr4[2, 1]))
+    arr_tot[3, 0] = arr3[3, 0]
     contact_scores = {
         str(pos0): float(arr_tot[pos0, 3 - pos0]) for pos0 in range(4)
     }
@@ -364,10 +373,38 @@ class TestMullerMcrParity(unittest.TestCase):
                 atol=1e-12,
             )
 
+        # Synthetic Regime B (SD-DSP-02): Negative signed features (e.g. negative FOOOF flattened spectra)
+        # must preserve outer-ring Arr3[0, 3] and Arr3[3, 0] rather than clamping to 0.0 via Arr4!
+        signed_neg = {
+            "01": -5.0,
+            "02": -2.0,
+            "03": -4.0,
+            "12": -1.0,
+            "13": -3.0,
+            "23": -6.0,
+        }
+        oracle_neg = _matlab_compute_psd_features_oracle(signed_neg)
+        py_neg = DataProcessor.compute_muller_ring_level_estimates(
+            signed_neg, "3389", allow_signed_features=True
+        )
+        self.assertEqual(py_neg["status"], "available")
+        self.assertAlmostEqual(
+            py_neg["raw_scores"]["0"], (-5.0 - 2.0 - 4.0) / 3.0, places=12
+        )
+        self.assertAlmostEqual(
+            py_neg["raw_scores"]["3"], (-4.0 - 3.0 - 6.0) / 3.0, places=12
+        )
+        for cid in ("0", "1", "2", "3"):
+            self.assertAlmostEqual(
+                py_neg["raw_scores"][cid],
+                oracle_neg["contact_scores"][cid],
+                places=12,
+            )
+
     def test_03_muller_decision_tree_selection_and_elimination_symmetry(
         self,
     ) -> None:
-        """Verify Muller et al. (2025) Fig. 4 Online Decision Tree (Selection + Elimination)."""
+        """Verify Muller et al. (2025) Fig. 4 & Supp. Fig. 2–3 Online Decision Tree (Selection + Elimination)."""
         # 1. Top1=01, Top2=02 -> Step 2 immediate selection of 0&1
         dt1 = DataProcessor.compute_muller_decision_tree_estimates(
             {
@@ -382,10 +419,47 @@ class TestMullerMcrParity(unittest.TestCase):
         self.assertEqual(dt1["selected_pair"], "0&1")
         self.assertEqual(dt1["selected_contacts"], ["0", "1"])
         self.assertEqual(dt1["selection_depth"], 2)
-        # Lowest 3 are 23 (10), 13 (20), 12 (40) -> Elimination tree eliminates 2&3!
+        # Lowest 2 are 23 (10), 13 (20) -> Elimination tree immediately eliminates 2&3 at depth 2!
         self.assertEqual(dt1["eliminated_pair"], "2&3")
+        self.assertEqual(dt1["eliminated_contacts"], ["2", "3"])
+        self.assertEqual(dt1["elimination_depth"], 2)
 
-        # 2. Exact Fig. 4B path (Top1=02, Top2=12, Top3=03 -> 0&1 at depth 3; Top3=13 -> 1&2 at depth 3; Top2=23 -> 1&2 at depth 2)
+        # 2. Published Fig. 4C / Supp. Fig. 3 Elimination Tree examples (SD-DSP-01):
+        #    (a) Lowest 3 = 13 -> 03 -> 01 eliminates TWO contacts {"0", "3"}, leaving {"1", "2"}
+        dt_elim_two = DataProcessor.compute_muller_decision_tree_estimates(
+            {
+                "13": 1.0,
+                "03": 2.0,
+                "01": 3.0,
+                "02": 10.0,
+                "12": 20.0,
+                "23": 30.0,
+            }
+        )
+        self.assertEqual(dt_elim_two["eliminated_pair"], "0&3")
+        self.assertEqual(dt_elim_two["eliminated_contacts"], ["0", "3"])
+        self.assertEqual(dt_elim_two["remaining_contacts"], ["1", "2"])
+        self.assertEqual(dt_elim_two["surviving_pair"], "1&2")
+        self.assertEqual(dt_elim_two["elimination_depth"], 3)
+
+        #    (b) Lowest 3 = 13 -> 03 -> 12 eliminates ONE contact {"3"}, leaving 3 surviving contacts {"0", "1", "2"}
+        dt_elim_one = DataProcessor.compute_muller_decision_tree_estimates(
+            {
+                "13": 1.0,
+                "03": 2.0,
+                "12": 3.0,
+                "01": 10.0,
+                "02": 20.0,
+                "23": 30.0,
+            }
+        )
+        self.assertEqual(dt_elim_one["eliminated_pair"], "3")
+        self.assertEqual(dt_elim_one["eliminated_contacts"], ["3"])
+        self.assertEqual(dt_elim_one["remaining_contacts"], ["0", "1", "2"])
+        self.assertEqual(dt_elim_one["surviving_pair"], "0&1&2")
+        self.assertEqual(dt_elim_one["elimination_depth"], 3)
+
+        # 3. Exact Fig. 4B path (Top1=02, Top2=12, Top3=03 -> 0&1 at depth 3; Top3=13 -> 1&2 at depth 3; Top2=23 -> 1&2 at depth 2)
         dt2_fig4b = DataProcessor.compute_muller_decision_tree_estimates(
             {
                 "02": 95.0,
@@ -427,9 +501,10 @@ class TestMullerMcrParity(unittest.TestCase):
         self.assertEqual(dt2_fast["selected_pair"], "1&2")
         self.assertEqual(dt2_fast["selection_depth"], 2)
 
-        # 3. Mirror symmetry test across all 6! = 720 strict channel rankings:
+        # 4. Mirror symmetry & candidate-set consistency across all 6! = 720 strict channel rankings:
         # Mirroring contact indices (0 <-> 3, 1 <-> 2) must map:
-        #   0&1 <-> 2&3, and 1&2 <-> 1&2
+        #   Selection: 0&1 <-> 2&3, and 1&2 <-> 1&2
+        #   Elimination: 0 <-> 3, 0&1 <-> 2&3, and 0&3 <-> 0&3
         import itertools
 
         mirror_pair = {
@@ -441,6 +516,13 @@ class TestMullerMcrParity(unittest.TestCase):
             "23": "01",
         }
         mirror_out = {"0&1": "2&3", "1&2": "1&2", "2&3": "0&1"}
+        mirror_elim = {
+            "0": "3",
+            "3": "0",
+            "0&1": "2&3",
+            "2&3": "0&1",
+            "0&3": "0&3",
+        }
         all_channels = ("01", "02", "03", "12", "13", "23")
         for perm in itertools.permutations(all_channels):
             vals = {ch: float(6 - i) * 10.0 for i, ch in enumerate(perm)}
@@ -452,10 +534,22 @@ class TestMullerMcrParity(unittest.TestCase):
                 vals_mir
             )
             self.assertIn(res_orig["selected_pair"], ("0&1", "1&2", "2&3"))
+            self.assertNotEqual(
+                res_orig["selection_rank1"], res_orig["selection_rank2"]
+            )
+            self.assertEqual(
+                {res_orig["selection_rank1"], res_orig["selection_rank2"]},
+                set(res_orig["selected_contacts"]),
+            )
             self.assertEqual(
                 res_mir["selected_pair"],
                 mirror_out[res_orig["selected_pair"]],
-                f"Mirror symmetry failed for permutation {perm}",
+                f"Selection mirror symmetry failed for permutation {perm}",
+            )
+            self.assertEqual(
+                res_mir["eliminated_pair"],
+                mirror_elim[res_orig["eliminated_pair"]],
+                f"Elimination mirror symmetry failed for permutation {perm}",
             )
 
     def test_04_end_to_end_mcr_ranking_and_ui_with_muller_method(self) -> None:
@@ -496,16 +590,64 @@ class TestMullerMcrParity(unittest.TestCase):
         self.assertIn("pattern_matrices", h_left["methods"]["muller_ring"])
         self.assertIn("decision_tree", h_left["methods"]["muller_ring"])
 
-        # Step 2 figure and Muller 4x4 procedure figure must build cleanly
+        # Step 2 figure and Muller 4x4 procedure figure must build cleanly and preserve live matrices (SD-UI-01)
         fig_s2 = DataView._build_mcr_step2_weight_matrix_figure(h_left)
         self.assertGreaterEqual(len(fig_s2.data), 2)
         fig_mul = DataView._build_mcr_muller_procedure_figure(h_left)
         self.assertEqual(len(fig_mul.data), 4)
+        pm = h_left["methods"]["muller_ring"]["pattern_matrices"]
+        for trace_idx, mat_key in enumerate(
+            ("arr_4x4", "arr3_row_col_4x4", "arr4_diag_4x4", "arr_tot_4x4")
+        ):
+            z_arr = np.asarray(fig_mul.data[trace_idx].z, dtype=float)
+            np.testing.assert_allclose(
+                z_arr,
+                np.asarray(pm[mat_key], dtype=float),
+                rtol=1e-12,
+                atol=1e-12,
+            )
+            self.assertGreater(float(np.max(np.abs(z_arr))), 0.0)
+            self.assertEqual(
+                tuple(fig_mul.data[trace_idx].x),
+                ("Ring 3", "Ring 2", "Ring 1", "Ring 0"),
+            )
+            self.assertEqual(
+                tuple(fig_mul.data[trace_idx].y),
+                ("Ring 0", "Ring 1", "Ring 2", "Ring 3"),
+            )
 
         # Interactive HTML component must include both Strelow Ring and Muller Ring buttons
         html_str = DataView._build_mcr_interactive_html_component(h_left)
         self.assertIn('data-algo="muller_ring"', html_str)
         self.assertIn('data-algo="strelow_ring"', html_str)
+
+        # Single segment-only pass (Pass 2: 6 horizontal intra-ring segment pairs)
+        # must auto-fallback Strelow to horizontal_only_2026 so summary is assessable
+        pass2_rec = [
+            _synth_bipolar_record(
+                {
+                    "1A-1B": {"tones": [(20.0, 9.5)]},
+                    "1A-1C": {"tones": [(20.0, 8.2)]},
+                    "1B-1C": {"tones": [(20.0, 3.4)]},
+                    "2A-2B": {"tones": [(20.0, 4.1)]},
+                    "2A-2C": {"tones": [(20.0, 3.8)]},
+                    "2B-2C": {"tones": [(20.0, 2.9)]},
+                },
+                hemi="Left",
+            )
+        ]
+        out_pass2 = DataProcessor.prepare_monopolar_review_ranking(
+            pass2_rec,
+            params={
+                "method": "comparison",
+                "feature_mode": "raw_beta",
+                "freq_band": (13.0, 30.0),
+            },
+            raw_json=_lead_raw_json(left_model="B33005"),
+        )
+        h_pass2 = out_pass2["hemispheres"]["Left"]
+        self.assertEqual(h_pass2["methods"]["strelow"]["status"], "available")
+        self.assertEqual(h_pass2["top1_contact"], "1A")
 
         # Unresolved lead geometry fallback
         unavail_geom = DataProcessor.compute_muller_ring_level_estimates(

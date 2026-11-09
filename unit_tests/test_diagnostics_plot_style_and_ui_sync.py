@@ -999,7 +999,7 @@ class TestUploaderStreamingTimelineImpedance(unittest.TestCase):
             }
         )
         self.assertIn('"badge_label": "1"', mcr_html)
-        self.assertIn('"pill_label": "1st 1"', mcr_html)
+        self.assertIn('"pill_label": "1"', mcr_html)
         self.assertIn('"score_label": "1st"', mcr_html)
         self.assertNotIn('"badge_label": "#1 1"', mcr_html)
 

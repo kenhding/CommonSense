@@ -80,7 +80,7 @@
         }
         if (sub) {
           sub.setAttribute("fill", d.txt_col);
-          setOrdinalText(sub, d.score_label, true);
+          setOrdinalText(sub, "", true);
         }
       } else {
         const p = scene.passive_labels ? scene.passive_labels[cid] : null;

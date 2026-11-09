@@ -100,7 +100,21 @@
     "upload.files_loaded_multi_inline": ":material/check_circle: **已加载并按时间顺序合并 {n_files} 个 JSON 文件**{mod_suffix}",
     "sidebar.export_live_trace": "导出实时活动追踪日志 (.json)",
     "sidebar.export_live_trace_help": "在浏览器端即时导出脱敏交互步骤、当前信号处理耗时与看门狗堆栈快照 — 即使后台正在计算也可立即导出。",
-    "sidebar.stacked_queue_expander": "**已叠加模块队列与快速跳转**"
+    "sidebar.stacked_queue_expander": "**已叠加模块队列与快速跳转**",
+    "{2}% Relative Beta Score · Burst &gt;{3}ms: {4}%": "{2}% 相对 Beta 评分 · 簇发 &gt;{3}ms：{4}%",
+    "{6}% Relative Beta Score · Burst &gt;{7}ms: {8}%": "{6}% 相对 Beta 评分 · 簇发 &gt;{7}ms：{8}%",
+    "· Sense {1}": "· 感知通道 {1}",
+    "{1} {2} Trend": "{1} {2} 趋势",
+    "· Reprogrammed: {1}": "· 已重新程控：{1}",
+    "({1} unique)": "（{1} 个不同值）",
+    "Strelow-Weighted Beta Estimate (2022)": "Strelow 距离加权 Beta 估计 (2022)",
+    "Strelow-Derived Endpoint (2022)": "Strelow 端点距离加权 (2022)",
+    ":material/tune: **Published Projection Rules:** **Behnke** (`3D Inverse-Square`), **Strelow** (`Endpoint Distance`), **Busch** (`Vertical×Ring`), and **Muller** (`Pattern-Based Ring`).": ":material/tune: **已发表投影规则：** **Behnke**（`三维距离平方反比`）、**Strelow**（`端点距离加权`）、**Busch**（`纵向×环路`）及 **Muller**（`模式矩阵环路估计`）。",
+    "Behnke is unavailable for ring-only recordings": "Behnke 不适用于纯环形记录",
+    "Muller Ring # (%)": "Muller 环 # (%)",
+    "Contact rank and relative score (%) using Behnke Inverse-Square 3D Midpoint Projection (2025).": "基于 Behnke 三维中点距离平方反比投影法（2025）计算的触点排名与相对得分（%）。",
+    "Contact rank and relative score (%) using Strelow Weighted Endpoint Distance Projection (2022).": "基于 Strelow 端点距离加权投影法（2022）计算的触点排名与相对得分（%）。",
+    "Ring-level rank and relative score (%) using Muller Pattern-Based Ring Projection (2025; Rings 0–3).": "基于 Muller 模式矩阵环路投影法（2025；0–3 环）计算的环形层级排名与相对得分（%）。"
   },
   "phrases": {
     "Adaptive DBS (aDBS) Threshold Zone Residency & Medication / Event LFP Response": "自适应脑深部电刺激 (aDBS) 阈值区间驻留与服药/事件 LFP 响应",
@@ -2333,8 +2347,6 @@
     ":material/neurology: {0} Hemisphere Lead ({1} bipolar ch · {2} pass(es))": ":material/neurology: {0}半球电极（{1} 个双极通道 · {2} 轮扫描）",
     "Fitted 1/(k+f^χ) Knee Slope (b={0}, χ={1})": "拟合的 1/(k+f^χ) 膝点模型斜率（b={0}，χ={1}）",
     "Fitted 1/f^χ Slope (b={0}, χ={1})": "拟合的 1/f^χ 斜率（b={0}，χ={1}）",
-    "{2}% Relative Beta Score · Burst &gt;{3}ms: {4}%": "{2}% 相对 Beta 评分 · 簇发 &gt;{3}ms：{4}%",
-    "{6}% Relative Beta Score · Burst &gt;{7}ms: {8}%": "{6}% 相对 Beta 评分 · 簇发 &gt;{7}ms：{8}%",
     "{0} · Anode +": "{0} · 阳极 +",
     "&nbsp; :blue-badge[{0} Custom Channel Fit]": "&nbsp; :blue-badge[{0} 个通道自定义拟合]",
     "Lead Level {0} (d = {1} mm)": "电极层级 {0}（d = {1} mm）",
@@ -2378,10 +2390,7 @@
     "+{0} s inter-recording pause": "记录间暂停 +{0} s",
     "{0} s ({1} ms · {2} packet{3})": "{0} s（{1} ms · {2} 个数据包{3}）",
     "Episode {0}: {1} → {2} ({3}, {4} pts)": "记录片段 {0}：{1} → {2}（{3}，{4} 个采样点）",
-    "· Sense {1}": "· 感知通道 {1}",
-    "{1} {2} Trend": "{1} {2} 趋势",
     "{0} (+{1} files)": "{0}（另有 {1} 个文件）",
-    "· Reprogrammed: {1}": "· 已重新程控：{1}",
     "{0} days ({1} → {2})": "{0} 天（{1} → {2}）",
     "{0} [Mismatch]": "{0} [不一致]",
     "<b>Event: {0}</b> (#{1}{2})": "<b>事件：{0}</b>（#{1}{2}）",
@@ -2418,7 +2427,6 @@
     "between neighbouring fitted {0} peaks": "相邻已拟合 {0} 峰值之间",
     "Window Center: %{x:.1f} s<br>{0} Peak CF(t): %{y:.2f} Hz<br>Periodic Prominence PW(t): %{customdata[0]:.2f} log10 a.u.<br>Aperiodic Exponent χ(t): %{customdata[1]:.2f}<extra></extra>": "时间窗中心：%{x:.1f} s<br>{0} 峰值中心频率 CF(t)：%{y:.2f} Hz<br>周期峰突出度 PW(t)：%{customdata[0]:.2f} log10 a.u.<br>非周期指数 χ(t)：%{customdata[1]:.2f}<extra></extra>",
     "{0} Ω vs. Visit 1": "相较第 1 次随访 {0} Ω",
-    "({1} unique)": "（{1} 个不同值）",
     "{0} JSON file(s)": "{0} 个 JSON 文件",
     "**Clinician Programmer:** `v{0}`": "**临床程控仪：** `v{0}`",
     "**Time Zone:** `{0}`": "**时区：** `{0}`",
@@ -2732,6 +2740,8 @@
     "{0} samples/cycle": "{0} 采样点/周期",
     "Repetition interval of one stimulation or subharmonic artifact cycle (T = fs / f = {0} sample intervals at 250 Hz).": "单个刺激或次谐波伪迹周期的重复间隔（250 Hz 下 T = fs / f = {0} 个采样间隔）。",
     ":material/fact_check: **{0}: `{1}`** ({2}) &nbsp;|&nbsp; Strelow Ring (1/d): **`{3}`** · Muller Pattern (2025): **`{4}`**": ":material/fact_check: **{0}：`{1}`**（{2}） &nbsp;|&nbsp; Strelow 环形 (1/d)：**`{3}`** · Muller 模式 (2025)：**`{4}`**",
-    ":material/account_tree: **Online Decision Tree (Fig. 4B–C):** Selection Tree (`{0}`) → Best Rings **`{1}`** (Rank #1: **`Ring {2}`**, Rank #2: **`Ring {3}`**) &nbsp;|&nbsp; Elimination Tree (`{4}`) → Eliminate **`{5}`** (Surviving Best: **`{6}`**)": ":material/account_tree: **在线决策树（图 4B–C）：** 优选树（`{0}`）→ 最佳环组合 **`{1}`**（第 1 名：**`环 {2}`**，第 2 名：**`环 {3}`**） &nbsp;|&nbsp; 排除树（`{4}`）→ 排除环组合 **`{5}`**（保留最优组合：**`{6}`**）"
+    ":material/account_tree: **Online Decision Tree (Fig. 4B–C):** Selection Tree (`{0}`) → Best Rings **`{1}`** (Rank #1: **`Ring {2}`**, Rank #2: **`Ring {3}`**) &nbsp;|&nbsp; Elimination Tree (`{4}`) → Eliminate **`{5}`** (Surviving Best: **`{6}`**)": ":material/account_tree: **在线决策树（图 4B–C）：** 优选树（`{0}`）→ 最佳环组合 **`{1}`**（第 1 名：**`环 {2}`**，第 2 名：**`环 {3}`**） &nbsp;|&nbsp; 排除树（`{4}`）→ 排除环组合 **`{5}`**（保留最优组合：**`{6}`**）",
+    ":material/fact_check: **{0}: `{1}`** ({2}) &nbsp;|&nbsp; Strelow Ring: **`{3}`** · Muller Pattern (2025): **`{4}`**": ":material/fact_check: **{0}：`{1}`**（{2}） &nbsp;|&nbsp; Strelow 环形：**`{3}`** · Muller 模式 (2025)：**`{4}`**",
+    ":material/fact_check: **{0}: `{1}`** ({2}) &nbsp;|&nbsp; Behnke: **`{3}`** · Strelow: **`{4}`** · Busch: **`{5}`** · Muller Ring: **`{6}`**": ":material/fact_check: **{0}：`{1}`**（{2}） &nbsp;|&nbsp; Behnke：**`{3}`** · Strelow：**`{4}`** · Busch：**`{5}`** · Muller 环形：**`{6}`**"
   }
 }

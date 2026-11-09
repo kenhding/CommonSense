@@ -2349,9 +2349,9 @@ class TestMcrMethodContracts(unittest.TestCase):
         self.assertIn("Dissenting #1 (Behnke)", kpi_b)
         self.assertIsNotNone(df_b)
         df_b_idx = df_b.set_index("Contact")
-        self.assertEqual(str(df_b_idx.loc["2C", "Rank"]), "#1 (Agreed)")
+        self.assertEqual(str(df_b_idx.loc["2C", "Rank"]), "1st (Agreed)")
         self.assertEqual(
-            str(df_b_idx.loc["2B", "Rank"]), "Dissenting #1 (Behnke)"
+            str(df_b_idx.loc["2B", "Rank"]), "Dissenting 1st (Behnke)"
         )
         self.assertEqual(str(df_b_idx.loc["1A", "Rank"]), "—")
 
@@ -2442,7 +2442,7 @@ class TestMcrMethodContracts(unittest.TestCase):
             self.assertIn(f"Contact {exp_t1}", kpi_c)
             self.assertIn(exp_badge, kpi_c)
             df_c_idx = df_c.set_index("Contact")
-            self.assertEqual(str(df_c_idx.loc[exp_t1, "Rank"]), "#1 (Agreed)")
+            self.assertEqual(str(df_c_idx.loc[exp_t1, "Rank"]), "1st (Agreed)")
             if exp_t2 is not None:
                 self.assertIn(f"Contact {exp_t2}", kpi_c)
                 self.assertEqual(kpi_c.count(f"Contact {exp_t1}"), 1)
@@ -2469,7 +2469,7 @@ class TestMcrMethodContracts(unittest.TestCase):
         self.assertIsNone(h_2of2["top2_source"])
         self.assertIsNone(h_2of2["ranking_source_method"])
 
-        # Direct producer verification of 3/3 unanimous with split #2 vs shared #2 contact
+        # Direct producer verification of 3/3 unanimous with majority #2 vs shared #2 contact
         pots_u = {
             "0": -25.0 * base_wave,
             "1A": 14.0 * base_wave,
@@ -2496,8 +2496,8 @@ class TestMcrMethodContracts(unittest.TestCase):
         )["hemispheres"]["Left"]
         self.assertEqual(h_unanim["agreement"]["status"], "unanimous")
         self.assertEqual(h_unanim["top1_contact"], "1A")
-        self.assertIsNone(h_unanim["top2_contact"])
-        self.assertIsNone(h_unanim["top2_source"])
+        self.assertEqual(h_unanim["top2_contact"], "1C")
+        self.assertEqual(h_unanim["top2_source"], "agreed_rank2:behnke,strelow")
         self.assertIsNone(h_unanim["ranking_source_method"])
 
         pair_amps_unanim_r2 = {

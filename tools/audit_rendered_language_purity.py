@@ -248,6 +248,7 @@ UNIVERSAL_SCIENTIFIC_TOKENS: frozenset[str] = frozenset(
         "Strelow",
         "Busch",
         "Behnke",
+        "Muller",
         "Tinkhauser",
         "Tort",
         "Morlet",

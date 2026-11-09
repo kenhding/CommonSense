@@ -100,7 +100,21 @@
     "upload.files_loaded_multi_inline": ":material/check_circle: **{n_files} JSON files loaded** & merged chronologically{mod_suffix}",
     "sidebar.export_live_trace": "Export Live Activity Trace (.json)",
     "sidebar.export_live_trace_help": "Instantly exports anonymized UI steps, active DSP stage timings, and watchdog stack traces in the browser — works even while Python is busy computing.",
-    "sidebar.stacked_queue_expander": "**Stacked Queue & Jump Links**"
+    "sidebar.stacked_queue_expander": "**Stacked Queue & Jump Links**",
+    "{2}% Relative Beta Score · Burst &gt;{3}ms: {4}%": "{2}% Relative Beta Score · Burst &gt;{3}ms: {4}%",
+    "{6}% Relative Beta Score · Burst &gt;{7}ms: {8}%": "{6}% Relative Beta Score · Burst &gt;{7}ms: {8}%",
+    "· Sense {1}": "· Sense {1}",
+    "{1} {2} Trend": "{1} {2} Trend",
+    "· Reprogrammed: {1}": "· Reprogrammed: {1}",
+    "({1} unique)": "({1} unique)",
+    "Strelow-Weighted Beta Estimate (2022)": "Strelow-Weighted Beta Estimate (2022)",
+    "Strelow-Derived Endpoint (2022)": "Strelow-Derived Endpoint (2022)",
+    ":material/tune: **Published Projection Rules:** **Behnke** (`3D Inverse-Square`), **Strelow** (`Endpoint Distance`), **Busch** (`Vertical×Ring`), and **Muller** (`Pattern-Based Ring`).": ":material/tune: **Published Projection Rules:** **Behnke** (`3D Inverse-Square`), **Strelow** (`Endpoint Distance`), **Busch** (`Vertical×Ring`), and **Muller** (`Pattern-Based Ring`).",
+    "Behnke is unavailable for ring-only recordings": "Behnke is unavailable for ring-only recordings",
+    "Muller Ring # (%)": "Muller Ring # (%)",
+    "Contact rank and relative score (%) using Behnke Inverse-Square 3D Midpoint Projection (2025).": "Contact rank and relative score (%) using Behnke Inverse-Square 3D Midpoint Projection (2025).",
+    "Contact rank and relative score (%) using Strelow Weighted Endpoint Distance Projection (2022).": "Contact rank and relative score (%) using Strelow Weighted Endpoint Distance Projection (2022).",
+    "Ring-level rank and relative score (%) using Muller Pattern-Based Ring Projection (2025; Rings 0–3).": "Ring-level rank and relative score (%) using Muller Pattern-Based Ring Projection (2025; Rings 0–3)."
   },
   "phrases": {
     "Adaptive DBS (aDBS) Threshold Zone Residency & Medication / Event LFP Response": "Adaptive DBS (aDBS) Threshold Zone Residency & Medication / Event LFP Response",
@@ -2333,8 +2347,6 @@
     ":material/neurology: {0} Hemisphere Lead ({1} bipolar ch · {2} pass(es))": ":material/neurology: {0} Hemisphere Lead ({1} bipolar ch · {2} pass(es))",
     "Fitted 1/(k+f^χ) Knee Slope (b={0}, χ={1})": "Fitted 1/(k+f^χ) Knee Slope (b={0}, χ={1})",
     "Fitted 1/f^χ Slope (b={0}, χ={1})": "Fitted 1/f^χ Slope (b={0}, χ={1})",
-    "{2}% Relative Beta Score · Burst &gt;{3}ms: {4}%": "{2}% Relative Beta Score · Burst &gt;{3}ms: {4}%",
-    "{6}% Relative Beta Score · Burst &gt;{7}ms: {8}%": "{6}% Relative Beta Score · Burst &gt;{7}ms: {8}%",
     "{0} · Anode +": "{0} · Anode +",
     "&nbsp; :blue-badge[{0} Custom Channel Fit]": "&nbsp; :blue-badge[{0} Custom Channel Fit]",
     "Lead Level {0} (d = {1} mm)": "Lead Level {0} (d = {1} mm)",
@@ -2378,10 +2390,7 @@
     "+{0} s inter-recording pause": "+{0} s inter-recording pause",
     "{0} s ({1} ms · {2} packet{3})": "{0} s ({1} ms · {2} packet{3})",
     "Episode {0}: {1} → {2} ({3}, {4} pts)": "Episode {0}: {1} → {2} ({3}, {4} pts)",
-    "· Sense {1}": "· Sense {1}",
-    "{1} {2} Trend": "{1} {2} Trend",
     "{0} (+{1} files)": "{0} (+{1} files)",
-    "· Reprogrammed: {1}": "· Reprogrammed: {1}",
     "{0} days ({1} → {2})": "{0} days ({1} → {2})",
     "{0} [Mismatch]": "{0} [Mismatch]",
     "<b>Event: {0}</b> (#{1}{2})": "<b>Event: {0}</b> (#{1}{2})",
@@ -2418,7 +2427,6 @@
     "between neighbouring fitted {0} peaks": "between neighbouring fitted {0} peaks",
     "Window Center: %{x:.1f} s<br>{0} Peak CF(t): %{y:.2f} Hz<br>Periodic Prominence PW(t): %{customdata[0]:.2f} log10 a.u.<br>Aperiodic Exponent χ(t): %{customdata[1]:.2f}<extra></extra>": "Window Center: %{x:.1f} s<br>{0} Peak CF(t): %{y:.2f} Hz<br>Periodic Prominence PW(t): %{customdata[0]:.2f} log10 a.u.<br>Aperiodic Exponent χ(t): %{customdata[1]:.2f}<extra></extra>",
     "{0} Ω vs. Visit 1": "{0} Ω vs. Visit 1",
-    "({1} unique)": "({1} unique)",
     "{0} JSON file(s)": "{0} JSON file(s)",
     "**Clinician Programmer:** `v{0}`": "**Clinician Programmer:** `v{0}`",
     "**Time Zone:** `{0}`": "**Time Zone:** `{0}`",
@@ -2732,6 +2740,8 @@
     "{0} samples/cycle": "{0} samples/cycle",
     "Repetition interval of one stimulation or subharmonic artifact cycle (T = fs / f = {0} sample intervals at 250 Hz).": "Repetition interval of one stimulation or subharmonic artifact cycle (T = fs / f = {0} sample intervals at 250 Hz).",
     ":material/fact_check: **{0}: `{1}`** ({2}) &nbsp;|&nbsp; Strelow Ring (1/d): **`{3}`** · Muller Pattern (2025): **`{4}`**": ":material/fact_check: **{0}: `{1}`** ({2}) &nbsp;|&nbsp; Strelow Ring (1/d): **`{3}`** · Muller Pattern (2025): **`{4}`**",
-    ":material/account_tree: **Online Decision Tree (Fig. 4B–C):** Selection Tree (`{0}`) → Best Rings **`{1}`** (Rank #1: **`Ring {2}`**, Rank #2: **`Ring {3}`**) &nbsp;|&nbsp; Elimination Tree (`{4}`) → Eliminate **`{5}`** (Surviving Best: **`{6}`**)": ":material/account_tree: **Online Decision Tree (Fig. 4B–C):** Selection Tree (`{0}`) → Best Rings **`{1}`** (Rank #1: **`Ring {2}`**, Rank #2: **`Ring {3}`**) &nbsp;|&nbsp; Elimination Tree (`{4}`) → Eliminate **`{5}`** (Surviving Best: **`{6}`**)"
+    ":material/account_tree: **Online Decision Tree (Fig. 4B–C):** Selection Tree (`{0}`) → Best Rings **`{1}`** (Rank #1: **`Ring {2}`**, Rank #2: **`Ring {3}`**) &nbsp;|&nbsp; Elimination Tree (`{4}`) → Eliminate **`{5}`** (Surviving Best: **`{6}`**)": ":material/account_tree: **Online Decision Tree (Fig. 4B–C):** Selection Tree (`{0}`) → Best Rings **`{1}`** (Rank #1: **`Ring {2}`**, Rank #2: **`Ring {3}`**) &nbsp;|&nbsp; Elimination Tree (`{4}`) → Eliminate **`{5}`** (Surviving Best: **`{6}`**)",
+    ":material/fact_check: **{0}: `{1}`** ({2}) &nbsp;|&nbsp; Strelow Ring: **`{3}`** · Muller Pattern (2025): **`{4}`**": ":material/fact_check: **{0}: `{1}`** ({2}) &nbsp;|&nbsp; Strelow Ring: **`{3}`** · Muller Pattern (2025): **`{4}`**",
+    ":material/fact_check: **{0}: `{1}`** ({2}) &nbsp;|&nbsp; Behnke: **`{3}`** · Strelow: **`{4}`** · Busch: **`{5}`** · Muller Ring: **`{6}`**": ":material/fact_check: **{0}: `{1}`** ({2}) &nbsp;|&nbsp; Behnke: **`{3}`** · Strelow: **`{4}`** · Busch: **`{5}`** · Muller Ring: **`{6}`**"
   }
 }

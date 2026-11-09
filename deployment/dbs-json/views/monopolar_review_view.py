@@ -73,8 +73,8 @@ class MonopolarReviewView(ViewMixinHost):
                 "Projection method",
                 options=[
                     "Multi-Method Comparison & Agreement (Default)",
-                    "Behnke Inverse-Square (1/d², 2025)",
-                    "Strelow-Weighted Beta Estimate (1/d, 2022)",
+                    "Behnke Inverse-Square (2025)",
+                    "Strelow-Weighted Beta Estimate (2022)",
                     "Busch Frequency-Ratio Projection (2023)",
                     "Strelow-Derived Ring-Level Estimate (4 Rings)",
                     "Muller Pattern-Based Ring Estimate (4 Rings, 2025)",
@@ -90,8 +90,9 @@ class MonopolarReviewView(ViewMixinHost):
             )
             st.caption(
                 ":material/tune: **Published Projection Rules:** "
-                "**Behnke** (`1/d²`), **Strelow** (`1/d`), **Busch** "
-                "(`Vertical×Ring`), and **Muller** (`Pattern-Based Ring`)."
+                "**Behnke** (`3D Inverse-Square`), **Strelow** "
+                "(`Endpoint Distance`), **Busch** (`Vertical×Ring`), and "
+                "**Muller** (`Pattern-Based Ring`)."
             )
         if "Muller" in str(method_label):
             method = "muller_ring"
@@ -451,10 +452,10 @@ class MonopolarReviewView(ViewMixinHost):
                 "Not applicable to directional segment scope"
             ),
             "behnke_ring_only_disabled": tr_text(
-                "Behnke 1/d² is unavailable for ring-only recordings"
+                "Behnke is unavailable for ring-only recordings"
             ),
             "behnke_ring_only_unavailable": tr_text(
-                "Behnke 1/d² is unavailable for ring-only recordings"
+                "Behnke is unavailable for ring-only recordings"
             ),
             "no_beta_support": tr_text(
                 "No periodic peak support in target frequency band"
@@ -1715,6 +1716,19 @@ class MonopolarReviewView(ViewMixinHost):
                             if is_v_ring
                             else "Per-Method Ranks (Euc · Str · Bus)"
                         )
+
+                        def _ord_v_txt(n_val: int) -> str:
+                            n_i = int(n_val)
+                            suf = {1: "st", 2: "nd", 3: "rd"}.get(n_i, "th")
+                            return f"{n_i}{suf}"
+
+                        def _fmt_v_ord_str(txt_val: str) -> str:
+                            return re.sub(
+                                r"#(\d+)\b",
+                                lambda m: _ord_v_txt(int(m.group(1))),
+                                str(txt_val),
+                            )
+
                         v_top1_cid = str(v_data.get("top1_contact") or "")
                         v_top2_cid = str(v_data.get("top2_contact") or "")
                         v_top2_src = str(v_data.get("top2_source") or "")
@@ -1728,19 +1742,20 @@ class MonopolarReviewView(ViewMixinHost):
                             "strelow": "Strelow",
                             "busch": "Busch",
                         }.get(v_dissent_key, v_dissent_key.capitalize())
+                        v_dissent_hdr = _fmt_v_ord_str(tr_text("Dissenting #1"))
                         v_top2_rk_lbl = (
-                            f"{tr_text('Dissenting #1')} ({v_dissent_lbl})"
+                            f"{v_dissent_hdr} ({v_dissent_lbl})"
                             if v_dissent_key
-                            else f"#2 ({tr_text('Agreed')})"
+                            else f"2nd ({tr_text('Agreed')})"
                         )
                         df_contacts_action = pd.DataFrame(
                             [
                                 {
                                     "Rank": (
-                                        f"#{r['rank']}"
+                                        _ord_v_txt(int(r["rank"]))
                                         if r.get("rank") is not None
                                         else (
-                                            f"#1 ({tr_text('Agreed')})"
+                                            f"1st ({tr_text('Agreed')})"
                                             if (
                                                 v_top1_cid
                                                 and str(r.get("contact"))
@@ -1758,7 +1773,7 @@ class MonopolarReviewView(ViewMixinHost):
                                         )
                                     ),
                                     "Contact": r["contact"],
-                                    ("Beta Score & Tier"): (
+                                    ("Beta Score & Tier"): _fmt_v_ord_str(
                                         f"{float(r['rel_pct']):.1f}% · "
                                         + tr_text(
                                             str(r.get("cluster", "—")).split(
@@ -1772,8 +1787,8 @@ class MonopolarReviewView(ViewMixinHost):
                                             ).split(" (", maxsplit=1)[0]
                                         )
                                     ),
-                                    method_col_lbl: r.get(
-                                        "per_method_ranks_str", "—"
+                                    method_col_lbl: _fmt_v_ord_str(
+                                        r.get("per_method_ranks_str", "—")
                                     ),
                                     "Reliability & Fit Check": r.get(
                                         "reliability_status",
@@ -1863,7 +1878,9 @@ class MonopolarReviewView(ViewMixinHost):
                         def _fmt_m_col(rk_v, pct_v) -> str:
                             if rk_v is None or pct_v is None:
                                 return "N/A"
-                            return f"#{rk_v} ({float(pct_v):.1f}%)"
+                            return (
+                                f"{_ord_v_txt(int(rk_v))} ({float(pct_v):.1f}%)"
+                            )
 
                         with st.expander(
                             (
@@ -1876,7 +1893,7 @@ class MonopolarReviewView(ViewMixinHost):
                                 [
                                     {
                                         "Rank": (
-                                            f"#{r['rank']}"
+                                            _ord_v_txt(int(r["rank"]))
                                             if r.get("rank") is not None
                                             else "—"
                                         ),
@@ -1898,6 +1915,10 @@ class MonopolarReviewView(ViewMixinHost):
                                         ("Busch # (%)"): _fmt_m_col(
                                             r.get("rank_busch"),
                                             r.get("rel_pct_busch"),
+                                        ),
+                                        ("Muller Ring # (%)"): _fmt_m_col(
+                                            r.get("rank_muller_ring"),
+                                            r.get("rel_pct_muller_ring"),
                                         ),
                                         "FOOOF Periodic (%)": (
                                             round(float(r["fooof_rel_pct"]), 1)
@@ -2015,7 +2036,7 @@ class MonopolarReviewView(ViewMixinHost):
                                 ":material/fact_check: **"
                                 f"{tr_text('Ring-contact ranking')}: `"
                                 f"{ens_disp}`** ({ens_vtype_v}) &nbsp;|&nbsp; "
-                                f"Strelow Ring (1/d): **`{str_r_disp}`** · "
+                                f"Strelow Ring: **`{str_r_disp}`** · "
                                 f"Muller Pattern (2025): **`{mul_r_disp}`**"
                             )
                         else:
@@ -2042,13 +2063,21 @@ class MonopolarReviewView(ViewMixinHost):
                                 or top1_map.get("busch")
                                 or "N/A"
                             )
+                            mul_d_disp = (
+                                (v_methods.get("muller_ring") or {}).get(
+                                    "unique_top_contact"
+                                )
+                                or top1_map.get("muller_ring")
+                                or "N/A"
+                            )
                             st.caption(
                                 ":material/fact_check: **"
                                 f"{tr_text('Method agreement')}: `"
                                 f"{ens_disp}`** ({ens_vtype_v}) &nbsp;|&nbsp; "
-                                f"Behnke 1/d²: **`{euc_disp}`** · "
-                                f"Strelow 1/d: **`{str_disp}`** · "
-                                f"Busch: **`{bus_disp}`**"
+                                f"Behnke: **`{euc_disp}`** · "
+                                f"Strelow: **`{str_disp}`** · "
+                                f"Busch: **`{bus_disp}`** · "
+                                f"Muller Ring: **`{mul_d_disp}`**"
                             )
 
                     _render_lead_view_and_table(h_data, "single")
@@ -3538,7 +3567,14 @@ class MonopolarReviewView(ViewMixinHost):
         methods = h_data.get("methods") or {}
         mul_obj = methods.get("muller_ring") or {}
         p_mats = mul_obj.get("pattern_matrices") or {}
-        ring_labels = ["Ring 0", "Ring 1", "Ring 2", "Ring 3"]
+        row_labels = [
+            f"Ring {r}"
+            for r in (p_mats.get("row_labels") or ("0", "1", "2", "3"))
+        ]
+        col_labels = [
+            f"Ring {c}"
+            for c in (p_mats.get("col_labels") or ("3", "2", "1", "0"))
+        ]
         fig = make_subplots(
             rows=1,
             cols=4,
@@ -3552,20 +3588,22 @@ class MonopolarReviewView(ViewMixinHost):
             horizontal_spacing=0.06,
         )
         stages = (
-            ("Arr", "Arr (Bipolar)", "Blues"),
-            ("Arr3", "Arr3 (Method 1)", "Teal"),
-            ("Arr4", "Arr4 (Method 2)", "Purples"),
-            ("Arr_tot", "Arr_tot = max(Arr3, Arr4)", "YlOrRd"),
+            ("arr_4x4", "Arr", "Arr (Bipolar)", "Blues"),
+            ("arr3_row_col_4x4", "Arr3", "Arr3 (Method 1)", "Teal"),
+            ("arr4_diag_4x4", "Arr4", "Arr4 (Method 2)", "Purples"),
+            ("arr_tot_4x4", "Arr_tot", "Arr_tot = max(Arr3, Arr4)", "YlOrRd"),
         )
         zero_4x4 = [[0.0, 0.0, 0.0, 0.0]] * 4
-        for col_idx, (mat_key, title_lbl, cmap) in enumerate(stages, start=1):
-            raw_mat = p_mats.get(mat_key) or zero_4x4
+        for col_idx, (mat_key, leg_key, title_lbl, cmap) in enumerate(
+            stages, start=1
+        ):
+            raw_mat = p_mats.get(mat_key, p_mats.get(leg_key)) or zero_4x4
             mat_np = np.asarray(raw_mat, dtype=float)
             fig.add_trace(
                 go.Heatmap(
-                    z=np.round(mat_np, 4),
-                    x=ring_labels,
-                    y=ring_labels,
+                    z=mat_np,
+                    x=col_labels,
+                    y=row_labels,
                     colorscale=cmap,
                     text=np.round(mat_np, 2),
                     texttemplate="%{text:.2f}",
@@ -3773,8 +3811,8 @@ class MonopolarReviewView(ViewMixinHost):
         }
         method_full_label = {
             "comparison": tr_text("Method Comparison & Agreement"),
-            "behnke": tr_text("Behnke Inverse-Square (1/d², 2025)"),
-            "strelow": tr_text("Strelow-Derived Endpoint (1/d, 2022)"),
+            "behnke": tr_text("Behnke Inverse-Square (2025)"),
+            "strelow": tr_text("Strelow-Derived Endpoint (2022)"),
             "busch": tr_text("Busch Vertical×Ring (2023)"),
             "strelow_ring": tr_text("Strelow-derived ring-level estimate"),
             "muller_ring": tr_text("Muller Pattern-Based Ring Estimate (2025)"),
@@ -3926,7 +3964,7 @@ class MonopolarReviewView(ViewMixinHost):
                         )
                         rank_badge = f"1st · {ag_pres_lbl}"
                         score_lbl = "1st"
-                        pill_lbl = f"1st {_hemi_lbl(cid)}"
+                        pill_lbl = _hemi_lbl(cid)
                         clust_v = "Agreed #1"
                     elif is_agreed_r2 and cid == top2_cid_h:
                         rk = 2
@@ -3935,7 +3973,7 @@ class MonopolarReviewView(ViewMixinHost):
                         ag_r2_lbl = _fmt_ord_str(tr_text("Agreed #2"))
                         rank_badge = f"2nd · {ag_r2_lbl}"
                         score_lbl = "2nd"
-                        pill_lbl = f"2nd {_hemi_lbl(cid)}"
+                        pill_lbl = _hemi_lbl(cid)
                         clust_v = "Agreed #2"
                     elif m_badges:
                         rk = None
@@ -3946,7 +3984,7 @@ class MonopolarReviewView(ViewMixinHost):
                         )
                         nom_lbl = _fmt_ord_str(tr_text(nom_key))
                         score_lbl = f"{marker_str}: 1st"
-                        pill_lbl = f"{_hemi_lbl(cid)} ({nom_lbl}: {marker_str})"
+                        pill_lbl = _hemi_lbl(cid)
                         rank_badge = f"{nom_lbl} ({marker_str})"
                         clust_v = nom_key
                     elif has_any_avail:
@@ -3968,7 +4006,7 @@ class MonopolarReviewView(ViewMixinHost):
                         tonal_rk = 99
                         badge_lbl = _hemi_lbl(cid)
                         score_lbl = tr_text("Unavailable")
-                        pill_lbl = f"{_hemi_lbl(cid)} (—)"
+                        pill_lbl = _hemi_lbl(cid)
                         rank_badge = tr_text("Estimate unavailable")
                         clust_v = "Estimate unavailable"
                     rk_shift = 0
@@ -3980,7 +4018,7 @@ class MonopolarReviewView(ViewMixinHost):
                     tonal_rk = 99
                     badge_lbl = _hemi_lbl(cid)
                     score_lbl = "—"
-                    pill_lbl = f"{_hemi_lbl(cid)} (—)"
+                    pill_lbl = _hemi_lbl(cid)
                     rank_badge = cls._format_mcr_method_reason(m_obj)
                     clust_v = rank_badge
                     rk_shift = 0
@@ -4006,12 +4044,12 @@ class MonopolarReviewView(ViewMixinHost):
                     if cid in top_cids and is_tied_method:
                         tonal_rk = 2
                         score_lbl = f"1st ({tr_text('Tied')})"
-                        pill_lbl = f"1st ({tr_text('Tied')}) {_hemi_lbl(cid)}"
+                        pill_lbl = _hemi_lbl(cid)
                         rank_badge = tr_text("Tied highest scores")
                     else:
                         tonal_rk = rk if rk in (1, 2) else 3
                         score_lbl = _ord_txt(rk)
-                        pill_lbl = f"{_ord_txt(rk)} {_hemi_lbl(cid)}"
+                        pill_lbl = _hemi_lbl(cid)
                         rank_badge = _ord_txt(rk)
 
                 fill_hex, txt_col, stroke_col, stroke_w, bar_hex = (
@@ -4124,7 +4162,7 @@ class MonopolarReviewView(ViewMixinHost):
         passive_labels = {
             c: {
                 "hemi_label": _hemi_lbl(c),
-                "sub_label": (tr_text("Passive Ring") if len(c) == 1 else "—"),
+                "sub_label": (tr_text("Passive Ring") if len(c) == 1 else ""),
                 "metal_grad": f"url(#{dom_id}_metalGrad)",
             }
             for c in all_tpl_cids
@@ -4434,7 +4472,7 @@ class MonopolarReviewView(ViewMixinHost):
                 f'<th scope="col">{html.escape(c)}</th>' for c in seg_cols
             )
             tr_rows: list[str] = []
-            for mk_row in ("behnke", "strelow", "busch"):
+            for mk_row in ("behnke", "strelow", "busch", "muller_ring"):
                 m_row_obj = methods.get(mk_row) or {}
                 m_row_lbl = html.escape(method_full_label.get(mk_row, mk_row))
                 if m_row_obj.get("status") == "available":
@@ -4444,10 +4482,14 @@ class MonopolarReviewView(ViewMixinHost):
                     tied_r = len(tops_r) > 1
                     td_cells: list[str] = []
                     for c_col in seg_cols:
-                        rk_c = rks_r.get(c_col)
-                        rel_c = rels_r.get(c_col)
+                        rk_c = rks_r.get(c_col, rks_r.get(c_col[:1]))
+                        rel_c = rels_r.get(c_col, rels_r.get(c_col[:1]))
                         if rk_c is not None and rel_c is not None:
-                            is_t1 = c_col in tops_r or int(rk_c) == 1
+                            is_t1 = (
+                                c_col in tops_r
+                                or c_col[:1] in tops_r
+                                or int(rk_c) == 1
+                            )
                             cls_cell = (
                                 (
                                     "mcr-matrix-cell mcr-matrix-cell--top1"

@@ -288,15 +288,23 @@ _AGGRID_HEADER_TOOLTIPS: dict[str, str] = {
     ),
     "Euclidean # (%)": (
         "Contact rank and relative score (%) using Behnke Inverse-Square 3D "
-        "Midpoint Projection (1/d², 2025)."
+        "Midpoint Projection (2025)."
+    ),
+    "Behnke # (%)": (
+        "Contact rank and relative score (%) using Behnke Inverse-Square 3D "
+        "Midpoint Projection (2025)."
     ),
     "Strelow # (%)": (
         "Contact rank and relative score (%) using Strelow Weighted Endpoint "
-        "Distance Projection (1/d, 2022)."
+        "Distance Projection (2022)."
     ),
     "Busch # (%)": (
         "Contact rank and relative score (%) using Busch Frequency-Resolved "
         "Vertical-Pair × Flanking-Ring Projection (2023; 1A–2C only)."
+    ),
+    "Muller Ring # (%)": (
+        "Ring-level rank and relative score (%) using Muller Pattern-Based "
+        "Ring Projection (2025; Rings 0–3)."
     ),
     "Pair Code": "Internal canonical electrode pair code.",
     "Fit Config": (
