@@ -883,6 +883,7 @@ class UserJourneySimulator:
             patch(
                 "streamlit.segmented_control", side_effect=_st_segmented_control
             ),
+            patch("streamlit.pills", side_effect=_st_segmented_control),
             patch("streamlit.multiselect", side_effect=_st_multiselect),
             patch("streamlit.slider", side_effect=_st_slider),
             patch("streamlit.select_slider", side_effect=_st_select_slider),
@@ -1966,7 +1967,7 @@ class TestUserJourneyPipeline(unittest.TestCase):
         )
         self.assertTrue(reload_model.is_snapshot_mode)
         self.assertTrue(
-            any("App Clinical Snapshot Loaded" in m for m in s3.markdowns)
+            any("Session Snapshot Loaded" in m for m in s3.markdowns)
         )
         self.assertTrue(
             any(

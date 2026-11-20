@@ -146,6 +146,18 @@
   text-align: left;
   border-radius: 5px;
 }
+#{{DOM_ID}} .mcr-method-matrix .mcr-matrix-exp-hdr {
+  font-size: 9.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #64748B;
+  background: #F8FAFC;
+  border-top: 1px dashed #CBD5E1;
+  border-bottom: 1px solid #E2E8F0;
+  padding: 4px 6px 3px 4px;
+  text-align: left;
+}
 #{{DOM_ID}} .mcr-grid {
   display: grid;
   grid-template-columns: minmax(0, 1.38fr) minmax(0, 1fr);
@@ -272,11 +284,6 @@
   font-weight: 600;
   pointer-events: none;
   user-select: none;
-}
-#{{DOM_ID}} .mcr-svg-callout {
-  font-size: 10.5px;
-  font-weight: 700;
-  fill: #1E293B;
 }
 #{{DOM_ID}} .mcr-inspector {
   display: flex;

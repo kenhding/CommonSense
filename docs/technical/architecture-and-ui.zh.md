@@ -10,7 +10,7 @@ CommonSense 采用清晰的 **四层模块化 Python 架构**，既可确定性�
 flowchart TD
     UI["第 3 层：临床视图层 (view.py + views/*.py)<br/>Streamlit 与 Plotly 图表、AgGrid 表格、SVG 电极示意图"]
     CTRL["第 4 层：工作流控制器 (controller.py)<br/>临床预设路由、会话状态同步与计算缓存编排"]
-    MODEL["第 2 层：领域数据模型层 (model.py + core/*)<br/>多 JSON 纵向合并、状态水合、临床快照与报告导出"]
+    MODEL["第 2 层：领域数据模型层 (model.py + core/*)<br/>多 JSON 纵向合并、状态水合、会话快照与摘要报告导出"]
     DSP["第 1 层：纯信号处理引擎 (processor.py + dsp/*.py)<br/>零 Streamlit/UI 依赖 — NumPy、SciPy、PyWavelets、FOOOF"]
 
     CTRL --> UI
@@ -22,9 +22,10 @@ flowchart TD
 | 架构分层 | 源码模块路径 | 模块边界契约 |
 |---|---|---|
 | **第 1 层 — 纯数字信号处理引擎** | `dsp/*.py`, `processor.py` | **严禁引入 `streamlit` 或任何 UI 依赖。** 仅接收强类型 NumPy 数组与标准 Python 字典，返回纯数学结果结构体，便于无头自动化测试与离线大规模队列验证。 |
-| **第 2 层 — 领域数据模型与核心服务** | `model.py`, `core/config.py`, `core/session_store.py`, `core/report_exporter.py` | 负责多 JSON 按时间纵向合并与去重、电极三维几何参数库、零拷贝 `float64` 信号缓冲区紧缩、`.json` 临床快照序列化，以及独立 `.html` 报告与多语言病历摘要生成。 |
+| **第 2 层 — 领域数据模型与核心服务** | `model.py`, `core/config.py`, `core/session_store.py`, `core/report_exporter.py` | 负责多 JSON 按时间纵向合并与去重、电极三维几何参数库、零拷贝 `float64` 信号缓冲区紧缩、`.json` 会话快照序列化，以及独立 `.html` 摘要报告与多语言病历摘要生成。 |
 | **第 3 层 — 临床可视化视图层** | `view.py`, `views/*.py`, `assets/*` | 渲染交互式 Plotly 图表、AgGrid 筛选表，以及外部化的 CSS/JS/SVG 视觉模板与本地化字典（`core/asset_loader.py`、`core/i18n.py`）。 |
 | **第 4 层 — 控制器与应用入口** | `controller.py`, `main.py`, `entrypoint.py` | 统筹单模态聚焦/多模态平铺导航、数据集指纹缓存失效控制，以及面板级零患者隐私（Zero-PHI）异常隔离边界。 |
+| **无界面 Python 工具箱与智能体 SDK** | `commonsense_dbs/__init__.py`, `engine.py`, `tools_api.py` | **零 UI 依赖（不加载 `streamlit`、`plotly`、`st_aggrid`）。** 通过 `PerceptSession`（`32` 个公开接口成员：`27` 个实例方法、`3` 个加载器、`2` 个属性）与 `ENGINE_TOOL_SCHEMAS`（`22` 个 JSON-Schema 工具）完整封装全部 10 类 Percept 模态与信号处理引擎。详见 [Python 工具箱与智能体 SDK](python-toolbox-and-api.md)。 |
 
 ### 单文件云部署拓扑编译器（`tools/build_deployment.py`）
 面向 Streamlit Community Cloud 在线演示环境（`deployment/dbs-json/main.py`），`tools/build_deployment.py` 通过抽象语法树（AST）校验对模块化源码树进行拓扑缝合，并自动同步静态资源 `assets/` 与示例数据 `demo_data/`：

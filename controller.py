@@ -18,7 +18,11 @@ from core.config import (
     DEMO_DATASET_SCOPES,
     GAP_THRESHOLD_HOURS,
     infer_default_band_code,
+    is_non_assignable_widget_state_key,
     resolve_biomarker_band_spec,
+    resolve_canonical_mcr_method,
+    resolve_display_timezone,
+    sanitize_utc_offset_minutes,
 )
 from core.diagnostics import (
     FlightRecorder,
@@ -39,6 +43,10 @@ from core.session_store import (
     KEY_BANDPASS_SETTINGS_KEY,
     KEY_CLINICIAN_NOTES,
     KEY_DEFAULT_BAND_CODE,
+    KEY_DISPLAY_TZ_LABEL,
+    KEY_DISPLAY_TZ_MODE,
+    KEY_DISPLAY_TZ_OFFSET_MIN,
+    KEY_DISPLAY_TZ_SOURCE,
     KEY_ECG_DIAGNOSTICS_LATEST,
     KEY_ECG_FULL_CACHE_KEY,
     KEY_ECG_GATE_SUMMARIES,
@@ -157,6 +165,11 @@ class DataController:
                     _invoke_panel()
             else:
                 _invoke_panel()
+            refresh_export_fn = getattr(
+                self._view, "refresh_detached_export_packet", None
+            )
+            if callable(refresh_export_fn):
+                refresh_export_fn(self._model, self._export_context)
 
         if not self._can_use_panel_fragment():
             _guarded_body()
@@ -187,6 +200,13 @@ class DataController:
             meta=meta,
             sensitive_terms=sensitive_terms,
         )
+        fb_slot = (
+            st.empty()
+            if isinstance(
+                st.session_state.get("_pending_bug_report_feedback"), dict
+            )
+            else None
+        )
         try:
             yield
         except Exception as exc:  # pylint: disable=broad-exception-caught
@@ -208,6 +228,14 @@ class DataController:
             self._view.display_clinical_error_boundary_card(
                 report, key_suffix=key_suffix or panel_name
             )
+        else:
+            rem_fb = st.session_state.pop("_pending_bug_report_feedback", None)
+            if fb_slot is not None and isinstance(rem_fb, dict):
+                fb_msg = str(rem_fb.get("message") or "")
+                if rem_fb.get("ok"):
+                    fb_slot.success(f":material/check_circle: {fb_msg}")
+                else:
+                    fb_slot.warning(f":material/warning: {fb_msg}")
 
     def _resolve_active_target_band(
         self,
@@ -272,6 +300,85 @@ class DataController:
             records, mcr_params
         )
 
+    def _get_snapshot_archived_mcr(
+        self, display_name: str
+    ) -> dict[str, Any] | None:
+        """Return a detached copy of an archived experimental MCR payload."""
+        if not getattr(self._model, "is_snapshot_mode", False):
+            return None
+        snap_pre = getattr(self._model, "snapshot_precomputed", None) or {}
+        if not isinstance(snap_pre, dict):
+            return None
+        arch_map = snap_pre.get("archived_mcr")
+        if isinstance(arch_map, dict):
+            cand = arch_map.get(display_name)
+            if isinstance(cand, dict) and cand.get(
+                "archived_experimental_result"
+            ):
+                return copy.deepcopy(cand)
+        mod_slot = snap_pre.get(display_name)
+        if isinstance(mod_slot, dict):
+            cand_m = mod_slot.get("archived_mcr_data")
+            if isinstance(cand_m, dict) and cand_m.get(
+                "archived_experimental_result"
+            ):
+                return copy.deepcopy(cand_m)
+        for cand_fb in (
+            (snap_pre.get("mcr") or {}).get(display_name)
+            if isinstance(snap_pre.get("mcr"), dict)
+            else None,
+            mod_slot.get("mcr_data") if isinstance(mod_slot, dict) else None,
+        ):
+            if isinstance(cand_fb, dict) and cand_fb.get(
+                "archived_experimental_result"
+            ):
+                return copy.deepcopy(cand_fb)
+        return None
+
+    @staticmethod
+    def _clear_mcr_experimental_session_keys() -> None:
+        """Reset experimental MCR opt-in and protocol keys in session state."""
+        for k_raw in list(st.session_state.keys()):
+            if not isinstance(k_raw, str):
+                continue
+            if k_raw.endswith("_mcr_extension_protocol"):
+                st.session_state.pop(k_raw, None)
+            elif k_raw.endswith("_mcr_experimental_extensions"):
+                st.session_state[k_raw] = False
+            elif (
+                k_raw.endswith("_mcr_method")
+                and resolve_canonical_mcr_method(st.session_state.get(k_raw))
+                == "behnke_ring_normalized"
+            ):
+                st.session_state.pop(k_raw, None)
+
+    @staticmethod
+    def _collect_pipeline_record_ids(
+        pipeline_data: list[dict[str, Any]],
+    ) -> list[str]:
+        """Extract canonical raw record IDs contributing to `pipeline_data`."""
+        seen: set[str] = set()
+        ordered: list[str] = []
+        for rec_entry in pipeline_data or []:
+            if not isinstance(rec_entry, dict):
+                continue
+            for ch_k, ch_v in rec_entry.items():
+                if ch_k == "key" or not isinstance(ch_v, dict):
+                    continue
+                src_ids = ch_v.get("_source_record_ids")
+                if isinstance(src_ids, (list, tuple)) and src_ids:
+                    for rid in src_ids:
+                        rid_s = str(rid or "")
+                        if rid_s and rid_s not in seen:
+                            seen.add(rid_s)
+                            ordered.append(rid_s)
+                else:
+                    rid_one = str(ch_v.get("_record_id") or "")
+                    if rid_one and rid_one not in seen:
+                        seen.add(rid_one)
+                        ordered.append(rid_one)
+        return ordered
+
     def _handle_streaming_data(self, display_name, get_records_func) -> None:
         store = SessionStateStore(st.session_state)
         self._view.display_header(display_name)
@@ -289,6 +396,13 @@ class DataController:
         self._export_context.get("precomputed_plot_data", {}).pop(
             display_name, None
         )
+        archived_exp_top = self._get_snapshot_archived_mcr(display_name)
+        if archived_exp_top is not None:
+            self._export_context.setdefault(
+                "precomputed_plot_data", {}
+            ).setdefault("archived_mcr", {})[display_name] = copy.deepcopy(
+                archived_exp_top
+            )
         if selected_records is not None and not selected_records.empty:
             # ── Compact 4-Column Streaming Workbench Toolbar ──────────────────
             tb_col_ch, tb_col_denoise, tb_col_win, tb_col_filt = st.columns(
@@ -433,6 +547,11 @@ class DataController:
                         st.warning(
                             tr_text("Select at least one channel to continue.")
                         )
+                        if archived_exp_top is not None:
+                            vw = self._view
+                            vw.display_archived_experimental_mcr_readonly(
+                                archived_exp_top, raw_inputs_absent=False
+                            )
                         return
                 else:
                     selected_channels = all_channels
@@ -441,6 +560,9 @@ class DataController:
             pipeline_data = self._filter_pipeline_channels(
                 clone_timedomain_records_shallow(brainsense_timedomain_data),
                 selected_channels,
+            )
+            selected_record_ids = self._collect_pipeline_record_ids(
+                pipeline_data
             )
 
             # ── Recording Time-Interval Selector inside Popover ──────────────
@@ -1056,6 +1178,10 @@ class DataController:
                             )
                         )
 
+            if archived_exp_top is not None:
+                precomp_mod["archived_mcr_data"] = copy.deepcopy(
+                    archived_exp_top
+                )
             if not isinstance(getattr(self, "_export_context", None), dict):
                 self._export_context = {}
             self._export_context.setdefault("streaming", {})[display_name] = {
@@ -1067,6 +1193,8 @@ class DataController:
                 "stitch_enabled": stitch_enabled,
                 "virtual_ring_enabled": virtual_ring_enabled,
                 "selected_channels": list(selected_channels),
+                "selected_record_ids": list(selected_record_ids),
+                "selected_channels_for_record_ids": list(selected_channels),
                 "interval_range": interval_range,
                 "concatenate_gaps": concatenate_gaps,
                 "selected_denoising_methods": list(selected_denoising_methods),
@@ -1120,6 +1248,14 @@ class DataController:
                         )
             self._sync_streaming_fragment_export_state(
                 display_name, subpanel_state, precomp_mod
+            )
+        elif archived_exp_top is not None:
+            raw_absent = all_records_df is None or (
+                isinstance(all_records_df, pd.DataFrame)
+                and all_records_df.empty
+            )
+            self._view.display_archived_experimental_mcr_readonly(
+                archived_exp_top, raw_inputs_absent=raw_absent
             )
 
     def _sync_streaming_fragment_export_state(
@@ -1179,6 +1315,10 @@ class DataController:
                 return "burst-fooof"
             case "Cross-Frequency Coupling":
                 return "cfc"
+            case "Adaptive Stimulation Threshold Zone Residency":
+                return "adbs-residency"
+            case "Peri-Event LFP Response":
+                return "peri-event"
             case (
                 "Circadian Actigraphy Heatmap"
                 | "2D Circadian Actigraphy Heatmap"
@@ -1760,12 +1900,23 @@ class DataController:
                             pipeline_data, mcr_params
                         )
                     if isinstance(mcr_data, dict):
+                        mcr_data = dict(mcr_data)
                         triage_rep = (
                             getattr(self, "_clinical_triage_report", None) or {}
                         )
                         mcr_data["flagged_contacts_by_hemi"] = triage_rep.get(
                             "flagged_contacts_by_hemi", {}
                         )
+                    archived_exp = self._get_snapshot_archived_mcr(display_name)
+                    if archived_exp is not None:
+                        precomp_mod["archived_mcr_data"] = copy.deepcopy(
+                            archived_exp
+                        )
+                        self._export_context.setdefault(
+                            "precomputed_plot_data", {}
+                        ).setdefault("archived_mcr", {})[
+                            display_name
+                        ] = copy.deepcopy(archived_exp)
                     precomp_mod["mcr_data"] = mcr_data
                     precomp_mod["mcr_ranking"] = mcr_data
                     self._sync_streaming_fragment_export_state(
@@ -1774,8 +1925,13 @@ class DataController:
                     self._export_context.setdefault(
                         "precomputed_plot_data", {}
                     ).setdefault("mcr", {})[display_name] = mcr_data
+                    if archived_exp is not None:
+                        self._view.display_archived_experimental_mcr_readonly(
+                            archived_exp, raw_inputs_absent=False
+                        )
                     self._view.display_monopolar_review_ranking(
-                        mcr_data, key_prefix=display_name + "_mcr"
+                        mcr_data,
+                        key_prefix=display_name + "_mcr",
                     )
                 finally:
                     mcr_loading_banner.empty()
@@ -2066,8 +2222,12 @@ class DataController:
                     show_thresholds = self._view.display_lfp_threshold_toggle(
                         key=display_name
                     )
+                    show_amp_limits = self._view.display_lfp_amp_limits_toggle(
+                        key=display_name
+                    )
                 else:
                     show_thresholds = False
+                    show_amp_limits = False
                     st.caption(
                         ":material/info: No adaptive sensing thresholds "
                         "configured for active group."
@@ -2107,12 +2267,16 @@ class DataController:
                 )
 
         # ── Tier 1 Cache: Extracted & Filtered Plot Data ──
+        tz_off_min = sanitize_utc_offset_minutes(
+            st.session_state.get(KEY_DISPLAY_TZ_OFFSET_MIN, 0)
+        )
         data_cache_key = (
             dataset_fingerprint,
             display_name,
             tuple(selected_dates) if selected_dates else None,
             lfp_trend_outlier_threshold,
             gap_thresh,
+            tz_off_min,
         )
         snap_lfp_precomp = (
             (
@@ -2130,6 +2294,7 @@ class DataController:
             "selected_dates": list(selected_dates) if selected_dates else [],
             "outlier_threshold": lfp_trend_outlier_threshold,
             "gap_threshold_hours": gap_thresh,
+            "utc_offset_minutes": tz_off_min,
         }
         cached_lfp_plot = store.get_lfp_timeline_cache(data_cache_key)
         if cached_lfp_plot is not None:
@@ -2150,6 +2315,7 @@ class DataController:
                 "outlier_threshold": lfp_trend_outlier_threshold,
                 "gap_threshold_hours": gap_thresh,
                 "raw_json": self._model.json_data,
+                "utc_offset_minutes": tz_off_min,
             }
             lfp_extract_banner = self._view.display_loading_banner(
                 "Loading & computing LFP Timeline records — please wait..."
@@ -2195,8 +2361,31 @@ class DataController:
                 show_rangeslider_override=show_rangeslider,
             )
 
+        disp_all_events = DataProcessor.shift_event_logs_for_display(
+            all_timeline_events, utc_offset_minutes=tz_off_min
+        )
+        if (
+            tz_off_min != 0
+            and isinstance(selected_events, pd.DataFrame)
+            and not selected_events.empty
+        ):
+            disp_selected_events: Any = pd.DataFrame(
+                DataProcessor.shift_event_logs_for_display(
+                    selected_events.to_dict(orient="records"),
+                    utc_offset_minutes=tz_off_min,
+                )
+            )
+        else:
+            disp_selected_events = selected_events
+
+        is_cmp_timeline = False
+        cmp_target_sess = None
         if has_timeline_pts and nav_res is not None:
-            if nav_res.get("mode") == "compare":
+            is_cmp_timeline = nav_res.get("mode") == "compare"
+            cmp_target_sess = (
+                nav_res.get("session_b") if is_cmp_timeline else None
+            )
+            if is_cmp_timeline:
                 lfp_cmp_banner = self._view.display_loading_banner(
                     "Loading & rendering side-by-side episode comparison — "
                     "please wait..."
@@ -2207,9 +2396,10 @@ class DataController:
                         session_a=nav_res["session_a"],
                         session_b=nav_res["session_b"],
                         sync_y=nav_res.get("sync_y", True),
-                        selected_events=selected_events,
+                        selected_events=disp_selected_events,
                         use_subplots=use_subplots,
                         show_thresholds=show_thresholds,
+                        show_amp_limits=show_amp_limits,
                         show_rolling_trend=show_rolling_trend,
                         smooth_window=smooth_window,
                         smooth_method=smooth_method,
@@ -2225,9 +2415,10 @@ class DataController:
                 try:
                     self._view.display_lfp_trend_logs(
                         plot_data_to_show,
-                        selected_events,
+                        disp_selected_events,
                         use_subplots=use_subplots,
                         show_thresholds=show_thresholds,
+                        show_amp_limits=show_amp_limits,
                         x_range=x_range,
                         show_rangeslider=show_rangeslider,
                         show_rolling_trend=show_rolling_trend,
@@ -2238,33 +2429,41 @@ class DataController:
                 finally:
                     lfp_plot_banner.empty()
 
-            # Adaptive DBS zone residency & med response
-            self._view.display_adbs_threshold_residency_and_event_response(
-                plot_data_to_show,
-                selected_events=selected_events,
-                all_events=all_timeline_events,
-                x_range=x_range,
-                key=display_name + "_adbs_res",
-            )
-
         lfp_precomp_entry = {
             "param_signature": current_lfp_sig,
             "lfp_log_plot_data": plot_data_to_show,
             "active_thresholds": active_thresholds,
         }
 
-        # Circadian actigraphy & event snapshot spectra
+        # Flush Docked Lens Bar: Residency, Peri-Event, Circadian & Event PSD
+        n_tl_events = (
+            len(all_timeline_events) if all_timeline_events is not None else 0
+        )
+        n_snap_events = 0
         lfp_additional_info = []
         if lfp_log_plot_data:
-            lfp_additional_info = ["Circadian Actigraphy Heatmap"]
+            lfp_additional_info = [
+                "Adaptive Stimulation Threshold Zone Residency"
+            ]
+            if n_tl_events > 0:
+                lfp_additional_info.append("Peri-Event LFP Response")
+            lfp_additional_info.append("Circadian Actigraphy Heatmap")
             all_snap_events = self._model.get_event_log_dates(
                 snapshot_only=True,
                 filter_by_selected_dates=True,
             )
-            if all_snap_events:
+            n_snap_events = (
+                len(all_snap_events) if all_snap_events is not None else 0
+            )
+            if n_snap_events > 0:
                 lfp_additional_info.append(
                     "Patient Event Frequency Snapshot Spectrum (PSD)"
                 )
+        self._view.timeline_lens_counts = {
+            "Peri-Event LFP Response": n_tl_events,
+            "Patient Event Frequency Snapshot Spectrum (PSD)": n_snap_events,
+            "Patient Event Frequency Snapshot Spectrum": n_snap_events,
+        }
 
         selected_lfp_additional_info = self._view.display_data_selection(
             "View Additional Information",
@@ -2308,6 +2507,10 @@ class DataController:
                         x_range=x_range,
                         selected_events=selected_events,
                         lfp_precomp_entry=lfp_precomp_entry,
+                        all_timeline_events=disp_all_events,
+                        display_selected_events=disp_selected_events,
+                        is_compare_mode=is_cmp_timeline,
+                        compare_target_session=cmp_target_sess,
                     )
 
         self._export_context.setdefault("precomputed_plot_data", {})[
@@ -2322,9 +2525,59 @@ class DataController:
         x_range: Any,
         selected_events: Any,
         lfp_precomp_entry: dict[str, Any],
+        all_timeline_events: Any = None,
+        display_selected_events: Any = None,
+        is_compare_mode: bool = False,
+        compare_target_session: dict[str, Any] | None = None,
     ) -> None:
         """Render an isolated Chronic LFP Timeline additional sub-panel."""
         match info:
+            case "Adaptive Stimulation Threshold Zone Residency":
+                self._emit_subpanel_anchor(
+                    display_name,
+                    "adbs-residency",
+                    "sidebar.sub_adbs_residency",
+                    "Threshold Residency & Output",
+                    remove_spec=(
+                        "multi",
+                        "LFP_additional_info",
+                        ("Adaptive Stimulation Threshold Zone Residency",),
+                    ),
+                )
+                self._view.display_adbs_threshold_residency_panel(
+                    plot_data_to_show,
+                    x_range=x_range,
+                    key=display_name + "_adbs_res",
+                    is_compare_mode=is_compare_mode,
+                    compare_target_session=compare_target_session,
+                )
+            case "Peri-Event LFP Response":
+                self._emit_subpanel_anchor(
+                    display_name,
+                    "peri-event",
+                    "sidebar.sub_peri_event",
+                    "Peri-Event Response",
+                    remove_spec=(
+                        "multi",
+                        "LFP_additional_info",
+                        ("Peri-Event LFP Response",),
+                    ),
+                )
+                self._view.display_peri_event_lfp_response_panel(
+                    plot_data_to_show,
+                    selected_events=(
+                        display_selected_events
+                        if display_selected_events is not None
+                        else selected_events
+                    ),
+                    all_events=all_timeline_events,
+                    x_range=x_range,
+                    key=display_name + "_adbs_res",
+                    is_compare_mode=is_compare_mode,
+                    compare_target_session=compare_target_session,
+                    show_divider=False,
+                    default_scope="all_dates",
+                )
             case (
                 "Circadian Actigraphy Heatmap"
                 | "2D Circadian Actigraphy Heatmap"
@@ -2866,6 +3119,7 @@ class DataController:
         dataset_changed = store.sync_dataset_fingerprint(dataset_fingerprint)
         if dataset_changed:
             DataProcessor.clear_dsp_caches()
+            self._clear_mcr_experimental_session_keys()
             st.session_state.pop("_applied_clinical_visit_preset", None)
             st.session_state.pop("_preset_expected_modalities", None)
             st.session_state.pop(KEY_VISIT_PRESET, None)
@@ -2908,6 +3162,7 @@ class DataController:
                     ),
                 )
 
+        self._model.dataset_fingerprint = dataset_fingerprint
         if dataset_changed or KEY_DEFAULT_BAND_CODE not in st.session_state:
             store.set_default_band_code(
                 infer_default_band_code(self._model.json_data)
@@ -2935,8 +3190,30 @@ class DataController:
                 snap_ui = getattr(self._model, "snapshot_ui_state", {}) or {}
                 for ui_k, ui_v in snap_ui.items():
                     try:
+                        ui_ks = str(ui_k)
+                        if (
+                            ui_ks == "_clinician_notes_owner_id"
+                            or is_non_assignable_widget_state_key(ui_ks, ui_v)
+                        ):
+                            continue
+                        if ui_ks.endswith("_last_scope_sig"):
+                            st.session_state.pop(ui_ks, None)
+                            continue
+                        if ui_ks.endswith("_mcr_extension_protocol"):
+                            st.session_state.pop(ui_ks, None)
+                            continue
+                        if ui_ks.endswith("_mcr_experimental_extensions"):
+                            st.session_state[ui_ks] = False
+                            continue
+                        if (
+                            ui_ks.endswith("_mcr_method")
+                            and resolve_canonical_mcr_method(ui_v)
+                            == "behnke_ring_normalized"
+                        ):
+                            st.session_state.pop(ui_ks, None)
+                            continue
                         st.session_state[ui_k] = ui_v
-                        if "_tw_table_" in str(ui_k):
+                        if "_tw_table_" in ui_ks:
                             st.session_state[f"{ui_k}__owner_fp"] = (
                                 dataset_fingerprint
                             )
@@ -3174,6 +3451,17 @@ class DataController:
                         phase="sidebar_start",
                     )
                 )
+                tz_init_min, tz_init_lbl, tz_init_src = (
+                    resolve_display_timezone(
+                        mode=st.session_state.get(KEY_DISPLAY_TZ_MODE, "auto"),
+                        device_raw_offset=getattr(
+                            self._model, "device_utc_offset_raw", ""
+                        ),
+                    )
+                )
+                st.session_state[KEY_DISPLAY_TZ_OFFSET_MIN] = tz_init_min
+                st.session_state[KEY_DISPLAY_TZ_LABEL] = tz_init_lbl
+                st.session_state[KEY_DISPLAY_TZ_SOURCE] = tz_init_src
                 self._view.display_info_sidebar(
                     self._model.patient_info,
                     self._model.dev_info,
@@ -3183,6 +3471,16 @@ class DataController:
                         self._model, "clinical_sidebar_summary", None
                     ),
                     available_modalities=self._model.data_summary,
+                )
+                self._export_context["display_tz_offset_min"] = int(
+                    st.session_state.get(KEY_DISPLAY_TZ_OFFSET_MIN, 0) or 0
+                )
+                self._export_context["display_tz_label"] = str(
+                    st.session_state.get(KEY_DISPLAY_TZ_LABEL, "UTC") or "UTC"
+                )
+                self._export_context["display_tz_source"] = str(
+                    st.session_state.get(KEY_DISPLAY_TZ_SOURCE, "device")
+                    or "device"
                 )
                 mod_summary = getattr(
                     self._model, "modality_file_summary", None
@@ -3258,7 +3556,7 @@ class DataController:
 
                 # ── Bottom Export Report Section (JSON Snapshot + HTML) ──
                 with self._isolated_panel_boundary(
-                    "Export Report & Clinical Snapshot",
+                    "Export Summary Report & Session Snapshot",
                     key_suffix="bottom_export_section",
                 ):
                     self._view.display_bottom_export_report_section(

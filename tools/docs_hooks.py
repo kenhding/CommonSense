@@ -2,7 +2,13 @@
 
 import ast
 from pathlib import Path
+import re
 from typing import Any
+
+_ELLIPSIS_SPAN_RE = re.compile(
+    r'(<span class="md-ellipsis">)(.*?)(</span>)', re.DOTALL
+)
+_TAG_OR_UNDERSCORE_RE = re.compile(r"(<[^>]+>)|_")
 
 
 def on_config(config: Any) -> Any:
@@ -28,3 +34,16 @@ def on_config(config: Any) -> Any:
 def on_page_markdown(markdown: str, *, config: Any, **_kwargs: Any) -> str:
     """Expand the release marker in each language's manual."""
     return markdown.replace("{{ app_version }}", config["extra"]["app_version"])
+
+
+def _inject_wbr(match: re.Match[str]) -> str:
+    """Insert `<wbr>` after text underscores inside `.md-ellipsis` spans."""
+    inner = _TAG_OR_UNDERSCORE_RE.sub(
+        lambda tok: tok.group(1) or "_<wbr>", match.group(2)
+    )
+    return f"{match.group(1)}{inner}{match.group(3)}"
+
+
+def on_post_page(output: str, **_kwargs: Any) -> str:
+    """Allow underscore line breaks inside sidebar `.md-ellipsis` spans."""
+    return _ELLIPSIS_SPAN_RE.sub(_inject_wbr, output)

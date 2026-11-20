@@ -4,14 +4,33 @@ Layer 1 — Pure DSP. Zero UI dependencies (no streamlit, plotly, or st_aggrid
 imports).
 """
 
-from datetime import datetime
+from collections.abc import Mapping
 import re
+from typing import Any
 
 import numpy as np
 import pandas as pd
 
-from core.config import resolve_lead_spec
-from core.session_store import is_clinician_notes_owner_matching_model
+from core.config import (
+    clean_enum_token,
+    combine_clinician_and_patient_context_notes,
+    extract_lead_configuration_items,
+    finite_float_val,
+    format_streaming_summary_lines,
+    normalize_bedside_tw_entries,
+    parse_awake_hours_pair,
+    resolve_lead_spec,
+    resolve_summary_lfp_plot_data,
+    resolve_summary_timezone_info,
+    shift_iso_timestamp_str,
+    summarize_model_events_and_modalities,
+)
+from core.session_store import (
+    KEY_PATIENT_CLINICAL_NOTE,
+    KEY_PATIENT_CLINICAL_TAGS,
+    KEY_RESIDENCY_AWAKE_HOURS,
+    is_ui_state_owner_matching_model,
+)
 from dsp.monopolar_review import MonopolarReviewProcessor
 from dsp.timeline import TimelineProcessor
 
@@ -22,24 +41,13 @@ class DeviceLeadProcessor(TimelineProcessor, MonopolarReviewProcessor):
     @staticmethod
     def _extract_lead_metadata_from_json(raw_json: dict | None) -> dict:
         """Extract per-hemisphere `MedtronicLeadSpec` geometry metadata."""
-        if not isinstance(raw_json, dict):
-            return {}
-        lead_cfg = raw_json.get("LeadConfiguration")
-        lead_items: list = []
-        if isinstance(lead_cfg, dict):
-            lead_items = lead_cfg.get("Final") or lead_cfg.get("Initial") or []
-        elif isinstance(lead_cfg, list):
-            lead_items = lead_cfg
-
         out: dict[str, dict] = {}
-        for item in lead_items or []:
-            if not isinstance(item, dict):
-                continue
-            hemi_raw = str(item.get("Hemisphere") or "")
+        for item in extract_lead_configuration_items(raw_json):
+            hemi_u = str(item.get("Hemisphere") or "").upper()
             hemi = (
                 "Left"
-                if "Left" in hemi_raw
-                else ("Right" if "Right" in hemi_raw else "")
+                if "LEFT" in hemi_u
+                else ("Right" if "RIGHT" in hemi_u else "")
             )
             spec = resolve_lead_spec(str(item.get("Model") or ""))
             if hemi and spec is not None:
@@ -135,17 +143,18 @@ class DeviceLeadProcessor(TimelineProcessor, MonopolarReviewProcessor):
             return int(m.group(1)), (m.group(2) or "").upper()
         return None, ""
 
-    @staticmethod
+    @classmethod
     def _classify_ohm_zone(
+        cls,
         ohm: float | None,
         short_ohm: float = 250.0,
         watch_ohm: float = 3000.0,
         high_ohm: float = 4000.0,
     ) -> str:
         """Classify contact impedance (Ohm) into clinical health zones."""
-        if ohm is None or not np.isfinite(float(ohm)):
+        val = cls._parse_finite_ohm(ohm)
+        if not np.isfinite(val):
             return "missing"
-        val = float(ohm)
         if val < short_ohm:
             return "short"
         if val > high_ohm:
@@ -153,6 +162,19 @@ class DeviceLeadProcessor(TimelineProcessor, MonopolarReviewProcessor):
         if val > watch_ohm:
             return "elevated"
         return "nominal"
+
+    @staticmethod
+    def parse_finite_ohm(raw_val: Any) -> float:
+        """Return finite float impedance in Ohms, or NaN for bool/invalid."""
+        if raw_val is None or isinstance(raw_val, (bool, np.bool_)):
+            return np.nan
+        try:
+            f_v = float(raw_val)
+        except (TypeError, ValueError, OverflowError):
+            return np.nan
+        return f_v if np.isfinite(f_v) else np.nan
+
+    _parse_finite_ohm = parse_finite_ohm
 
     @classmethod
     def _build_visit_clinical_triage(
@@ -167,11 +189,30 @@ class DeviceLeadProcessor(TimelineProcessor, MonopolarReviewProcessor):
         hemi_out: dict[str, dict] = {}
         flagged_critical: list[str] = []
         flagged_elevated: list[str] = []
+        short_thrs_triggered: list[int] = []
+        n_valid_mono = 0
+        n_valid_bi = 0
+
+        def _safe_short_thr(meta_obj: Any, default_thr: int = 250) -> int:
+            raw_v = (
+                meta_obj.get("short_ohm_threshold")
+                if isinstance(meta_obj, dict)
+                else None
+            )
+            f_v = cls.parse_finite_ohm(raw_v)
+            return (
+                int(f_v) if (np.isfinite(f_v) and int(f_v) > 0) else default_thr
+            )
+
+        lm_map = lead_meta if isinstance(lead_meta, dict) else {}
+        clin_map = clin_ctx if isinstance(clin_ctx, dict) else {}
 
         for hemi in ("Left", "Right"):
-            l_meta_h = (lead_meta or {}).get(hemi) or {}
-            clin_h = (clin_ctx or {}).get(hemi) or {}
-            short_thr = float(l_meta_h.get("short_ohm_threshold", 250))
+            raw_lm_h = lm_map.get(hemi)
+            l_meta_h = raw_lm_h if isinstance(raw_lm_h, dict) else {}
+            raw_clin_h = clin_map.get(hemi)
+            clin_h = raw_clin_h if isinstance(raw_clin_h, dict) else {}
+            short_thr = float(_safe_short_thr(l_meta_h, 250))
             mono_raw = [
                 it
                 for it in flat_items
@@ -190,14 +231,7 @@ class DeviceLeadProcessor(TimelineProcessor, MonopolarReviewProcessor):
                     rings_seen.append(r_num)
                 if seg in ("A", "B", "C"):
                     has_seg = True
-                try:
-                    ohm_val = (
-                        float(it["ResultValue"])
-                        if it.get("ResultValue") is not None
-                        else np.nan
-                    )
-                except (TypeError, ValueError):
-                    ohm_val = np.nan
+                ohm_val = cls._parse_finite_ohm(it.get("ResultValue"))
                 parsed_rows.append((c_lbl, r_num, seg, ohm_val))
 
             # Map Right 8..11 -> physical lead slots 0..3 when 4-level lead
@@ -210,14 +244,7 @@ class DeviceLeadProcessor(TimelineProcessor, MonopolarReviewProcessor):
             for it in flat_items:
                 if it.get("Hemisphere") != hemi or it.get("Type") != "Bipolar":
                     continue
-                try:
-                    b_val = (
-                        float(it["ResultValue"])
-                        if it.get("ResultValue") is not None
-                        else np.nan
-                    )
-                except (TypeError, ValueError):
-                    continue
+                b_val = cls._parse_finite_ohm(it.get("ResultValue"))
                 if not np.isfinite(b_val):
                     continue
                 for e_key in ("Electrode1", "Electrode2"):
@@ -250,6 +277,7 @@ class DeviceLeadProcessor(TimelineProcessor, MonopolarReviewProcessor):
                 zone = cls._classify_ohm_zone(ohm_val, short_ohm=short_thr)
                 if np.isfinite(ohm_val):
                     valid_ohms.append(float(ohm_val))
+                    n_valid_mono += 1
                 if zone == "nominal":
                     n_nom += 1
                 elif zone == "elevated":
@@ -257,6 +285,8 @@ class DeviceLeadProcessor(TimelineProcessor, MonopolarReviewProcessor):
                     flagged_elevated.append(f"{hemi} {slot} ({ohm_val:,.0f} Ω)")
                 elif zone in ("short", "high"):
                     n_crit += 1
+                    if zone == "short":
+                        short_thrs_triggered.append(int(short_thr))
                     tag = "short" if zone == "short" else "high"
                     flagged_critical.append(
                         f"{hemi} {slot} ({ohm_val:,.0f} Ω {tag})"
@@ -339,8 +369,17 @@ class DeviceLeadProcessor(TimelineProcessor, MonopolarReviewProcessor):
                 or clin_h.get("model")
                 or default_model
             )
-            d_mm_val = float(
-                l_meta_h.get("center_pitch_mm") or clin_h.get("d_mm") or 2.0
+            d_mm_val = next(
+                (
+                    float(v)
+                    for raw_d in (
+                        l_meta_h.get("center_pitch_mm"),
+                        clin_h.get("d_mm"),
+                    )
+                    for v in (cls.parse_finite_ohm(raw_d),)
+                    if np.isfinite(v) and v > 0.0
+                ),
+                2.0,
             )
             hemi_out[hemi] = {
                 "contacts": contacts_list,
@@ -361,28 +400,71 @@ class DeviceLeadProcessor(TimelineProcessor, MonopolarReviewProcessor):
                 "n_critical": n_crit,
             }
 
+        lead_short_thr = max(
+            (
+                _safe_short_thr(lm, 250)
+                for lm in lm_map.values()
+                if isinstance(lm, dict)
+            ),
+            default=250,
+        )
+
+        # Inspect Monopolar items with missing/non-standard Hemisphere labels
+        flagged_other_mono: list[str] = []
+        for it in flat_items:
+            if it.get("Type") != "Monopolar" or it.get("Hemisphere") in (
+                "Left",
+                "Right",
+            ):
+                continue
+            u_ohm = cls._parse_finite_ohm(it.get("ResultValue"))
+            if not np.isfinite(u_ohm):
+                continue
+            n_valid_mono += 1
+            e1_u = str(it.get("Electrode1") or "")
+            e2_u = str(it.get("Electrode2") or "")
+            c_u = e2_u if "case" in e1_u.lower() else e1_u
+            h_u = str(it.get("Hemisphere") or "?")
+            z_u = cls._classify_ohm_zone(u_ohm, short_ohm=float(lead_short_thr))
+            if z_u in ("short", "high"):
+                if z_u == "short":
+                    short_thrs_triggered.append(lead_short_thr)
+                lbl_u = f"{h_u} {c_u} ({u_ohm:,.0f} Ω {z_u})"
+                flagged_critical.append(lbl_u)
+                flagged_other_mono.append(lbl_u)
+            elif z_u == "elevated":
+                flagged_elevated.append(f"{h_u} {c_u} ({u_ohm:,.0f} Ω)")
+
         # Also inspect bipolar pairs if firmware flagged without monopolar hit
         bi_flags: list[str] = []
         for it in flat_items:
             if it.get("Type") != "Bipolar":
                 continue
-            try:
-                b_ohm = (
-                    float(it["ResultValue"])
-                    if it.get("ResultValue") is not None
-                    else np.nan
-                )
-            except (TypeError, ValueError):
+            b_ohm = cls._parse_finite_ohm(it.get("ResultValue"))
+            if not np.isfinite(b_ohm):
                 continue
-            b_zone = cls._classify_ohm_zone(b_ohm)
+            n_valid_bi += 1
+            b_short_thr = float(
+                _safe_short_thr(
+                    lm_map.get(it.get("Hemisphere")), lead_short_thr
+                )
+            )
+            b_zone = cls._classify_ohm_zone(b_ohm, short_ohm=b_short_thr)
             if b_zone in ("short", "high"):
+                if b_zone == "short":
+                    short_thrs_triggered.append(int(b_short_thr))
                 bi_flags.append(
-                    f"{it.get('Hemisphere')} {it.get('Electrode1')}–"
+                    f"{it.get('Hemisphere') or '?'} {it.get('Electrode1')}–"
                     f"{it.get('Electrode2')} ({b_ohm:,.0f} Ω)"
                 )
 
-        raw_code = str(raw_status or "").rsplit(".", maxsplit=1)[-1].upper()
+        raw_code = clean_enum_token(raw_status, "")
         fw_check = raw_code not in ("", "OK", "NORMAL", "NOMINAL")
+        short_thr_txt = (
+            max(short_thrs_triggered)
+            if short_thrs_triggered
+            else lead_short_thr
+        )
 
         if flagged_critical or bi_flags:
             n_tot_crit = len(flagged_critical) + len(bi_flags)
@@ -395,7 +477,7 @@ class DeviceLeadProcessor(TimelineProcessor, MonopolarReviewProcessor):
             summary_note = (
                 f"Out-of-range contact impedance detected on {items_txt}. "
                 "Verify active stimulation and sensing montage avoids "
-                "short (<250 Ω) or open (>4,000 Ω) circuits."
+                f"short (<{short_thr_txt} Ω) or open (>4,000 Ω) circuits."
             )
         elif flagged_elevated:
             n_el = len(flagged_elevated)
@@ -413,16 +495,30 @@ class DeviceLeadProcessor(TimelineProcessor, MonopolarReviewProcessor):
         elif fw_check:
             severity = "elevated"
             badge_label = "Check Contacts · Firmware Flag"
+            if n_valid_mono > 0:
+                summary_note = (
+                    "Device diagnostic reported a contact review flag, though "
+                    f"loaded monopolar contacts are within {short_thr_txt}"
+                    "–3,000 Ω."
+                )
+            else:
+                summary_note = (
+                    "Device diagnostic reported a contact review flag "
+                    "(no numeric monopolar contact impedances recorded)."
+                )
+        elif n_valid_mono == 0 and n_valid_bi == 0:
+            severity = "nominal"
+            badge_label = "No Measurements Recorded"
             summary_note = (
-                "Device diagnostic reported a contact review flag, though "
-                "loaded monopolar contacts are within 250–3,000 Ω."
+                "No numeric electrode impedance measurements recorded in "
+                "this visit."
             )
         else:
             severity = "nominal"
             badge_label = "All Contacts Nominal"
             summary_note = (
                 "All tested monopolar and bipolar contacts are within the "
-                "nominal clinical operating range (250–3,000 Ω)."
+                f"nominal clinical operating range ({short_thr_txt}–3,000 Ω)."
             )
 
         return {
@@ -431,6 +527,11 @@ class DeviceLeadProcessor(TimelineProcessor, MonopolarReviewProcessor):
             "firmware_flag": "Check Contact" if fw_check else "Nominal",
             "summary_note": summary_note,
             "hemispheres": hemi_out,
+            "n_valid_monopolar": n_valid_mono,
+            "n_valid_bipolar": n_valid_bi,
+            "short_ohm_threshold": int(short_thr_txt),
+            "flagged_bipolar": list(bi_flags),
+            "flagged_other_monopolar": list(flagged_other_mono),
         }
 
     @classmethod
@@ -483,14 +584,24 @@ class DeviceLeadProcessor(TimelineProcessor, MonopolarReviewProcessor):
         for v_idx, entry in enumerate(raw_data):
             if not isinstance(entry, dict):
                 continue
-            v_status = entry.get("ImpedanceStatus", "") or ""
-            v_current = entry.get("TestCurrentMA", "") or ""
-            v_session_dt = str(
-                entry.get("_session_date")
-                or entry.get("SessionDate")
-                or entry.get("DateTime")
-                or ""
-            ).strip()
+            raw_v_st = entry.get("ImpedanceStatus")
+            v_status = raw_v_st.strip() if isinstance(raw_v_st, str) else ""
+            tc_f = cls.parse_finite_ohm(entry.get("TestCurrentMA"))
+            v_current: Any = (
+                float(tc_f) if (np.isfinite(tc_f) and tc_f > 0.0) else ""
+            )
+            v_session_dt = next(
+                (
+                    cand.strip()
+                    for cand in (
+                        entry.get("_session_date"),
+                        entry.get("SessionDate"),
+                        entry.get("DateTime"),
+                    )
+                    if isinstance(cand, str) and cand.strip()
+                ),
+                "",
+            )
             v_src_files = entry.get("_source_files", [])
             if isinstance(v_src_files, list):
                 v_src_str = ", ".join(str(s) for s in v_src_files if s)
@@ -517,9 +628,17 @@ class DeviceLeadProcessor(TimelineProcessor, MonopolarReviewProcessor):
                 for hemi in hemispheres:
                     if not isinstance(hemi, dict):
                         continue
-                    hemi_name = hemi.get("Hemisphere", "").rsplit(
-                        ".", maxsplit=1
-                    )[-1]
+                    raw_h_str = str(hemi.get("Hemisphere") or "")
+                    raw_h_u = raw_h_str.upper()
+                    hemi_name = (
+                        "Left"
+                        if "LEFT" in raw_h_u
+                        else (
+                            "Right"
+                            if "RIGHT" in raw_h_u
+                            else raw_h_str.rsplit(".", maxsplit=1)[-1]
+                        )
+                    )
                     session_imp = hemi.get("SessionImpedance", {})
                     if not isinstance(session_imp, dict):
                         continue
@@ -531,12 +650,12 @@ class DeviceLeadProcessor(TimelineProcessor, MonopolarReviewProcessor):
                             if not isinstance(imp, dict):
                                 continue
                             e1_raw = (
-                                imp.get("Electrode1", "")
+                                str(imp.get("Electrode1") or "")
                                 .rsplit(".", maxsplit=1)[-1]
                                 .replace("_", " ")
                             )
                             e2_raw = (
-                                imp.get("Electrode2", "")
+                                str(imp.get("Electrode2") or "")
                                 .rsplit(".", maxsplit=1)[-1]
                                 .replace("_", " ")
                             )
@@ -560,11 +679,7 @@ class DeviceLeadProcessor(TimelineProcessor, MonopolarReviewProcessor):
                                 contact_short = cls._normalize_electrode_label(
                                     cls.transform_channel(clean_lbl)
                                 )
-                                raw_st_code = (
-                                    v_status.rsplit(".", maxsplit=1)[-1]
-                                    if v_status
-                                    else "OK"
-                                )
+                                raw_st_code = clean_enum_token(v_status, "OK")
                                 status_short = (
                                     "Nominal"
                                     if raw_st_code.upper() in ("", "OK")
@@ -574,6 +689,7 @@ class DeviceLeadProcessor(TimelineProcessor, MonopolarReviewProcessor):
                                         else raw_st_code.title()
                                     )
                                 )
+                                r_clean = cls._parse_finite_ohm(r_val)
                                 longitudinal_rows.append(
                                     {
                                         "Visit": f"Visit #{v_idx + 1}",
@@ -581,13 +697,18 @@ class DeviceLeadProcessor(TimelineProcessor, MonopolarReviewProcessor):
                                         "Source File": v_src_str or "—",
                                         "Hemisphere": hemi_name,
                                         "Contact": contact_short or contact_lbl,
-                                        "Impedance (Ω)": r_val,
+                                        "Impedance (Ω)": (
+                                            r_clean
+                                            if np.isfinite(r_clean)
+                                            else None
+                                        ),
                                         "Status": status_short,
                                         "Test Current (mA)": v_current,
                                     }
                                 )
 
-            if not flat:
+            raw_st_code = clean_enum_token(v_status, "OK")
+            if not flat and raw_st_code in ("", "OK", "NORMAL", "NOMINAL"):
                 continue
 
             elec_set = set()
@@ -598,7 +719,7 @@ class DeviceLeadProcessor(TimelineProcessor, MonopolarReviewProcessor):
                 elec_set.add(e1)
                 elec_set.add(e2)
                 grouped_entries.setdefault(
-                    (item["Hemisphere"], item["Type"]), []
+                    (str(item["Hemisphere"]), str(item["Type"])), []
                 ).append((e2, e1, item["ResultValue"]))
 
             v_electrodes = sorted(elec_set, key=cls._electrode_sort_key)
@@ -614,15 +735,9 @@ class DeviceLeadProcessor(TimelineProcessor, MonopolarReviewProcessor):
                         continue
                     mat_arr = np.full((n_e, n_e), np.nan, dtype=float)
                     for e2, e1, r_val_raw in sub_items:
-                        try:
-                            r_num = (
-                                float(r_val_raw)
-                                if r_val_raw is not None
-                                else np.nan
-                            )
-                        except (ValueError, TypeError):
-                            r_num = np.nan
-                        mat_arr[elec_idx[e2], elec_idx[e1]] = r_num
+                        mat_arr[elec_idx[e2], elec_idx[e1]] = (
+                            cls._parse_finite_ohm(r_val_raw)
+                        )
                     v_matrix_data[f"{hemi}_{imp_type}"] = pd.DataFrame(
                         mat_arr,
                         index=v_electrodes,
@@ -707,22 +822,34 @@ class DeviceLeadProcessor(TimelineProcessor, MonopolarReviewProcessor):
     def prepare_group_history_plot_data(filtered_data) -> list:
         """Prepare group history PSD snapshots per `SensingChannel`."""
         plot_data = []
-        for session in filtered_data:
+        for session in filtered_data or []:
+            if not isinstance(session, dict):
+                continue
             session_date = session.get("SessionDate")
-            groups = session.get("Groups", [])
+            raw_groups = session.get("Groups")
+            groups = raw_groups if isinstance(raw_groups, list) else []
             for group in groups:
-                group_id = group.get("GroupId", "")
-                prog_settings = group.get("ProgramSettings", {})
-                sensing_channels = prog_settings.get("SensingChannel", [])
+                if not isinstance(group, dict):
+                    continue
+                group_id = clean_enum_token(group.get("GroupId"))
+                raw_ps = group.get("ProgramSettings")
+                prog_settings = raw_ps if isinstance(raw_ps, dict) else {}
+                raw_sc = prog_settings.get("SensingChannel")
+                sensing_channels = raw_sc if isinstance(raw_sc, list) else []
                 for sc in sensing_channels:
-                    hemi = (
-                        sc.get("HemisphereLocation", "")
-                        .rsplit(".", maxsplit=1)[-1]
-                        .capitalize()
+                    if not isinstance(sc, dict):
+                        continue
+                    hemi = clean_enum_token(
+                        sc.get("HemisphereLocation")
+                    ).capitalize()
+                    raw_ch_sc = sc.get("Channel")
+                    channel = (
+                        raw_ch_sc.strip() if isinstance(raw_ch_sc, str) else ""
                     )
-                    channel = sc.get("Channel", "")
-                    sensing_setup = sc.get("SensingSetup", {})
-                    chan_sig = sensing_setup.get("ChannelSignalResult", {})
+                    raw_ss = sc.get("SensingSetup")
+                    sensing_setup = raw_ss if isinstance(raw_ss, dict) else {}
+                    raw_cs = sensing_setup.get("ChannelSignalResult")
+                    chan_sig = raw_cs if isinstance(raw_cs, dict) else {}
                     freq = chan_sig.get("SignalFrequencies", [])
                     psd = chan_sig.get("SignalPsdValues", [])
                     if freq and psd:
@@ -746,7 +873,7 @@ class DeviceLeadProcessor(TimelineProcessor, MonopolarReviewProcessor):
     def compute_longitudinal_session_delta(
         cls,
         raw_json: dict | None = None,
-        impedance_data: dict | None = None,
+        impedance_data: dict | list | None = None,
     ) -> dict:
         """Compute longitudinal impedance and Initial-to-Final therapy deltas.
 
@@ -777,61 +904,165 @@ class DeviceLeadProcessor(TimelineProcessor, MonopolarReviewProcessor):
         lead_metadata = cls._extract_lead_metadata_from_json(raw_json)
         z_deltas = []
         flagged_contacts = []
+        flagged_bipolar: list[str] = []
+        impedance_safety_alerts: list[str] = []
+        tested_monopolar_contacts = 0
+        tested_bipolar_contacts = 0
         has_multi_visit_z = False
 
+        if isinstance(impedance_data, list):
+            impedance_data = cls.process_impedance_data(
+                impedance_data, raw_json=raw_json
+            )
+
         if isinstance(impedance_data, dict):
-            mono_dict = impedance_data.get("Monopolar", {})
+            imp_src = (
+                impedance_data["impedance_plot_data"]
+                if isinstance(impedance_data.get("impedance_plot_data"), dict)
+                else impedance_data
+            )
+            if not lead_metadata:
+                cand_lm = imp_src.get("lead_metadata") or impedance_data.get(
+                    "lead_metadata"
+                )
+                if isinstance(cand_lm, dict):
+                    lead_metadata = cand_lm
+            latest_ct = (
+                imp_src.get("clinical_triage")
+                if isinstance(imp_src.get("clinical_triage"), dict)
+                else None
+            )
+            hemi_visit_series: dict[str, list[tuple[str, dict]]] = {
+                "Left": [],
+                "Right": [],
+            }
+            mono_dict = imp_src.get("Monopolar")
             if isinstance(mono_dict, dict):
                 for hemi in ("Left", "Right"):
                     h_dates = mono_dict.get(hemi, {})
-                    if not isinstance(h_dates, dict) or not h_dates:
+                    if isinstance(h_dates, dict) and h_dates:
+                        hemi_visit_series[hemi] = [
+                            (str(dt_k), h_dates.get(dt_k) or {})
+                            for dt_k in sorted(h_dates.keys())
+                        ]
+            elif isinstance(imp_src.get("visits"), list):
+                for idx_v, v_obj in enumerate(imp_src["visits"]):
+                    if not isinstance(v_obj, dict):
                         continue
-                    short_thr = int(
-                        (lead_metadata.get(hemi) or {}).get(
-                            "short_ohm_threshold", 250
-                        )
+                    v_dt = str(
+                        v_obj.get("SessionDate") or f"Visit #{idx_v + 1}"
                     )
-                    sorted_dates = sorted(h_dates.keys())
-                    latest_dt = sorted_dates[-1]
-                    first_dt = sorted_dates[0]
-                    if len(sorted_dates) >= 2:
-                        has_multi_visit_z = True
-                    latest_map = h_dates.get(latest_dt, {}) or {}
-                    first_map = h_dates.get(first_dt, {}) or {}
-                    for c_key, z_now in latest_map.items():
-                        z_prev = first_map.get(c_key)
-                        c_short = (
-                            str(c_key)
-                            .replace("Monopolar ", "")
-                            .rsplit("_", maxsplit=1)[-1]
-                        )
-                        if isinstance(z_now, (int, float)) and np.isfinite(
-                            z_now
-                        ):
-                            if z_now > 4000 or z_now < short_thr:
-                                flagged_contacts.append(
-                                    f"{hemi} {c_short} ({z_now:,.0f} Ω)"
-                                )
-                            if (
-                                has_multi_visit_z
-                                and isinstance(z_prev, (int, float))
-                                and np.isfinite(z_prev)
-                            ):
-                                dz = float(z_now - z_prev)
-                                z_deltas.append(
-                                    {
-                                        "hemisphere": hemi,
-                                        "contact": c_short,
-                                        "first_date": first_dt,
-                                        "latest_date": latest_dt,
-                                        "z_first_ohm": float(z_prev),
-                                        "z_latest_ohm": float(z_now),
-                                        "delta_ohm": dz,
-                                        "is_significant": (
-                                            abs(dz) >= 500.0 or z_now > 4000.0
-                                        ),
-                                    }
-                                )
+                    v_ct = v_obj.get("clinical_triage")
+                    if isinstance(v_ct, dict):
+                        latest_ct = v_ct
+                        ct_h = v_ct.get("hemispheres") or {}
+                    else:
+                        ct_h = {}
+                    for hemi in ("Left", "Right"):
+                        c_rows = (ct_h.get(hemi) or {}).get("contacts") or []
+                        c_map = {
+                            str(c["slot"]): c.get("ohm")
+                            for c in c_rows
+                            if isinstance(c, dict) and c.get("slot") is not None
+                        }
+                        if c_map:
+                            hemi_visit_series[hemi].append((v_dt, c_map))
+
+            if isinstance(latest_ct, dict):
+                tested_bipolar_contacts = int(
+                    latest_ct.get("n_valid_bipolar") or 0
+                )
+                flagged_bipolar.extend(
+                    str(bf)
+                    for bf in (latest_ct.get("flagged_bipolar") or [])
+                    if bf
+                )
+                flagged_contacts.extend(
+                    str(mf)
+                    for mf in (latest_ct.get("flagged_other_monopolar") or [])
+                    if mf
+                )
+                if (
+                    latest_ct.get("severity") == "critical"
+                    or latest_ct.get("firmware_flag") == "Check Contact"
+                ):
+                    al_note = str(
+                        latest_ct.get("summary_note")
+                        or latest_ct.get("badge_label")
+                        or "Contact impedance alert"
+                    ).strip()
+                    impedance_safety_alerts.append(al_note)
+
+            for hemi in ("Left", "Right"):
+                v_list = hemi_visit_series[hemi]
+                if not v_list:
+                    continue
+                raw_hm_meta = lead_metadata.get(hemi)
+                ct_hemis = (
+                    latest_ct.get("hemispheres")
+                    if isinstance(latest_ct, dict)
+                    else None
+                )
+                raw_ct_h = (
+                    ct_hemis.get(hemi) if isinstance(ct_hemis, dict) else None
+                )
+                cand_sthr = cls._parse_finite_ohm(
+                    raw_hm_meta.get("short_ohm_threshold")
+                    if isinstance(raw_hm_meta, dict)
+                    else None
+                )
+                if not (np.isfinite(cand_sthr) and int(cand_sthr) > 0):
+                    cand_sthr = cls._parse_finite_ohm(
+                        raw_ct_h.get("short_ohm_threshold")
+                        if isinstance(raw_ct_h, dict)
+                        else None
+                    )
+                short_thr = (
+                    int(cand_sthr)
+                    if np.isfinite(cand_sthr) and int(cand_sthr) > 0
+                    else 250
+                )
+                first_dt, first_map = v_list[0]
+                latest_dt, latest_map = v_list[-1]
+                hemi_multi = len(v_list) >= 2
+                if hemi_multi:
+                    has_multi_visit_z = True
+                for c_key, z_now in latest_map.items():
+                    z_prev = first_map.get(c_key)
+                    c_short = (
+                        str(c_key)
+                        .replace("Monopolar ", "")
+                        .rsplit("_", maxsplit=1)[-1]
+                    )
+                    z_now_f = cls._parse_finite_ohm(z_now)
+                    if np.isfinite(z_now_f):
+                        tested_monopolar_contacts += 1
+                        if z_now_f > 4000 or z_now_f < short_thr:
+                            flagged_contacts.append(
+                                f"{hemi} {c_short} ({z_now_f:,.0f} Ω)"
+                            )
+                        z_prev_f = cls._parse_finite_ohm(z_prev)
+                        if hemi_multi and np.isfinite(z_prev_f):
+                            dz = float(z_now_f - z_prev_f)
+                            z_deltas.append(
+                                {
+                                    "hemisphere": hemi,
+                                    "contact": c_short,
+                                    "first_date": first_dt,
+                                    "latest_date": latest_dt,
+                                    "z_first_ohm": z_prev_f,
+                                    "z_latest_ohm": z_now_f,
+                                    "delta_ohm": dz,
+                                    "is_significant": (
+                                        abs(dz) >= 500.0 or z_now_f > 4000.0
+                                    ),
+                                }
+                            )
+            if isinstance(latest_ct, dict):
+                tested_monopolar_contacts = max(
+                    tested_monopolar_contacts,
+                    int(latest_ct.get("n_valid_monopolar") or 0),
+                )
 
         # Compare Initial vs Final active group settings in raw_json
         therapy_deltas = {}
@@ -842,29 +1073,40 @@ class DeviceLeadProcessor(TimelineProcessor, MonopolarReviewProcessor):
                 def _extract_active_grp_hemi(stage_list: list) -> dict:
                     if not isinstance(stage_list, list) or not stage_list:
                         return {}
+                    has_active_flag = any(
+                        isinstance(g, dict)
+                        and ("Active" in g or "ActiveGroup" in g)
+                        for g in stage_list
+                    )
                     act_grps = [
                         g
                         for g in stage_list
                         if isinstance(g, dict)
                         and (g.get("Active") or g.get("ActiveGroup"))
                     ]
-                    grp = (
-                        act_grps[0]
-                        if act_grps
-                        else (
-                            stage_list[0]
-                            if isinstance(stage_list[0], dict)
-                            else {}
-                        )
-                    )
-                    gid = str(grp.get("GroupId", "")).rsplit(".", maxsplit=1)[
-                        -1
-                    ]
+                    if act_grps:
+                        grp = act_grps[0]
+                    elif not has_active_flag and isinstance(
+                        stage_list[0], dict
+                    ):
+                        grp = stage_list[0]
+                    else:
+                        return {}
+                    gid = clean_enum_token(grp.get("GroupId"), "?")
                     ps = (
                         grp.get("ProgramSettings", {})
                         if isinstance(grp.get("ProgramSettings"), dict)
                         else {}
                     )
+
+                    def _clean_pos_param(raw_v: Any) -> int | float | None:
+                        f_v = cls.parse_finite_ohm(raw_v)
+                        if not (np.isfinite(f_v) and f_v > 0.0):
+                            return None
+                        return (
+                            int(f_v) if float(f_v).is_integer() else float(f_v)
+                        )
+
                     out = {}
                     for h_key in ("LeftHemisphere", "RightHemisphere"):
                         h_lbl = "Left" if "Left" in h_key else "Right"
@@ -877,17 +1119,25 @@ class DeviceLeadProcessor(TimelineProcessor, MonopolarReviewProcessor):
                                 and isinstance(progs[0], dict)
                             ):
                                 p0 = progs[0]
+                                pw_p = _clean_pos_param(
+                                    p0.get("PulseWidthInMicroSecond")
+                                ) or _clean_pos_param(
+                                    p0.get("PulseWidthInMicroSeconds")
+                                )
                                 out[h_lbl] = {
                                     "group_id": gid,
                                     "amp_ma": p0.get("AmplitudeInMilliAmps"),
-                                    "pw_us": p0.get("PulseWidthInMicroSeconds"),
+                                    "pw_us": pw_p,
                                     "rate_hz": (
-                                        p0.get("RateInHertz")
-                                        or ps.get("RateInHertz")
+                                        _clean_pos_param(p0.get("RateInHertz"))
+                                        or _clean_pos_param(
+                                            ps.get("RateInHertz")
+                                        )
                                     ),
                                     "foi_hz": None,
                                 }
-                    for sc in ps.get("SensingChannel") or []:
+                    raw_sc = ps.get("SensingChannel")
+                    for sc in raw_sc if isinstance(raw_sc, list) else ():
                         if not isinstance(sc, dict):
                             continue
                         loc_str = str(sc.get("HemisphereLocation", ""))
@@ -902,16 +1152,26 @@ class DeviceLeadProcessor(TimelineProcessor, MonopolarReviewProcessor):
                                 if isinstance(sc.get("SensingSetup"), dict)
                                 else {}
                             )
-                            out.setdefault(
-                                h_lbl,
-                                {
+                            if h_lbl not in out:
+                                pw_sc = _clean_pos_param(
+                                    sc.get("PulseWidthInMicroSecond")
+                                ) or _clean_pos_param(
+                                    sc.get("PulseWidthInMicroSeconds")
+                                )
+                                out[h_lbl] = {
                                     "group_id": gid,
-                                    "amp_ma": None,
-                                    "pw_us": None,
-                                    "rate_hz": ps.get("RateInHertz"),
+                                    "amp_ma": sc.get(
+                                        "SuspendAmplitudeInMilliAmps"
+                                    ),
+                                    "pw_us": pw_sc,
+                                    "rate_hz": (
+                                        _clean_pos_param(sc.get("RateInHertz"))
+                                        or _clean_pos_param(
+                                            ps.get("RateInHertz")
+                                        )
+                                    ),
                                     "foi_hz": None,
-                                },
-                            )
+                                }
                             out[h_lbl]["foi_hz"] = ss.get("FrequencyInHertz")
                     return out
 
@@ -925,32 +1185,32 @@ class DeviceLeadProcessor(TimelineProcessor, MonopolarReviewProcessor):
                     i_h = init_map.get(hemi, {})
                     f_h = fin_map.get(hemi, {})
                     if i_h or f_h:
-                        a0, a1 = i_h.get("amp_ma"), f_h.get("amp_ma")
-                        f0, f1 = i_h.get("foi_hz"), f_h.get("foi_hz")
+                        a0 = cls._parse_finite_ohm(i_h.get("amp_ma"))
+                        a1 = cls._parse_finite_ohm(f_h.get("amp_ma"))
+                        f0 = cls._parse_finite_ohm(i_h.get("foi_hz"))
+                        f1 = cls._parse_finite_ohm(f_h.get("foi_hz"))
+                        a0_ok = float(a0) if np.isfinite(a0) else None
+                        a1_ok = float(a1) if np.isfinite(a1) else None
+                        f0_ok = float(f0) if np.isfinite(f0) else None
+                        f1_ok = float(f1) if np.isfinite(f1) else None
                         d_amp = (
-                            (float(a1) - float(a0))
-                            if (
-                                isinstance(a0, (int, float))
-                                and isinstance(a1, (int, float))
-                            )
+                            (a1_ok - a0_ok)
+                            if (a0_ok is not None and a1_ok is not None)
                             else None
                         )
                         d_foi = (
-                            (float(f1) - float(f0))
-                            if (
-                                isinstance(f0, (int, float))
-                                and isinstance(f1, (int, float))
-                            )
+                            (f1_ok - f0_ok)
+                            if (f0_ok is not None and f1_ok is not None)
                             else None
                         )
                         therapy_deltas[hemi] = {
                             "initial_group": i_h.get("group_id", "—"),
                             "final_group": f_h.get("group_id", "—"),
-                            "initial_amp_ma": a0,
-                            "final_amp_ma": a1,
+                            "initial_amp_ma": a0_ok,
+                            "final_amp_ma": a1_ok,
                             "delta_amp_ma": d_amp,
-                            "initial_foi_hz": f0,
-                            "final_foi_hz": f1,
+                            "initial_foi_hz": f0_ok,
+                            "final_foi_hz": f1_ok,
                             "delta_foi_hz": d_foi,
                             "rate_hz": f_h.get("rate_hz") or i_h.get("rate_hz"),
                             "pw_us": f_h.get("pw_us") or i_h.get("pw_us"),
@@ -960,6 +1220,10 @@ class DeviceLeadProcessor(TimelineProcessor, MonopolarReviewProcessor):
             "has_multi_visit_impedance": has_multi_visit_z,
             "impedance_deltas": z_deltas,
             "flagged_impedance_contacts": flagged_contacts,
+            "flagged_bipolar_pairs": flagged_bipolar,
+            "impedance_safety_alerts": impedance_safety_alerts,
+            "tested_monopolar_contacts": tested_monopolar_contacts,
+            "tested_bipolar_contacts": tested_bipolar_contacts,
             "therapy_deltas": therapy_deltas,
             "lead_metadata": lead_metadata,
         }
@@ -988,14 +1252,18 @@ class DeviceLeadProcessor(TimelineProcessor, MonopolarReviewProcessor):
         akku_info = getattr(model, "_akku_info", {}) or {}
         lead_info = getattr(model, "_lead_config_info", {}) or {}
         raw_json = getattr(model, "_json_data", {}) or {}
-        precomp = (
-            (export_context or {}).get("precomputed_plot_data", {})
-            if isinstance(export_context, dict)
-            else {}
+        raw_precomp = (
+            export_context.get("precomputed_plot_data")
+            if isinstance(export_context, Mapping)
+            else None
         )
+        precomp = raw_precomp if isinstance(raw_precomp, Mapping) else {}
 
         # Extract impedance summary
-        imp_data = precomp.get("Impedance")
+        raw_imp_pre = precomp.get("Impedance")
+        imp_data = (
+            raw_imp_pre if isinstance(raw_imp_pre, (dict, list)) else None
+        )
         if (
             imp_data is None
             and model is not None
@@ -1010,17 +1278,50 @@ class DeviceLeadProcessor(TimelineProcessor, MonopolarReviewProcessor):
         )
         lead_meta = long_delta.get("lead_metadata", {})
 
+        ui_map = ui_state if isinstance(ui_state, Mapping) else {}
+        owner_ok = is_ui_state_owner_matching_model(ui_map, model)
+        tz_off_min, tz_lbl = resolve_summary_timezone_info(
+            model, export_context, ui_map if owner_ok else None
+        )
+        avail_mods, ev_counts = summarize_model_events_and_modalities(model)
+
         pat_name = (
             f"{pat_info.get('First Name', '')} "
             f"{pat_info.get('Last Name', '')}".strip()
             or "Anonymous Patient"
         )
         diag = pat_info.get("Diagnosis", "DBS Clinical Programming")
-        sess_dt = dev_info.get(
-            "Session Date", datetime.now().strftime("%Y-%m-%d %H:%M")
-        )
+        raw_dt_cand = ""
+        for cand_dt in (
+            dev_info.get("Session Date"),
+            raw_json.get("SessionDate") if isinstance(raw_json, dict) else None,
+            dev_info.get("Device Date Time"),
+        ):
+            s_cand = cand_dt.strip() if isinstance(cand_dt, str) else ""
+            if s_cand and s_cand.lower() not in ("unknown", "undefined", "n/a"):
+                raw_dt_cand = s_cand
+                break
+        if raw_dt_cand:
+            shifted_dt = shift_iso_timestamp_str(raw_dt_cand, tz_off_min)
+            sess_dt = shifted_dt[:16] if "T" in raw_dt_cand else shifted_dt
+        else:
+            sess_dt = "N/A"
         dev_name = dev_info.get("Neurostimulator", "Medtronic Percept PC / RC")
-        batt_pct = akku_info.get("Battery Percentage", "N/A")
+        raw_batt_pct = akku_info.get("Battery Percentage")
+        if raw_batt_pct is None or isinstance(raw_batt_pct, (bool, np.bool_)):
+            batt_pct: Any = "N/A"
+        elif isinstance(raw_batt_pct, (int, float, np.integer, np.floating)):
+            batt_pct = (
+                raw_batt_pct
+                if np.isfinite(cls._parse_finite_ohm(raw_batt_pct))
+                else "N/A"
+            )
+        else:
+            batt_pct = raw_batt_pct
+        if str(batt_pct).strip().lower() in ("", "unknown", "n/a"):
+            bv_f = cls.parse_finite_ohm(akku_info.get("Battery Voltage"))
+            if np.isfinite(bv_f):
+                batt_pct = f"{bv_f:.2f} V"
 
         sep_line = "=" * 74
         lines_txt = [
@@ -1028,17 +1329,19 @@ class DeviceLeadProcessor(TimelineProcessor, MonopolarReviewProcessor):
             "DBS & BRAINSENSE LFP CLINICAL PROGRAMMING SUMMARY NOTE",
             sep_line,
             f"Patient: {pat_name} | Diagnosis: {diag} | "
-            f"Session Date: {sess_dt}",
+            f"Session Date: {sess_dt} ({tz_lbl})",
             f"Device: {dev_name} | Battery Status: {batt_pct}",
         ]
+        if avail_mods:
+            lines_txt.append("Recorded Modalities: " + " · ".join(avail_mods))
         if lead_info:
             lead_parts = [f"{k}: {v}" for k, v in lead_info.items() if v]
             if lead_parts:
                 lines_txt.append(
                     "Lead Configuration: " + " | ".join(lead_parts)
                 )
-        for h_k, lm in lead_meta.items():
-            if lm.get("is_wide_span_lead"):
+        for h_k, lm in (lead_meta or {}).items():
+            if isinstance(lm, dict) and lm.get("is_wide_span_lead"):
                 lines_txt.append(
                     f"Lead Geometry Note ({h_k}): {lm.get('display_name')} "
                     f"(contact={lm.get('contact_length_mm')} mm, "
@@ -1049,17 +1352,53 @@ class DeviceLeadProcessor(TimelineProcessor, MonopolarReviewProcessor):
         # Section 1: Impedance & Hardware Integrity
         lines_txt.append("")
         lines_txt.append("1. ELECTRODE IMPEDANCE & HARDWARE INTEGRITY:")
-        if long_delta["flagged_impedance_contacts"]:
-            flagged_str = ", ".join(long_delta["flagged_impedance_contacts"])
+        flagged_z = long_delta["flagged_impedance_contacts"]
+        flagged_bi = long_delta.get("flagged_bipolar_pairs") or []
+        safety_z = long_delta.get("impedance_safety_alerts") or []
+        n_mono_tested = int(long_delta.get("tested_monopolar_contacts") or 0)
+        n_bi_tested = int(long_delta.get("tested_bipolar_contacts") or 0)
+        emr_short_thr = max(
+            (
+                int(s_v)
+                for lm in (lead_meta or {}).values()
+                if isinstance(lm, dict)
+                for s_v in (
+                    cls.parse_finite_ohm(lm.get("short_ohm_threshold")),
+                )
+                if np.isfinite(s_v) and int(s_v) > 0
+            ),
+            default=250,
+        )
+        if flagged_z:
+            flagged_str = ", ".join(flagged_z)
             lines_txt.append(
                 "   - [ALERT] Flagged Monopolar Impedance "
                 f"(>4,000 Ohm or Short): {flagged_str}"
             )
-        else:
+        if flagged_bi:
             lines_txt.append(
-                "   - All tested monopolar contacts within normal clinical "
-                "range (250-4,000 Ohm)."
+                "   - [ALERT] Flagged Bipolar Impedance "
+                f"(>4,000 Ohm or Short): {', '.join(flagged_bi)}"
             )
+        if not flagged_z and not flagged_bi:
+            if safety_z:
+                for al_z in safety_z:
+                    lines_txt.append(f"   - [ALERT] {al_z}")
+            elif n_mono_tested > 0:
+                lines_txt.append(
+                    "   - All tested monopolar contacts within normal clinical "
+                    f"range ({emr_short_thr}-4,000 Ohm)."
+                )
+            elif n_bi_tested > 0:
+                lines_txt.append(
+                    "   - All tested bipolar pairs within normal clinical "
+                    "range (no monopolar contacts recorded)."
+                )
+            else:
+                lines_txt.append(
+                    "   - No electrode impedance measurements recorded in this "
+                    "session."
+                )
         sig_z = [
             d for d in long_delta["impedance_deltas"] if d.get("is_significant")
         ]
@@ -1121,39 +1460,89 @@ class DeviceLeadProcessor(TimelineProcessor, MonopolarReviewProcessor):
             "3. LFP MONOPOLAR CONTACT REVIEW (MCR), AGREEMENT & 5 HZ FOI:"
         )
         mcr_res = None
-        for v_pre in precomp.values():
-            if isinstance(v_pre, dict):
-                cand_m = v_pre.get("mcr_data") or v_pre.get("mcr_ranking")
-                if isinstance(cand_m, dict) and "hemispheres" in cand_m:
+        arch_mcr_list: list[dict] = []
+        for k_pre, v_pre in sorted(precomp.items(), key=lambda kv: str(kv[0])):
+            if k_pre == "archived_mcr" or not isinstance(v_pre, dict):
+                continue
+            arch_d = v_pre.get("archived_mcr_data")
+            if isinstance(arch_d, dict) and "hemispheres" in arch_d:
+                arch_mcr_list.append(arch_d)
+            cand_m = v_pre.get("mcr_data") or v_pre.get("mcr_ranking")
+            if (
+                isinstance(cand_m, dict)
+                and isinstance(cand_m.get("hemispheres"), dict)
+                and cand_m["hemispheres"]
+            ):
+                if cand_m.get("archived_experimental_result"):
+                    arch_mcr_list.append(cand_m)
+                elif mcr_res is None:
                     mcr_res = cand_m
-                    break
-        if (
-            mcr_res is None
-            and isinstance(precomp.get("mcr"), dict)
-            and precomp["mcr"]
-        ):
-            for cand_m in precomp["mcr"].values():
-                if isinstance(cand_m, dict) and "hemispheres" in cand_m:
-                    mcr_res = cand_m
-                    break
+        if isinstance(precomp.get("mcr"), dict):
+            for _, cand_m in sorted(
+                precomp["mcr"].items(), key=lambda kv: str(kv[0])
+            ):
+                if (
+                    isinstance(cand_m, dict)
+                    and isinstance(cand_m.get("hemispheres"), dict)
+                    and cand_m["hemispheres"]
+                ):
+                    if cand_m.get("archived_experimental_result"):
+                        arch_mcr_list.append(cand_m)
+                    elif mcr_res is None:
+                        mcr_res = cand_m
+        snap_arch_m = (
+            (getattr(model, "snapshot_precomputed", None) or {}).get(
+                "archived_mcr"
+            )
+            if getattr(model, "is_snapshot_mode", False)
+            and isinstance(getattr(model, "snapshot_precomputed", None), dict)
+            else None
+        )
+        for raw_am in (precomp.get("archived_mcr"), snap_arch_m):
+            if isinstance(raw_am, dict):
+                for _, v_am in sorted(
+                    raw_am.items(), key=lambda kv: str(kv[0])
+                ):
+                    if isinstance(v_am, dict) and "hemispheres" in v_am:
+                        arch_mcr_list.append(v_am)
         if (
             mcr_res is None
             and model is not None
             and hasattr(cls, "prepare_monopolar_review_ranking")
         ):
             try:
-                survey_recs = []
-                for mod_name in (
-                    "BrainSense Survey",
-                    "LFP Montage Time Domain",
-                    "Indefinite Streaming",
-                ):
-                    try:
-                        recs = model.get_data(mod_name)
-                        if isinstance(recs, list) and recs:
-                            survey_recs.extend(recs)
-                    except (AttributeError, KeyError, ValueError, TypeError):
-                        pass
+                raw_ext_recs = (
+                    model.extract_unfiltered_mcr_timedomain_records()
+                    if callable(
+                        getattr(
+                            model,
+                            "extract_unfiltered_mcr_timedomain_records",
+                            None,
+                        )
+                    )
+                    else None
+                )
+                survey_recs = (
+                    list(raw_ext_recs) if isinstance(raw_ext_recs, list) else []
+                )
+                if not survey_recs:
+                    for mod_name in (
+                        "BrainSense Survey",
+                        "LFP Montage Time Domain",
+                        "Indefinite Streaming",
+                    ):
+                        try:
+                            recs = model.get_data(mod_name)
+                            if isinstance(recs, list) and recs:
+                                survey_recs.extend(recs)
+                        except (
+                            AttributeError,
+                            KeyError,
+                            ValueError,
+                            TypeError,
+                            OverflowError,
+                        ):
+                            pass
                 if survey_recs:
                     mcr_res = cls.prepare_monopolar_review_ranking(
                         survey_recs, raw_json=raw_json
@@ -1164,6 +1553,7 @@ class DeviceLeadProcessor(TimelineProcessor, MonopolarReviewProcessor):
                 ValueError,
                 TypeError,
                 RuntimeError,
+                OverflowError,
             ):
                 mcr_res = None
 
@@ -1190,9 +1580,16 @@ class DeviceLeadProcessor(TimelineProcessor, MonopolarReviewProcessor):
 
                 m_summaries = []
                 m_order = (
-                    ("strelow_ring",)
-                    if scope_v == "ring_4"
-                    else ("behnke", "strelow", "busch")
+                    ("strelow_ring", "muller_ring", "behnke_ring_normalized")
+                    if (
+                        scope_v == "ring_4"
+                        and bool(h_m.get("experimental_extensions_enabled"))
+                    )
+                    else (
+                        ("strelow_ring", "muller_ring")
+                        if scope_v == "ring_4"
+                        else ("behnke", "strelow", "busch")
+                    )
                 )
                 for mk in m_order:
                     mo = m_map.get(mk)
@@ -1224,104 +1621,291 @@ class DeviceLeadProcessor(TimelineProcessor, MonopolarReviewProcessor):
                     f"[{lead_m}; {proto_v}]: Method agreement = {ag_lbl}"
                     f"{leader_note} ({m_detail})"
                 )
+                ext_mo = m_map.get("behnke_ring_normalized")
+                if (
+                    bool(h_m.get("experimental_extensions_enabled"))
+                    and str(
+                        h_m.get("method")
+                        or h_m.get("active_single_method")
+                        or ""
+                    )
+                    == "behnke_ring_normalized"
+                    and isinstance(ext_mo, dict)
+                ):
+                    ext_st = str(ext_mo.get("status") or "unavailable")
+                    if ext_st == "available":
+                        ext_top = ext_mo.get("unique_top_contact")
+                        ext_ties = ext_mo.get("top_contacts") or []
+                        ext_res_s = (
+                            f"highest estimate={ext_top}"
+                            if ext_top
+                            else f"tied({'/'.join(ext_ties)})"
+                        )
+                    else:
+                        ext_rc = (ext_mo.get("reason_codes") or [ext_st])[0]
+                        ext_res_s = f"unavailable({ext_rc})"
+                    live_proto = str(
+                        ext_mo.get("protocol_id")
+                        or h_m.get("protocol_id")
+                        or "—"
+                    )
+                    lines_txt.append(
+                        "     * Experimental ring-level estimate "
+                        f"[{live_proto}; "
+                        "clinical validation not established]: "
+                        f"{ext_res_s}"
+                    )
                 lines_txt.append(
                     "     * Recommended 5 Hz BrainSense FOI: "
                     f"{foi_r.get('foi_display', '—')} "
                     f"[{foi_r.get('phenotype', '')}]"
                 )
-        else:
+        elif not arch_mcr_list:
             lines_txt.append(
                 "   - No multi-channel BrainSense Survey / Montage LFP "
                 "available for MCR ranking."
             )
-
-        # Append bedside Therapeutic Window (TW = SE - EFF mA) entries in UI
-        if isinstance(
-            ui_state, dict
-        ) and is_clinician_notes_owner_matching_model(
-            ui_state.get("_clinician_notes_owner_id"), model
-        ):
-            tw_lines = []
-            for k_ui, v_ui in ui_state.items():
-                if (
-                    isinstance(k_ui, str)
-                    and "_tw_table_" in k_ui
-                    and isinstance(v_ui, list)
-                ):
-                    h_lbl = (
-                        "Left"
-                        if k_ui.endswith("Left")
-                        else ("Right" if k_ui.endswith("Right") else k_ui)
+        for arch_obj in arch_mcr_list:
+            for hemi_a, h_arch in (arch_obj.get("hemispheres") or {}).items():
+                if not isinstance(h_arch, dict):
+                    continue
+                raw_ext_mo = (h_arch.get("methods") or {}).get(
+                    "behnke_ring_normalized"
+                )
+                ext_mo = (
+                    raw_ext_mo
+                    if isinstance(raw_ext_mo, dict)
+                    else (
+                        h_arch
+                        if isinstance(h_arch.get("raw_scores"), dict)
+                        else None
                     )
-                    parts = []
-                    for row in v_ui:
-                        if not isinstance(row, dict):
-                            continue
-                        eff, se = row.get("Effect_mA"), row.get("SE_mA")
+                )
+                if ext_mo is None:
+                    continue
+                arch_proto = str(
+                    ext_mo.get("protocol_id")
+                    or h_arch.get("protocol_id")
+                    or "—"
+                )
+                ext_st = str(
+                    ext_mo.get("status")
+                    or (
+                        "available"
                         if (
-                            isinstance(eff, (int, float))
-                            and isinstance(se, (int, float))
-                            and (eff > 0 or se > 0)
-                        ):
-                            se_t = (
-                                f" ({row.get('SE_Type')})"
-                                if row.get("SE_Type")
-                                else ""
-                            )
-                            parts.append(
-                                f"{row.get('Contact')}: Eff {eff:.1f} / "
-                                f"SE {se:.1f} mA -> TW {se - eff:.1f} mA{se_t}"
-                            )
-                    if parts:
-                        tw_lines.append(
-                            f"   - {h_lbl} Bedside Therapeutic Window: "
-                            + "; ".join(parts)
+                            ext_mo.get("unique_top_contact")
+                            or ext_mo.get("top_contacts")
                         )
+                        else "unavailable"
+                    )
+                )
+                if ext_st == "available":
+                    ext_top = ext_mo.get("unique_top_contact")
+                    ext_ties = ext_mo.get("top_contacts") or []
+                    ext_res_s = (
+                        f"highest estimate={ext_top}"
+                        if ext_top
+                        else f"tied({'/'.join(ext_ties)})"
+                    )
+                else:
+                    ext_rc = (ext_mo.get("reason_codes") or [ext_st])[0]
+                    ext_res_s = f"unavailable({ext_rc})"
+                arch_line = (
+                    f"   - {hemi_a} Archived snapshot experimental ring-level "
+                    "estimate [Behnke-derived normalized ring estimate — "
+                    "Experimental; "
+                    f"{arch_proto}; "
+                    f"clinical validation not established]: {ext_res_s}"
+                )
+                if arch_line not in lines_txt:
+                    lines_txt.append(arch_line)
+
+        # Append deduplicated bedside Therapeutic Window (TW = SE - EFF mA)
+        if owner_ok:
+            tw_lines = []
+            for h_lbl, rows_h in normalize_bedside_tw_entries(ui_map).items():
+                parts = []
+                for row in rows_h:
+                    eff = float(row["Effect_mA"])
+                    se = float(row["SE_mA"])
+                    se_t = f" ({row['SE_Type']})" if row.get("SE_Type") else ""
+                    parts.append(
+                        f"{row['Contact']}: Eff {eff:.1f} / "
+                        f"SE {se:.1f} mA -> TW {se - eff:.1f} mA{se_t}"
+                    )
+                tw_lines.append(
+                    f"   - {h_lbl} Bedside Therapeutic Window: "
+                    + "; ".join(parts)
+                )
             if tw_lines:
                 lines_txt.extend(tw_lines)
 
-        # Section 4: Chronic LFP Timeline Residency
-        lfp_tl_entry = precomp.get("LFP Timeline", {})
-        lfp_plot_data = (
-            lfp_tl_entry.get("lfp_log_plot_data")
-            if isinstance(lfp_tl_entry, dict)
-            else None
+        # Section 4+: Chronic LFP Timeline, Events, ON-State Streaming & Plan
+        sec_num = 4
+        emitted_events = False
+        lfp_plot_data = resolve_summary_lfp_plot_data(
+            model, precomp, tz_offset_minutes=tz_off_min
         )
         if lfp_plot_data and hasattr(cls, "compute_threshold_zone_residency"):
-            res_tl = cls.compute_threshold_zone_residency(lfp_plot_data)
-            if res_tl.get("hemispheres"):
+            emr_ah = parse_awake_hours_pair(
+                ui_map.get(KEY_RESIDENCY_AWAKE_HOURS) if owner_ok else None
+            )
+            res_tl = cls.compute_threshold_zone_residency(
+                lfp_plot_data, awake_hours=emr_ah
+            )
+            raw_hemis = res_tl.get("hemispheres")
+            hemi_map = raw_hemis if isinstance(raw_hemis, Mapping) else {}
+            tl_lines: list[str] = []
+            for hemi, h_r in hemi_map.items():
+                if not isinstance(h_r, Mapping):
+                    continue
+                up_v = finite_float_val(h_r.get("upper_threshold"))
+                lo_v = finite_float_val(h_r.get("lower_threshold"))
+                if up_v is None or lo_v is None:
+                    continue
+                raw_aw = h_r.get("daytime_awake")
+                aw = raw_aw if isinstance(raw_aw, Mapping) else {}
+                raw_nt = h_r.get("night_sleep")
+                nt = raw_nt if isinstance(raw_nt, Mapping) else {}
+                raw_ac = h_r.get("amp_coupling")
+                amp_c = raw_ac if isinstance(raw_ac, Mapping) else {}
+                amp_tail = ""
+                aw_ma = finite_float_val(amp_c.get("awake_mean_ma"))
+                if amp_c.get("available") and aw_ma is not None:
+                    amp_parts = [f"Awake Mean={aw_ma:.2f} mA"]
+                    p_hi = finite_float_val(amp_c.get("awake_pct_at_imax"))
+                    p_lo = finite_float_val(amp_c.get("awake_pct_at_imin"))
+                    if (
+                        amp_c.get("limits_source") == "hardware_limits"
+                        and p_hi is not None
+                        and p_lo is not None
+                    ):
+                        amp_parts.append(
+                            f"Imax/Imin Pinning={p_hi:.1f}%/{p_lo:.1f}%"
+                        )
+                    s_red = finite_float_val(amp_c.get("sleep_reduction_pct"))
+                    if s_red is not None:
+                        amp_parts.append(f"Sleep mA Δ={s_red:+.1f}%")
+                    amp_tail = f" | {', '.join(amp_parts)}"
+                if h_r.get("is_unconfigured_baseline"):
+                    raw_dn = h_r.get("day_night_modulation")
+                    dn_m = raw_dn if isinstance(raw_dn, Mapping) else {}
+                    d_med = finite_float_val(dn_m.get("day_median"))
+                    n_med = finite_float_val(dn_m.get("night_median"))
+                    b_scope = (
+                        str(h_r.get("baseline_scope") or "").strip().lower()
+                    )
+                    b_lbl = {
+                        "nocturnal": "Nocturnal LFP P25–P75",
+                        "all_24h": "24h LFP P25–P75",
+                    }.get(b_scope, "Awake LFP P25–P75")
+                    b_p50 = finite_float_val(h_r.get("baseline_p50"))
+                    if b_scope == "nocturnal":
+                        p50_disp = None
+                    elif b_scope == "all_24h":
+                        p50_disp = b_p50
+                    else:
+                        p50_disp = b_p50 if b_p50 is not None else d_med
+                    med_s = (
+                        f" (Median={p50_disp:.1f} a.u.)"
+                        if p50_disp is not None
+                        else ""
+                    )
+                    nt_m_s = (
+                        f" | Night Median={n_med:.1f} a.u."
+                        if n_med is not None
+                        else ""
+                    )
+                    tl_lines.append(
+                        f"   - {hemi} Hemisphere "
+                        "[Open-Loop cDBS — Unconfigured]: "
+                        f"{b_lbl}={lo_v:.1f}–{up_v:.1f} a.u."
+                        f"{med_s}{nt_m_s}{amp_tail}"
+                    )
+                    continue
+                op_reg = str(h_r.get("operating_regime") or "")
+                if op_reg == "counterfactual_cdbs":
+                    reg_tag = " [Open-Loop Reference Overlay]"
+                elif op_reg == "mixed_cdbs_adbs":
+                    reg_tag = " [Mixed cDBS / aDBS Overlay]"
+                elif op_reg != "closed_loop_adbs" or bool(
+                    h_r.get("is_simulated")
+                ):
+                    reg_tag = " [Static Reference Overlay]"
+                else:
+                    reg_tag = ""
+                nt_n_f = finite_float_val(nt.get("n_samples"))
+                nt_abv = finite_float_val(nt.get("pct_above")) or 0.0
+                nt_btw = finite_float_val(nt.get("pct_between")) or 0.0
+                nt_blw = finite_float_val(nt.get("pct_below")) or 0.0
+                nt_part = (
+                    f" | Night Above={nt_abv:.1f}%, "
+                    f"Hold={nt_btw:.1f}%, Below={nt_blw:.1f}%"
+                    if (nt_n_f is not None and int(nt_n_f) > 0)
+                    else ""
+                )
+                aw_n_raw = aw.get("n_samples")
+                aw_n_f = finite_float_val(aw_n_raw)
+                has_aw = aw_n_raw is None or (
+                    aw_n_f is not None and int(aw_n_f) > 0
+                )
+                aw_abv = finite_float_val(aw.get("pct_above")) or 0.0
+                aw_btw = finite_float_val(aw.get("pct_between")) or 0.0
+                aw_blw = finite_float_val(aw.get("pct_below")) or 0.0
+                aw_part = (
+                    f"Daytime Awake Above={aw_abv:.1f}%, "
+                    f"Between (Hold)={aw_btw:.1f}%, "
+                    f"Below={aw_blw:.1f}%"
+                    if has_aw
+                    else "Daytime Awake=Unavailable (nocturnal bins only)"
+                )
+                tl_lines.append(
+                    f"   - {hemi} Hemisphere{reg_tag} "
+                    f"({h_r.get('threshold_source', '')}, "
+                    f"Upper={up_v:.1f} / Lower={lo_v:.1f} a.u.): "
+                    f"{aw_part}{nt_part}{amp_tail}"
+                )
+            if tl_lines:
                 lines_txt.append("")
                 lines_txt.append(
-                    "4. CHRONIC LFP TIMELINE & ADAPTIVE DBS RESIDENCY:"
+                    f"{sec_num}. CHRONIC LFP TIMELINE & ADAPTIVE DBS RESIDENCY "
+                    f"(Awake {emr_ah[0]:02d}:00–{emr_ah[1]:02d}:00, {tz_lbl}):"
                 )
-                for hemi, h_r in res_tl["hemispheres"].items():
-                    aw = h_r.get("daytime_awake", {})
-                    up_v = h_r.get("upper_threshold", 0.0)
-                    lo_v = h_r.get("lower_threshold", 0.0)
-                    op_reg = str(h_r.get("operating_regime") or "")
-                    if op_reg == "counterfactual_cdbs":
-                        reg_tag = " [Counterfactual cDBS Projection]"
-                    elif op_reg == "mixed_cdbs_adbs":
-                        reg_tag = " [Mixed cDBS / aDBS Projection]"
-                    elif op_reg != "closed_loop_adbs" or bool(
-                        h_r.get("is_simulated")
-                    ):
-                        reg_tag = " [Projected / Simulated]"
-                    else:
-                        reg_tag = ""
-                    lines_txt.append(
-                        f"   - {hemi} Hemisphere{reg_tag} "
-                        f"({h_r.get('threshold_source', '')}, "
-                        f"Upper={up_v:.1f} / Lower={lo_v:.1f} a.u.): "
-                        f"Daytime Awake Above={aw.get('pct_above', 0.0):.1f}%, "
-                        f"Between (Hold)={aw.get('pct_between', 0.0):.1f}%, "
-                        f"Below={aw.get('pct_below', 0.0):.1f}%"
-                    )
+                sec_num += 1
+                lines_txt.extend(tl_lines)
+                if ev_counts:
+                    ev_str = ", ".join(f"{nm} ×{cnt}" for nm, cnt in ev_counts)
+                    lines_txt.append(f"   - Patient-Logged Events: {ev_str}")
+                    emitted_events = True
 
-        if clinician_notes and str(clinician_notes).strip():
+        if ev_counts and not emitted_events:
+            ev_str = ", ".join(f"{nm} ×{cnt}" for nm, cnt in ev_counts)
             lines_txt.append("")
-            lines_txt.append("5. CLINICIAN ASSESSMENT & PLAN:")
-            lines_txt.append(f"   {str(clinician_notes).strip()}")
+            lines_txt.append(f"{sec_num}. PATIENT-LOGGED EVENTS:")
+            lines_txt.append(f"   - {ev_str}")
+            sec_num += 1
+
+        stream_lines = format_streaming_summary_lines(
+            ui_map, owner_ok, lang="EN", bullet_indent="   "
+        )
+        if stream_lines:
+            lines_txt.append("")
+            lines_txt.append(
+                f"{sec_num}. ACUTE ON-STATE BRAINSENSE STREAMING & "
+                "THERAPEUTIC RANGE:"
+            )
+            lines_txt.extend(stream_lines)
+            sec_num += 1
+
+        eff_clin_notes = combine_clinician_and_patient_context_notes(
+            clinician_notes or "",
+            ui_map.get(KEY_PATIENT_CLINICAL_TAGS) if owner_ok else None,
+            (ui_map.get(KEY_PATIENT_CLINICAL_NOTE) or "") if owner_ok else "",
+        )
+        if eff_clin_notes:
+            lines_txt.append("")
+            lines_txt.append(f"{sec_num}. CLINICIAN ASSESSMENT & PLAN:")
+            lines_txt.extend(f"   {ln}" for ln in eff_clin_notes.splitlines())
 
         lines_txt.append(sep_line)
         emr_plain_text = "\n".join(lines_txt)

@@ -11,7 +11,7 @@ Medtronic（美敦力）Percept™ PC（`B35200`）与 Percept™ RC（`B35300`�
 | 硬件信号链路 | JSON 遥测数据键名 | 采样率 / 积分分箱 | 物理单位 | 通带滤波与硬件底层行为 |
 |---|---|---|---|---|
 | **宽带时域采样链路** | `BrainSenseTimeDomain`, `IndefiniteStreaming`, `LFPMontage`, `CalibrationTests` | `250.0 Hz`（`4 ms/采样点`） | **微伏（`µV`）**（`µV²/Hz` Welch PSD） | 可配置前端模拟高通滤波（`0.5 Hz` 或 `1.0 Hz`）；在 **`96.68 Hz`** 处施加陡峭的抗混叠低通滚降（奈奎斯特上限 `125 Hz`）；`15-bit` 数据包毫秒计数器（`TicksInMsec`）每 `3,276,800 ms`（`54.613 min`）回绕一次。 |
-| **芯片端窄带功率链路** | `BrainSenseLfp`（`2 Hz` / `20 Hz`）, `LFPTrendLogs`（`10-min` 均值箱）, `UpperLfpThreshold` / `LowerLfpThreshold` | `2.0 Hz`（`256 点` FFT）/ `20.0 Hz`（`64 点` 单阈值模式）/ `10 min` 慢性趋势 | **Percept LFP `LSB` / `a.u.`**（`1 LSB ≈ 0.01 µV²`） | 在 `FOI ± 2.5 Hz`（总宽 `5 Hz`）内对 FFT 幅值平方求和；**上 / 下 LFP 阈值**（*Upper / Lower LFP Thresholds*）直接读取 `Groups` / `SensingConfig` 中的 `UpperLfpThreshold` / `LowerLfpThreshold`（未配置时自动回退至日间 `08:00–22:00` `P75` / `P25`）；在刺激消隐、放大器饱和、充电或单侧感知期间，固件将屏蔽/超量程数值写为 `< 0`（`LFPTrendLogs`）、`4,294,967,295`（`2^32 − 1`，`BrainSenseLfp`）或经缩放的慢性均值点 `71,582,788`（`4,294,967,295 / 60`）。 |
+| **芯片端窄带功率链路** | `BrainSenseLfp`（`2 Hz` / `20 Hz`）, `LFPTrendLogs`（`10-min` 均值箱）, `UpperLfpThreshold` / `LowerLfpThreshold` | `2.0 Hz`（`256 点` FFT）/ `20.0 Hz`（`64 点` 单阈值模式）/ `10 min` 慢性趋势 | **Percept LFP `LSB` / `a.u.`**（`1 LSB ≈ 0.01 µV²`） | 在 `FOI ± 2.5 Hz`（总宽 `5 Hz`）内对 FFT 幅值平方求和；**上 / 下 LFP 阈值**（*Upper / Lower LFP Thresholds*）直接读取 `Groups` / `SensingConfig` 中的 `UpperLfpThreshold` / `LowerLfpThreshold`（未配置阈值的开环 `cDBS` 会话仅展示描述性基线分位数 `P25 / P50 / P75`，不伪造模拟驻留条）；在刺激消隐、放大器饱和、充电或单侧感知期间，固件将屏蔽/超量程数值写为 `< 0`（`LFPTrendLogs`）、`4,294,967,295`（`2^32 − 1`，`BrainSenseLfp`）或经缩放的慢性均值点 `71,582,788`（`4,294,967,295 / 60`）。 |
 | **芯片端事件触发 FFT 链路** | `LfpFrequencySnapshotEvents`（`FFTBinData`） | 患者触发即时频谱快照 | **FFT 后峰值幅值（`µVp`）** | 在 Percept™ PC 与 Percept™ RC 上跨越 `0–96.68 Hz` 频段：纯感知、双阈值 `aDBS` 与单阈值反向模式下为 **`256 点`（`0.98 Hz/bin`，`99` 个频点）**；高速单阈值 `aDBS` 模式下为 **`64 点`（`3.91 Hz/bin`，`25` 个频点）**。 |
 
 ### 会话预检、无线数据包时间戳解缠绕与丢包间断重建
@@ -77,9 +77,9 @@ L(f) = b - \log_{10}\!\left(k + f^{\chi}\right) + \sum_{n=1}^{K} a_n \exp\!\left
 
 ---
 
-## 6. 双通路阶梯 `mA` 量效关系与加权保序回归（`Weighted PAVA`）
+## 6. 双通路阶梯 `mA` 量效关系与非单调反弹特征定位
 
-在临床阶梯幅值递增测试中（`dsp/streaming.py` 中的 `compute_streaming_dose_response`），CommonSense 同步分离出 **`2 Hz / 20 Hz` 芯片端 `BrainSenseLfp`（`LSB / a.u.`）** 与 **`250 Hz` `BrainSenseTimeDomain`（`1.0 s` 滑动 RMS `µV_rms`）** 的稳态电流平台（剔除切换后 `1.5 s` 瞬态；Feldmann et al., 2021, 2022; Binder et al., 2023; Swinnen et al., 2023）。在每个平台内部，**稳态下三分位窗口底值（`<= P35`）** 先滤除瞬态随意运动尖峰，随后经样本量加权的 **相邻违背合并保序回归（`Weighted PAVA`；Barlow et al., 1972）** 单调引导与 `[0.25, 0.50, 0.25]` 三点平台平滑，稳健识别 **I<sub>min</sub>**（`ED20`，`>= 20%` 抑制起始点）与 **I<sub>max</sub>**（`ED75`，峰值抑制幅度 `>= 75%` 拐点；Stanslaski et al., 2024）。
+在临床阶梯幅值递增测试中（`dsp/streaming.py` 中的 `compute_streaming_dose_response`），Medtronic Percept™ `BrainSenseLfp` 在每个无重叠 `AveragingDurationInMilliSeconds` 窗口内（标准 `2 Hz` 纯感知模式下为 `3,000 ms` = `3.0 s` = `6` 个数据包；双阈值 `aDBS` 模式下为 `1,200 ms`；Medtronic plc, `UC202012929dEN`, Table 1）累加频段功率，并在随后一个周期内输出该均值。CommonSense 将起始于数据包 \(b_k\) 的每个硬件块因果归属至其前序采集窗口 \([b_k - N_{\text{avg}},\, b_k)\)：全程恒定 `mA` 的硬件块构成精确平台点——因此每档电流**至少维持 `6 秒`（`>= 2 × AveragingDuration`，如 `2 × 3.0 s`）**即可保底获得至少 1 个 `100%` 纯净的平台块；而 `< 3 秒/档` 的快速连续调流则因果归属至窗口平均电流 `mA`，在存在 `>= 3` 个平台时沿用同一 **`>= 2` 块（`>= 6.0 s`）** 门槛聚合为 **`0.25 mA` 四分之一毫安连续爬升分箱（`◇`；纯连续扫频回退至 `>= 1` 块，`< 0.40 mA` 微调扫频采用 `0.05 mA`）**，并在悬停标注精确 `mA` 范围的同时以 **Focus + Context** 背景散点呈现全部已计入与排除过渡块（Feldmann et al., 2021, 2022; Binder et al., 2023; Swinnen et al., 2023）。在 **`2 Hz / 20 Hz` 芯片端 `BrainSenseLfp`（`LSB / a.u.`）** 与 **`250 Hz` `BrainSenseTimeDomain`（`1.0 s` 滑动 RMS `µV_rms`）** 双通路上，各档位均以全样本无偏 **`均值 ± SEM`**（`●` 稳态 `>= 4` 块、`○` 短时 `1–3` 块、`◇` 连续爬升分箱；悬停显示 **`阶梯中位数`**）表征，零回归平滑、零下分位截尾，真实保留 `< 0%` 阈下增强与高幅值反弹（`has_rebound`）。特征定位严格保证 **`I_min < I_max`** 与 **`建议上阈值 > 建议下阈值`**（`ED20` 短时阶梯需连续累计 `>= 6` 块支持；`ED75` 限定于 `mA >= I_min`，并在单步陡降时推进至 **`起效后拐点档位`** 或以前一档位构成 **`跃变前平台档位`**；Stanslaski et al., 2024）。
 
 ---
 
@@ -96,6 +96,36 @@ L(f) = b - \log_{10}\!\left(k + f^{\chi}\right) + \sum_{n=1}^{K} a_n \exp\!\left
 ### 跨方法一致性与探索性几何引导（`dsp/monopolar_review.py`）
 - **方法一致性（`method="comparison"`）：** 跨所有适用的已发表方向性估计器（`Strelow 2022`、`Busch 2023`、`Behnke 2025`）对比排名首位的方向性触点，绝不合成算术平均得分或施加环链缩放。透明报告规范化 `agreement["status"]` 契约状态码（`unanimous`、`majority`、`available_unanimous`、`single_method`、`single_method_tied`、`1/1/1` 分歧或全方法 `#1` 并列弃权 `abstaining_method_ids` 下的 `no_consensus`、或 `unavailable`）以及本地化 `presentation_label` 展示文案（`3/3 methods agree`、`2/3 methods agree`、`2/2 available methods agree`、`No contact consensus`、`Single-method estimate`、`Estimate unavailable`），且仅在解析出唯一 `#1` 触点时生成单触点程控与感知配对建议。
 - **探索性方位角比例电流引导（`compute_fractional_current_split`）：** CommonSense 几何启发式算法通过 \(w_1 = \sin(120^\circ - \Delta\theta)\) 与 \(w_2 = \sin(\Delta\theta)\) 将步骤 3 三维偶极子方位角 \(\theta_{\text{CoG}}\) 分解至相邻两枚 `120°` 分段，结合 `DSI` 门控并按 `5%` 程控仪步长量化。
+
+---
+
+## 8. 慢性双阈值驻留率与逐点闭环 `mA` 输出耦合方程
+
+在 Medtronic Percept™ 双阈值 `aDBS` 中（Velisar et al., *Brain Stimul.* 2019; Stanslaski et al., *npj Parkinson's Dis.* 2024），实时 IPG 控制器执行三态迟滞控制律（`LFP > P_high` 驱动电流向 \(I_{\max}\) 爬升；`P_low ≤ LFP ≤ P_high` 保持电流恒定 \(\Delta I = 0\)；`LFP < P_low` 驱动电流向 \(I_{\min}\) 回落）。在慢性 10 分钟 `LFPTrendLogs` 上，CommonSense（`dsp/timeline.py` 中的 `compute_threshold_zone_residency` 与 `_compute_amp_output_coupling`）将 **日间清醒时段（`08:00–22:00`）** 与 **夜间睡眠时段（`22:00–08:00`）** 分层统计（van Rheede et al., 2022），并针对每个有效闭环时间箱 \(t_i\) 严格依据其当时生效的硬件上下限 \(0 \le I_{\min}(t_i) < I_{\max}(t_i) \le 25.5\text{ mA}\) 进行逐点耦合计算：
+
+\[
+\tau(t_i) = \max\!\Big(0.05\text{ mA},\; 0.05 \cdot \big(I_{\max}(t_i) - I_{\min}(t_i)\big)\Big)
+\]
+
+\[
+\mathbb{I}_{\max}(t_i) = \mathbf{1}\!\big[I(t_i) \ge I_{\max}(t_i) - \tau(t_i)\big], \qquad
+\mathbb{I}_{\min}(t_i) = \mathbf{1}\!\big[\neg \mathbb{I}_{\max}(t_i) \;\wedge\; I(t_i) \le I_{\min}(t_i) + \tau(t_i)\big]
+\]
+
+\[
+\%\text{达 } I_{\max} = \frac{100}{N_{\text{aw}}} \sum_{t_i \in \mathcal{T}_{\text{aw}}} \mathbb{I}_{\max}(t_i), \qquad
+\%\text{达 } I_{\min} = \frac{100}{N_{\text{aw}}} \sum_{t_i \in \mathcal{T}_{\text{aw}}} \mathbb{I}_{\min}(t_i), \qquad
+\%\text{动态调节} = \max\!\big(0,\; 100 - \%\text{达 } I_{\max} - \%\text{达 } I_{\min}\big)
+\]
+
+\[
+\Delta_{\text{sleep}}\% = 100 \times \frac{\bar{I}_{\text{sleep}} - \bar{I}_{\text{awake}}}{\bar{I}_{\text{awake}}} \qquad \big(N_{\text{aw}} > 0,\; N_{\text{sleep}} > 0,\; \bar{I}_{\text{awake}} > 0.05\text{ mA}\big)
+\]
+
+- **全局显示时区与原始 UTC 不变量（`core/config.py`, `dsp/timeline.py`）：** Percept™ JSON 原始时间戳（`DateTime`、`FirstPacketDateTime`）在底层存储、多文件合并、`GroupHistory` 区间匹配及会话快照导出（`pruned_dataset`）中始终严格保持规范 UTC。按 `utc_offset_minutes` 的本地时钟平移（自动解析 `ProgrammerUtcOffset` 并在脱敏/缺失时安全回退至 UTC，或由医师在 `UTC-12:00..UTC+14:00` 城市列表中手动覆盖）仅在输出边界执行一次（`prepare_lfp_plot_data`、`shift_event_logs_for_display` 及全模态通用的 `DataView._format_iso_timestamp_display`），彻底避免二次平移。
+- **受控循环两态昼夜 LFP 低谷拟合（`estimate_circadian_sleep_window`）：** 临床医师可手动编辑 `(h_wake, h_bed)`（支持跨午夜作息）或一键在双侧稳健 z 标准化每小时中位数 \(z_h = (\tilde{L}_h - \operatorname{median}(\tilde{L})) / \sigma_{\text{rob}}\) 上拟合循环两态分段常数低谷模型（生理核心睡眠时长 \(D \in [6, 8]\text{ h}\)，并同步输出非参数 `L5` 最低谷中心时刻，且 \(\bar{z}_{\text{sleep}} < \bar{z}_{\text{awake}}\)），仅在同时满足 \(N_{\text{days}} \ge 3\)、时钟覆盖 \(\ge 18/24\) 小时、\(R^2 = 1 - \text{SSE}/\text{SST} \ge 0.25\) 与原始日夜降幅 \((\tilde{L}_{\text{awake}} - \tilde{L}_{\text{sleep}})/\tilde{L}_{\text{awake}} \ge 15\%\) 时接受。
+- **多阶段上下限重编程与历史缺失溯源守卫：** 当时间窗跨越临床医师中途调整上下限（如 \(I_{\max}: 3.30 \to 2.80\text{ mA}\)）时，每个时间箱均按其同期生效上限逐点判定并按阶段汇总（`limit_epochs`）；若不完整的临床导出 JSON 中存在高于记录上限的采样点（\(I(t_i) > I_{\max}(t_i) + 0.05\text{ mA}\)），系统绝不静默改写硬件 \(I_{\max}\)，而是自动输出 `limit_provenance_note` 安全溯源提示。
+- **仅异常触发的中性物理特征、描述性开环基线分位数与零隐私临床背景备注：** 驻留横幅（`信号模式：` 与 `输出耦合模式：`）不含指令性调参动词且不重复图中已有百分比：`输出耦合模式：` 标记上/下限迟滞滞留（\(\%\text{达 } I_{\max} \ge 70\%\) 或 \(\%\text{达 } I_{\min} \ge 70\%\) 且日间维持区间 \(\ge 45\%\)），而 `信号模式：` 仅在非直观异常时触发（纯夜间窗、`< 4` 分箱小样本，或实测 `closed_loop_adbs` 日间维持区间 \(\ge 85\%\) 时区分 **活跃亚分钟级动态调节** 与 **宽死区 / 调节幅度极小**）。未配置阈值的开环 `cDBS` 会话仅报告描述性 `P25 / P50 / P75` 基线分位数（不进行同义反复的分位数驻留模拟），可选静态参考线（`自定义参考线` / `患者 aDBS 程控组`）明确限定为不含闭环反馈模型的历史分箱计数；同时配套可随会话快照持久化、并严格屏蔽于零隐私错误报告之外的患者与临床背景备注。
 
 ---
 
@@ -128,3 +158,4 @@ L(f) = b - \log_{10}\!\left(k + f^{\chi}\right) + \sum_{n=1}^{K} a_n \exp\!\left
 25. **Busch JL, Kaplan J, Habets JGV, et al.** (2024). *Single threshold adaptive deep brain stimulation in Parkinson's disease depends on parameter selection, movement state and controllability of subthalamic beta activity.* **Brain Stimulation**, 17(1), 125–133. DOI: [10.1016/j.brs.2024.01.007](https://doi.org/10.1016/j.brs.2024.01.007).
 26. **Behnke JK, Peach RL, Habets JGV, Busch JL, et al.** (2025). *Long-Term Stability of Spatial Distribution and Peak Dynamics of Subthalamic Beta Power in Parkinson's Disease Patients.* **Movement Disorders**, 40(6), 1070–1081. DOI: [10.1002/mds.30169](https://doi.org/10.1002/mds.30169).
 27. **Behnke JK, Peach R, et al.** (2026). *Predicting Optimal Deep Brain Stimulation Contacts for Parkinson's Disease Using Directionally Resolved Beta Power.* **npj Parkinson's Disease**, DOI: [10.1038/s41531-026-01380-1](https://doi.org/10.1038/s41531-026-01380-1).
+28. **Velisar A, Syrkin-Nikolau J, Blumenfeld Z, et al.** (2019). *Dual threshold neural closed loop deep brain stimulation in Parkinson disease patients.* **Brain Stimulation**, 12(4), 868–876. DOI: [10.1016/j.brs.2019.02.020](https://doi.org/10.1016/j.brs.2019.02.020).

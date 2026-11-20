@@ -25,6 +25,7 @@ with warnings.catch_warnings():
 
 from core.config import (
     MCR_ALGORITHM_VERSION,
+    MCR_BUSCH_CENTRAL_LEVEL_CONTACTS,
     MCR_BUSCH_DENOM_REL_TOL,
     MCR_BUSCH_REQUIRED_PAIRS,
     MCR_DIR_6SEG_CONTACTS,
@@ -32,13 +33,20 @@ from core.config import (
     MCR_DIR_ALL_8_CONTACTS,
     MCR_DIR_HORIZ_PAIRS,
     MCR_DIR_VERT_PAIRS,
+    MCR_PROTOCOLS,
     MCR_RING_4_CONTACTS,
+    MCR_RING_ADJACENT_3_PAIRS,
     MCR_RING_REQUIRED_PAIRS,
     MCR_SCHEMA_VERSION,
     MCR_TIE_REL_TOL,
     classify_oscillation_band,
+    clean_enum_token,
+    extract_lead_configuration_items,
+    finite_float_val,
     format_dbs_target,
+    resolve_canonical_mcr_method,
     resolve_lead_spec,
+    safe_dict_list,
 )
 from dsp.primitives import SignalPrimitivesMixin
 
@@ -48,6 +56,7 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
 
     if TYPE_CHECKING:
         _get_cached_beta_analysis: Any
+        compute_timedomain_segments_and_gaps: Any
 
     @staticmethod
     def _parse_bipolar_channel_contacts(ch_str: str) -> dict[str, Any]:
@@ -1023,6 +1032,9 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                     info[h_key]["is_wide_span_lead"] = bool(
                         ovr_spec.active_span_mm >= 20.0
                     )
+                    info[h_key]["short_ohm_threshold"] = int(
+                        ovr_spec.short_ohm_threshold
+                    )
 
         if not isinstance(raw_json, dict):
             _apply_user_overrides()
@@ -1033,36 +1045,41 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
         if isinstance(pat_info, dict):
             for stg in ("Final", "Initial"):
                 p_sub = pat_info.get(stg)
-                if isinstance(p_sub, dict) and p_sub.get("Diagnosis"):
-                    diag_clean = str(p_sub["Diagnosis"]).rsplit(
-                        ".", maxsplit=1
-                    )[-1]
+                raw_d_val = (
+                    p_sub.get("Diagnosis") if isinstance(p_sub, dict) else None
+                )
+                if isinstance(raw_d_val, str) and raw_d_val.strip():
+                    diag_clean = raw_d_val.strip().rsplit(".", maxsplit=1)[-1]
                     if diag_clean:
                         break
         for h_k in ("Left", "Right"):
             info[h_k]["diagnosis"] = diag_clean
 
-        lead_cfg = raw_json.get("LeadConfiguration", {})
-        lead_items = []
-        if isinstance(lead_cfg, dict):
-            lead_items = lead_cfg.get("Final") or lead_cfg.get("Initial") or []
-        elif isinstance(lead_cfg, list):
-            lead_items = lead_cfg
-        for item in lead_items or []:
-            if not isinstance(item, dict):
-                continue
+        for item in extract_lead_configuration_items(raw_json):
+            hemi_u = str(item.get("Hemisphere") or "").upper()
             hemi = (
                 "Left"
-                if "Left" in str(item.get("Hemisphere", ""))
+                if "LEFT" in hemi_u
                 else "Right"
-                if "Right" in str(item.get("Hemisphere", ""))
+                if "RIGHT" in hemi_u
                 else ""
             )
             if not hemi:
                 continue
-            model_raw = str(item.get("Model", "")).rsplit(".", maxsplit=1)[-1]
-            raw_loc_val = item.get("LeadLocation") or item.get("Target") or ""
-            loc_raw = str(raw_loc_val).rsplit(".", maxsplit=1)[-1]
+            raw_m_val = item.get("Model")
+            model_raw = (
+                raw_m_val.strip().rsplit(".", maxsplit=1)[-1]
+                if isinstance(raw_m_val, str)
+                else ""
+            )
+            raw_loc_val = item.get("LeadLocation")
+            if not (isinstance(raw_loc_val, str) and raw_loc_val.strip()):
+                raw_loc_val = item.get("Target")
+            loc_raw = (
+                raw_loc_val.strip().rsplit(".", maxsplit=1)[-1]
+                if isinstance(raw_loc_val, str)
+                else ""
+            )
             if loc_raw:
                 info[hemi]["target"] = (
                     format_dbs_target(loc_raw) or loc_raw.upper()
@@ -1085,22 +1102,17 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                 info[hemi]["is_wide_span_lead"] = bool(
                     lead_spec.active_span_mm >= 20.0
                 )
+                info[hemi]["short_ohm_threshold"] = int(
+                    lead_spec.short_ohm_threshold
+                )
             else:
                 info[hemi]["model"] = model_raw or "Unresolved Lead Model"
                 info[hemi]["lead_code"] = ""
                 info[hemi]["lead_type"] = "unknown"
                 info[hemi]["geometry_source"] = "unresolved"
                 info[hemi]["is_directional"] = None
-            tip_raw = (
-                str(item.get("TipOffset", ""))
-                .rsplit(".", maxsplit=1)[-1]
-                .upper()
-            )
-            port_raw = (
-                str(item.get("ElectrodeNumber", ""))
-                .rsplit(".", maxsplit=1)[-1]
-                .upper()
-            )
+            tip_raw = clean_enum_token(item.get("TipOffset"))
+            port_raw = clean_enum_token(item.get("ElectrodeNumber"))
             if "EIGHT" in tip_raw or (
                 ("EIGHT" in port_raw or port_raw.startswith("8"))
                 and "ZERO" not in tip_raw
@@ -1161,13 +1173,11 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                 return str(num)
             return ""
 
-        def _parse_elec_states(es_list: list, default_amp=None) -> tuple:
+        def _parse_elec_states(es_list: Any, default_amp=None) -> tuple:
             cathodes = {}
             anodes = {}
             case_pos = False
-            for es in es_list or []:
-                if not isinstance(es, dict):
-                    continue
+            for es in safe_dict_list(es_list):
                 st_res = str(
                     es.get("ElectrodeStateResult")
                     or es.get("ElectrodeType")
@@ -1177,7 +1187,7 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                 if not cname:
                     continue
                 amp = es.get("ElectrodeAmplitudeInMilliAmps", default_amp)
-                amp_val = float(amp) if isinstance(amp, (int, float)) else None
+                amp_val = finite_float_val(amp)
                 if "Negative" in st_res or "Cathode" in st_res:
                     if cname != "CASE":
                         cathodes[cname] = amp_val
@@ -1257,8 +1267,7 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                 )
                 for g in sorted_grps:
                     gid = (
-                        str(g.get("GroupId", ""))
-                        .rsplit(".", maxsplit=1)[-1]
+                        clean_enum_token(g.get("GroupId"))
                         .replace("_", " ")
                         .title()
                     )
@@ -1266,14 +1275,13 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                     if not isinstance(ps, dict):
                         continue
                     # Extract from SensingChannel list
-                    for sc in ps.get("SensingChannel") or []:
-                        if not isinstance(sc, dict):
-                            continue
+                    for sc in safe_dict_list(ps.get("SensingChannel")):
+                        h_sc_u = str(sc.get("HemisphereLocation", "")).upper()
                         h_sc = (
                             "Left"
-                            if "Left" in str(sc.get("HemisphereLocation", ""))
+                            if "LEFT" in h_sc_u
                             else "Right"
-                            if "Right" in str(sc.get("HemisphereLocation", ""))
+                            if "RIGHT" in h_sc_u
                             else ""
                         )
                         if not h_sc or info[h_sc]["active_contacts"]:
@@ -1300,9 +1308,7 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                             continue
                         h_node = ps.get(h_key) or {}
                         if isinstance(h_node, dict):
-                            for prog in h_node.get("Programs") or []:
-                                if not isinstance(prog, dict):
-                                    continue
+                            for prog in safe_dict_list(h_node.get("Programs")):
                                 prog_amp = prog.get("AmplitudeInMilliAmps")
                                 c_map, a_map, c_pos = _parse_elec_states(
                                     prog.get("ElectrodeState")
@@ -1329,17 +1335,12 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
             for imp_entry in reversed(imp_list):
                 if not isinstance(imp_entry, dict):
                     continue
-                for h_item in imp_entry.get("Hemisphere") or []:
-                    if not isinstance(h_item, dict):
-                        continue
+                for h_item in safe_dict_list(imp_entry.get("Hemisphere")):
+                    h_name_u = str(h_item.get("Hemisphere", "")).upper()
                     h_name = (
                         "Left"
-                        if "Left" in str(h_item.get("Hemisphere", ""))
-                        else (
-                            "Right"
-                            if "Right" in str(h_item.get("Hemisphere", ""))
-                            else ""
-                        )
+                        if "LEFT" in h_name_u
+                        else ("Right" if "RIGHT" in h_name_u else "")
                     )
                     if not h_name or info[h_name]["monopolar_impedance"]:
                         continue
@@ -1349,10 +1350,11 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                         if isinstance(sess_imp, dict)
                         else []
                     )
+                    h_short_thr = int(
+                        info[h_name].get("short_ohm_threshold") or 250
+                    )
                     z_map = {}
-                    for m_row in mono_list or []:
-                        if not isinstance(m_row, dict):
-                            continue
+                    for m_row in safe_dict_list(mono_list):
                         e1 = _norm_elec_name(m_row.get("Electrode1", ""))
                         e2 = _norm_elec_name(m_row.get("Electrode2", ""))
                         c_target = (
@@ -1363,18 +1365,16 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                         if not c_target or c_target == "CASE":
                             continue
                         r_val = m_row.get("ResultValue")
-                        if isinstance(r_val, (int, float)) and np.isfinite(
-                            r_val
-                        ):
-                            ohm_num = float(r_val)
+                        ohm_num = finite_float_val(r_val)
+                        if ohm_num is not None:
                             if ohm_num > 10000:
                                 st_tag = "Open (>10kΩ)"
                                 is_flag = True
                             elif ohm_num > 4000:
                                 st_tag = "High (>4kΩ)"
                                 is_flag = True
-                            elif ohm_num < 250:
-                                st_tag = "Short (<250Ω)"
+                            elif ohm_num < h_short_thr:
+                                st_tag = f"Short (<{h_short_thr}Ω)"
                                 is_flag = True
                             elif ohm_num > 2000:
                                 st_tag = "Elevated"
@@ -1997,6 +1997,8 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
         return {
             "selected_pair": selected_pair,
             "selected_contacts": selected_contacts,
+            "candidate_set": list(selected_contacts),
+            "candidates_are_unordered": True,
             "selection_rank1": selected_contacts[0],
             "selection_rank2": selected_contacts[1],
             "selection_depth": selection_depth,
@@ -2361,6 +2363,381 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
             **rk,
         }
 
+    _BEHNKE_RING_ALLOWED_SPECTRAL_MODES: frozenset[str] = frozenset(
+        {
+            "fooof_periodic_13_30",
+            "fooof_periodic_13_35",
+            "raw_beta",
+            "raw_lin_spec",
+            "periodic_lin_spec",
+            "welch_raw_psd_band_mean_uv2_hz",
+            "fooof_periodic_linear_band_mean_uv2_hz",
+        }
+    )
+
+    @classmethod
+    def _resolve_ring_extension_geometry(
+        cls, lead_model_or_pitch: Any
+    ) -> tuple[float | None, str, str | None]:
+        """Validate uniform 4-level axial geometry (`(d_mm, route, err)`)."""
+        if isinstance(lead_model_or_pitch, (list, tuple, np.ndarray)):
+            arr = np.asarray(lead_model_or_pitch, dtype=np.float64).ravel()
+            if arr.size != 4 or not np.all(np.isfinite(arr)):
+                return (
+                    None,
+                    "unresolved",
+                    "nonuniform_or_invalid_lead_geometry",
+                )
+            diffs = np.diff(arr)
+            p_val = float(diffs[0])
+            if p_val <= 0.0 or not np.allclose(
+                diffs, p_val, rtol=1e-9, atol=0.0
+            ):
+                return (
+                    None,
+                    "unresolved",
+                    "nonuniform_or_invalid_lead_geometry",
+                )
+            return p_val, "numeric_pitch_fixture", None
+        d_mm, is_dir = cls._resolve_pitch_and_directionality(
+            lead_model_or_pitch
+        )
+        if d_mm is None:
+            return None, "unresolved", "unresolved_lead_geometry"
+        hw_route = (
+            "directional_1_3_3_1_ring_mode"
+            if is_dir is True
+            else (
+                "ring_4_hardware"
+                if is_dir is False
+                else "numeric_pitch_fixture"
+            )
+        )
+        return float(d_mm), hw_route, None
+
+    @classmethod
+    def compute_behnke_derived_normalized_ring_estimates(
+        cls,
+        pair_inputs: dict[str, Any],
+        lead_model_or_pitch: Any,
+        *,
+        freqs_hz: Any = None,
+        band_hz: tuple[float, float] | None = None,
+        feature_mode: str = "fooof_periodic_13_30",
+        rel_tol: float = MCR_TIE_REL_TOL,
+        allow_virtual_proxies: bool = False,
+    ) -> dict[str, Any]:
+        """Compute Behnke-derived normalized 3-pair ring estimates (§4.2)."""
+        mid = "behnke_ring_normalized"
+        pid = "commonsense_behnke_derived_ring3_normalized_v1"
+        req_pairs = MCR_RING_ADJACENT_3_PAIRS
+
+        d_mm, hw_route, geom_err = cls._resolve_ring_extension_geometry(
+            lead_model_or_pitch
+        )
+        if d_mm is None or geom_err is not None:
+            return cls._unavail_method_result(
+                mid,
+                pid,
+                "unsupported_protocol",
+                [geom_err or "unresolved_lead_geometry"],
+            )
+
+        feat_norm = str(feature_mode or "").strip().lower()
+        if feat_norm not in cls._BEHNKE_RING_ALLOWED_SPECTRAL_MODES:
+            return cls._unavail_method_result(
+                mid,
+                pid,
+                "unsupported_protocol",
+                ["behnke_ring_requires_linear_spectral_density"],
+            )
+
+        if allow_virtual_proxies:
+            return cls._unavail_method_result(
+                mid,
+                pid,
+                "unsupported_protocol",
+                ["virtual_proxy_excluded"],
+            )
+
+        resolved_scalar, virt_excl, _ = cls._resolve_pure_pair_inputs(
+            pair_inputs,
+            freqs_hz=freqs_hz,
+            band_hz=band_hz,
+            allow_virtual_proxies=False,
+            expect_spectra=False,
+        )
+        missing = [pk for pk in req_pairs if pk not in resolved_scalar]
+        if missing:
+            reasons = ["missing_adjacent_ring_pairs", "missing_ring_pairs"]
+            if virt_excl:
+                reasons.append("virtual_proxy_excluded")
+            return cls._unavail_method_result(
+                mid, pid, "missing_inputs", reasons, missing_pairs=missing
+            )
+
+        resolved_spec, _, _ = cls._resolve_pure_pair_inputs(
+            pair_inputs,
+            freqs_hz=freqs_hz,
+            band_hz=band_hz,
+            allow_virtual_proxies=False,
+            expect_spectra=True,
+        )
+        spec_flags = [
+            not bool(resolved_spec[pk].get("missing_spectrum", True))
+            for pk in req_pairs
+        ]
+        contact_spectra: dict[str, list[float]] | None = None
+        if any(spec_flags):
+            if not all(spec_flags):
+                return cls._unavail_method_result(
+                    mid,
+                    pid,
+                    "invalid_signal",
+                    ["inconsistent_or_missing_spectral_grid"],
+                )
+            sp0 = resolved_spec["01"].get("spectrum")
+            f0 = resolved_spec["01"].get("freqs")
+            if sp0 is None or np.asarray(sp0).size == 0:
+                return cls._unavail_method_result(
+                    mid,
+                    pid,
+                    "invalid_signal",
+                    ["inconsistent_or_missing_spectral_grid"],
+                )
+            n0 = int(np.asarray(sp0).size)
+            f0_arr = (
+                np.asarray(f0, dtype=np.float64).ravel()
+                if f0 is not None
+                else None
+            )
+            if f0_arr is not None and (
+                f0_arr.size != n0
+                or not np.all(np.isfinite(f0_arr))
+                or (
+                    band_hz is not None
+                    and not bool(
+                        np.any(
+                            (f0_arr >= float(band_hz[0]))
+                            & (f0_arr <= float(band_hz[1]))
+                        )
+                    )
+                )
+            ):
+                return cls._unavail_method_result(
+                    mid,
+                    pid,
+                    "invalid_signal",
+                    ["inconsistent_or_missing_spectral_grid"],
+                )
+            for pk in req_pairs:
+                sp_k = resolved_spec[pk].get("spectrum")
+                f_k = resolved_spec[pk].get("freqs")
+                sp_arr = (
+                    np.asarray(sp_k, dtype=np.float64).ravel()
+                    if sp_k is not None
+                    else np.empty(0, dtype=np.float64)
+                )
+                if (
+                    sp_arr.size != n0
+                    or not np.all(np.isfinite(sp_arr))
+                    or bool(np.any(sp_arr < 0.0))
+                ):
+                    return cls._unavail_method_result(
+                        mid,
+                        pid,
+                        "invalid_signal",
+                        ["inconsistent_or_missing_spectral_grid"],
+                    )
+                if (f0_arr is None) != (f_k is None):
+                    return cls._unavail_method_result(
+                        mid,
+                        pid,
+                        "invalid_signal",
+                        ["inconsistent_or_missing_spectral_grid"],
+                    )
+                if f0_arr is not None and f_k is not None:
+                    fk_arr = np.asarray(f_k, dtype=np.float64).ravel()
+                    if fk_arr.size != n0 or not np.allclose(
+                        fk_arr, f0_arr, rtol=0.0, atol=1e-9
+                    ):
+                        return cls._unavail_method_result(
+                            mid,
+                            pid,
+                            "invalid_signal",
+                            ["inconsistent_or_missing_spectral_grid"],
+                        )
+
+        if any(
+            not resolved_scalar[pk].get("signal_valid", True)
+            for pk in req_pairs
+        ):
+            return cls._unavail_method_result(
+                mid, pid, "invalid_signal", ["non_finite_or_flatline_signal"]
+            )
+
+        z_unit = {"0": 0.0, "1": 1.0, "2": 2.0, "3": 3.0}
+        m_unit = {"01": 0.5, "12": 1.5, "23": 2.5}
+        weights: dict[str, dict[str, float]] = {}
+        contribs: dict[str, dict[str, float]] = {}
+        raw_scores: dict[str, float] = {}
+        for cid in MCR_RING_4_CONTACTS:
+            zc_u = z_unit[cid]
+            w_unnorm = {
+                pk: float(1.0 / ((zc_u - m_unit[pk]) ** 2)) for pk in req_pairs
+            }
+            w_den = float(sum(w_unnorm.values()))
+            w_norm = {pk: float(w_unnorm[pk] / w_den) for pk in req_pairs}
+            c_map = {
+                pk: float(w_norm[pk] * float(resolved_scalar[pk]["value"]))
+                for pk in req_pairs
+            }
+            weights[cid] = w_norm
+            contribs[cid] = c_map
+            raw_scores[cid] = float(sum(c_map.values()))
+
+        if all(spec_flags):
+            f_ref = resolved_spec["01"].get("freqs")
+            if f_ref is not None and band_hz is not None:
+                f_arr = np.asarray(f_ref, dtype=np.float64).ravel()
+                b_m = (f_arr >= float(band_hz[0])) & (
+                    f_arr <= float(band_hz[1])
+                )
+            else:
+                b_m = slice(None)
+            contact_spectra = {}
+            for cid in MCR_RING_4_CONTACTS:
+                s_c = sum(
+                    weights[cid][pk]
+                    * np.asarray(
+                        resolved_spec[pk]["spectrum"], dtype=np.float64
+                    ).ravel()[b_m]
+                    for pk in req_pairs
+                )
+                contact_spectra[cid] = np.asarray(
+                    s_c, dtype=np.float64
+                ).tolist()
+
+        if max(raw_scores.values()) <= 0.0:
+            return cls._unavail_method_result(
+                mid, pid, "invalid_signal", ["no_usable_beta_support"]
+            )
+
+        rk = cls.compute_tie_aware_ranking(
+            raw_scores, MCR_RING_4_CONTACTS, rel_tol=rel_tol
+        )
+        return {
+            "method_id": mid,
+            "protocol_id": pid,
+            "display_name": (
+                "Behnke-derived normalized ring estimate — Experimental"
+            ),
+            "method_family": "behnke_derived",
+            "evidence_class": "experimental_extension",
+            "clinical_validation": "not_established",
+            "verification_state": "numerical_verified",
+            "equation_variant": "inverse_square_midpoint_weighted_average",
+            "hardware_route": hw_route,
+            "input_pairs": list(req_pairs),
+            "output_contacts": list(MCR_RING_4_CONTACTS),
+            "feature_mode": feat_norm,
+            "band_hz": tuple(band_hz) if band_hz is not None else None,
+            "status": "available",
+            "reason_codes": [],
+            "missing_pairs": [],
+            "d_mm": d_mm,
+            "weights": weights,
+            "linear_contributions": contribs,
+            "contact_spectra": contact_spectra,
+            **rk,
+        }
+
+    @classmethod
+    def compute_behnke_adjacent_ring3_unnormalized_comparator(
+        cls,
+        pair_inputs: dict[str, Any],
+        lead_model_or_pitch: Any,
+        *,
+        freqs_hz: Any = None,
+        band_hz: tuple[float, float] | None = None,
+        rel_tol: float = MCR_TIE_REL_TOL,
+    ) -> dict[str, Any]:
+        """Offline comparator for unnormalized 3-pair ring sum (§4.2)."""
+        mid = "behnke_ring_unnormalized_comparator"
+        pid = "commonsense_behnke_adjacent_ring3_unnormalized_comparator_v1"
+        req_pairs = MCR_RING_ADJACENT_3_PAIRS
+        d_mm, hw_route, geom_err = cls._resolve_ring_extension_geometry(
+            lead_model_or_pitch
+        )
+        if d_mm is None or geom_err is not None:
+            return cls._unavail_method_result(
+                mid,
+                pid,
+                "unsupported_protocol",
+                [geom_err or "unresolved_lead_geometry"],
+            )
+        resolved, virt_excl, _ = cls._resolve_pure_pair_inputs(
+            pair_inputs,
+            freqs_hz=freqs_hz,
+            band_hz=band_hz,
+            allow_virtual_proxies=False,
+        )
+        missing = [pk for pk in req_pairs if pk not in resolved]
+        if missing:
+            reasons = ["missing_adjacent_ring_pairs", "missing_ring_pairs"]
+            if virt_excl:
+                reasons.append("virtual_proxy_excluded")
+            return cls._unavail_method_result(
+                mid, pid, "missing_inputs", reasons, missing_pairs=missing
+            )
+        if any(not resolved[pk].get("signal_valid", True) for pk in req_pairs):
+            return cls._unavail_method_result(
+                mid, pid, "invalid_signal", ["non_finite_or_flatline_signal"]
+            )
+        z_mm = {
+            "0": 0.0 * d_mm,
+            "1": 1.0 * d_mm,
+            "2": 2.0 * d_mm,
+            "3": 3.0 * d_mm,
+        }
+        m_mm = {"01": 0.5 * d_mm, "12": 1.5 * d_mm, "23": 2.5 * d_mm}
+        weights: dict[str, dict[str, float]] = {}
+        contribs: dict[str, dict[str, float]] = {}
+        raw_scores: dict[str, float] = {}
+        for cid in MCR_RING_4_CONTACTS:
+            w_c = {
+                pk: float(1.0 / ((z_mm[cid] - m_mm[pk]) ** 2))
+                for pk in req_pairs
+            }
+            c_c = {
+                pk: float(w_c[pk] * float(resolved[pk]["value"]))
+                for pk in req_pairs
+            }
+            weights[cid] = w_c
+            contribs[cid] = c_c
+            raw_scores[cid] = float(sum(c_c.values()))
+        if max(raw_scores.values()) <= 0.0:
+            return cls._unavail_method_result(
+                mid, pid, "invalid_signal", ["no_usable_beta_support"]
+            )
+        rk = cls.compute_tie_aware_ranking(
+            raw_scores, MCR_RING_4_CONTACTS, rel_tol=rel_tol
+        )
+        return {
+            "method_id": mid,
+            "protocol_id": pid,
+            "status": "available",
+            "reason_codes": [],
+            "missing_pairs": [],
+            "d_mm": d_mm,
+            "hardware_route": hw_route,
+            "is_offline_validation_comparator": True,
+            "selectable_in_ui": False,
+            "weights": weights,
+            "linear_contributions": contribs,
+            **rk,
+        }
+
     @classmethod
     def compute_strelow_directional_estimates(
         cls,
@@ -2692,6 +3069,72 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
         }
 
     @classmethod
+    def compute_busch_central_level_comparison(
+        cls,
+        pair_inputs: dict[str, Any],
+        *,
+        freqs_hz: Any = None,
+        band_hz: tuple[float, float] = (13.0, 30.0),
+        rel_tol: float = MCR_TIE_REL_TOL,
+        allow_virtual_proxies: bool = False,
+    ) -> dict[str, Any]:
+        """Compare flanking ring spectra `02` (lvl 1) and `13` (lvl 2)."""
+        mid = "busch_central_level_comparison"
+        pid = "busch_central_level_bipolar_comparison_v1"
+        req_pairs = ("02", "13")
+        contacts = MCR_BUSCH_CENTRAL_LEVEL_CONTACTS
+
+        resolved, virt_excl, _ = cls._resolve_pure_pair_inputs(
+            pair_inputs,
+            freqs_hz=freqs_hz,
+            band_hz=band_hz,
+            allow_virtual_proxies=allow_virtual_proxies,
+        )
+        missing = [pk for pk in req_pairs if pk not in resolved]
+        if missing:
+            reasons = ["missing_ring_pairs"]
+            if virt_excl:
+                reasons.append("virtual_proxy_excluded")
+            return cls._unavail_method_result(
+                mid, pid, "missing_inputs", reasons, missing_pairs=missing
+            )
+        if any(not resolved[pk].get("signal_valid", True) for pk in req_pairs):
+            return cls._unavail_method_result(
+                mid, pid, "invalid_signal", ["non_finite_or_flatline_signal"]
+            )
+        raw_scores = {
+            "1": float(resolved["02"]["value"]),
+            "2": float(resolved["13"]["value"]),
+        }
+        if max(raw_scores.values()) <= 0.0:
+            return cls._unavail_method_result(
+                mid, pid, "invalid_signal", ["no_usable_beta_support"]
+            )
+        rk = cls.compute_tie_aware_ranking(
+            raw_scores, contacts, rel_tol=rel_tol
+        )
+        return {
+            "method_id": mid,
+            "protocol_id": pid,
+            "display_name": "Central-level bipolar comparison (02 vs 13)",
+            "output_contacts": list(contacts),
+            "assignment_heuristic": (
+                "02->1, 13->2 (flanking bipolar ring spectra)"
+            ),
+            "evidence_class": "app_adaptation",
+            "clinical_validation": "not_established",
+            "status": "available",
+            "reason_codes": [],
+            "missing_pairs": [],
+            "weights": {"1": {"02": 1.0}, "2": {"13": 1.0}},
+            "linear_contributions": {
+                "1": {"02": raw_scores["1"]},
+                "2": {"13": raw_scores["2"]},
+            },
+            **rk,
+        }
+
+    @classmethod
     def compute_method_agreement(
         cls,
         methods: dict[str, dict[str, Any]],
@@ -2739,6 +3182,12 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
 
         n_avail = len(avail_ids)
         n_elig = len(elig_list)
+        includes_experimental = any(
+            (methods.get(mid) or {}).get("evidence_class")
+            == "experimental_extension"
+            for mid in avail_ids
+        )
+        exp_sfx = " (incl. Experimental)" if includes_experimental else ""
         agreed_contact: str | None = None
         single_method_contact: str | None = None
         dissenting_votes: dict[str, str] = {}
@@ -2754,7 +3203,11 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                 if single_method_contact is not None
                 else "single_method_tied"
             )
-            label = "Single-method estimate"
+            label = (
+                "Single-method estimate (Experimental)"
+                if includes_experimental
+                else "Single-method estimate"
+            )
         else:
             best_c: str | None = None
             best_n = 0
@@ -2769,13 +3222,15 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                 }
                 if best_n == n_avail and n_avail == n_elig:
                     status = "unanimous"
-                    label = f"{best_n}/{n_elig} methods agree"
+                    label = f"{best_n}/{n_elig} methods agree{exp_sfx}"
                 elif best_n == n_avail:
                     status = "available_unanimous"
-                    label = f"{best_n}/{n_avail} available methods agree"
+                    label = (
+                        f"{best_n}/{n_avail} available methods agree{exp_sfx}"
+                    )
                 else:
                     status = "majority"
-                    label = f"{best_n}/{n_avail} methods agree"
+                    label = f"{best_n}/{n_avail} methods agree{exp_sfx}"
             else:
                 status = "no_consensus"
                 label = "No contact consensus"
@@ -2798,6 +3253,7 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
             exploratory_aggregate = {
                 "label": "Exploratory aggregate",
                 "included_method_ids": list(avail_ids),
+                "includes_experimental": includes_experimental,
                 "mean_relative_scores": mean_rel,
                 "ranks": agg_rk["ranks"],
                 "top_contacts": agg_rk["top_contacts"],
@@ -2807,6 +3263,7 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
         return {
             "eligible_method_ids": elig_list,
             "available_method_ids": avail_ids,
+            "includes_experimental": includes_experimental,
             "excluded_methods": excluded,
             "unique_votes": unique_votes,
             "abstentions": abstentions,
@@ -2820,6 +3277,38 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
             "single_method_contact": single_method_contact,
             "exploratory_aggregate": exploratory_aggregate,
         }
+
+    @staticmethod
+    def _eligible_agreement_methods_for_scope(
+        eff_scope: str,
+        has_segments: bool = False,
+        experimental_extensions_enabled: bool = False,
+    ) -> tuple[str, ...]:
+        """Return mode-matched agreement method IDs registered for scope."""
+        use_dir = eff_scope == "directional_6_seg" or (
+            eff_scope != "ring_4" and has_segments
+        )
+        target_group = "directional_6_seg" if use_dir else "ring_4_comparison"
+        priority_map = {
+            "behnke": 0,
+            "strelow": 1,
+            "busch": 2,
+            "strelow_ring": 3,
+            "muller_ring": 4,
+            "behnke_ring_normalized": 5,
+        }
+        seen_ids: list[str] = []
+        for proto in MCR_PROTOCOLS.values():
+            mid = str(proto["method_id"])
+            in_std = proto.get("agreement_group") == target_group
+            in_exp = (
+                experimental_extensions_enabled
+                and proto.get("experimental_agreement_group") == target_group
+            )
+            if (in_std or in_exp) and mid not in seen_ids:
+                seen_ids.append(mid)
+        seen_ids.sort(key=lambda m: (priority_map.get(m, 99), m))
+        return tuple(seen_ids)
 
     @classmethod
     def prepare_monopolar_review_ranking(
@@ -2838,25 +3327,38 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                 "params": p,
             }
 
-        raw_method = (
-            str(p.get("method") or p.get("projection_method") or "comparison")
-            .strip()
-            .lower()
+        experimental_extensions_enabled = bool(
+            p.get("experimental_extensions_enabled", False)
         )
-        if raw_method == "strelow_ring":
-            requested_method = "strelow_ring"
-        elif "muller" in raw_method:
-            requested_method = "muller_ring"
-        elif "strelow" in raw_method:
-            requested_method = "strelow"
-        elif "busch" in raw_method:
-            requested_method = "busch"
-        elif "behnke_8" in raw_method or "extended_8" in raw_method:
-            requested_method = "behnke_8contact"
-        elif "behnke" in raw_method or "euclidean" in raw_method:
-            requested_method = "behnke"
-        else:
-            requested_method = "comparison"
+        raw_ext_proto = str(
+            p.get("selected_extension_protocol_id") or ""
+        ).strip()
+        raw_method_in = (
+            p.get("method") or p.get("projection_method") or "comparison"
+        )
+        raw_method_norm = str(raw_method_in or "").strip().lower()
+        requested_method = resolve_canonical_mcr_method(raw_method_in)
+        if experimental_extensions_enabled and raw_ext_proto:
+            ext_m = resolve_canonical_mcr_method(raw_ext_proto)
+            if ext_m == "unknown_protocol":
+                requested_method = "unknown_protocol"
+            elif ext_m != "comparison":
+                requested_method = ext_m
+        selected_extension_protocol_id = (
+            "commonsense_behnke_derived_ring3_normalized_v1"
+            if requested_method == "behnke_ring_normalized"
+            else raw_ext_proto
+        )
+
+        explicit_strelow_endpoint = (
+            raw_method_norm == "strelow_directional_endpoint_v1"
+            or "strelow_variant" in p
+        )
+        strelow_variant_default = (
+            "horizontal_only_2026"
+            if raw_method_norm == "strelow_directional_horizontal_2026_v1"
+            else "endpoint_all"
+        )
 
         extended_8contact = bool(
             p.get("extended_8contact", False)
@@ -2871,6 +3373,7 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
         )
         ring_anchor_mode = "auto" if ring_anchor_enabled else "off"
 
+        raw_feat_explicit = str(p.get("feature_mode") or "").strip().lower()
         raw_feat = (
             str(
                 p.get("feature_mode")
@@ -2879,6 +3382,21 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
             )
             .strip()
             .lower()
+        )
+        is_unrecognized_feat = bool(
+            raw_feat_explicit
+            and not any(
+                tok in raw_feat_explicit
+                for tok in (
+                    "fooof",
+                    "periodic",
+                    "raw",
+                    "burst",
+                    "complex",
+                    "lzc",
+                    "35",
+                )
+            )
         )
         if "raw" in raw_feat:
             feature_mode = "raw_beta"
@@ -2895,6 +3413,9 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
         else:
             feature_mode = "fooof_periodic_13_30"
             feature_definition = "fooof_periodic_linear_band_mean_uv2_hz"
+        bn_feature_mode = (
+            raw_feat_explicit if is_unrecognized_feat else feature_mode
+        )
 
         contact_scope = str(p.get("contact_scope", "auto") or "auto").lower()
         similarity_mode = str(
@@ -2927,8 +3448,17 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
             float(raw_strelow_h) if raw_strelow_h is not None else None
         )
         strelow_variant = str(
-            p.get("strelow_variant", "endpoint_all") or "endpoint_all"
+            p.get("strelow_variant", strelow_variant_default)
+            or strelow_variant_default
         ).lower()
+        requested_strelow_policy = (
+            strelow_variant
+            if (
+                explicit_strelow_endpoint
+                or raw_method_norm == "strelow_directional_horizontal_2026_v1"
+            )
+            else "auto"
+        )
         max_n_peaks = int(p.get("max_n_peaks", 3) or 3)
         aperiodic_mode = str(
             p.get("aperiodic_mode", "fixed") or "fixed"
@@ -3059,6 +3589,172 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                 stim_k = "OFF"
             return visit_k, stim_k
 
+        def _unclamped_psd_on_freqs(
+            sig_in: np.ndarray,
+            fs_in: float,
+            freqs_in: np.ndarray,
+            run_bounds: list[tuple[int, int]] | None = None,
+        ) -> np.ndarray:
+            target_np = max(16, int(round(2.0 * fs_in)))
+            if run_bounds is not None and len(run_bounds) > 1:
+                nperseg_w = min(
+                    max(e_i - s_i for s_i, e_i in run_bounds),
+                    target_np,
+                )
+                noverlap_w = min(int(round(0.5 * nperseg_w)), nperseg_w - 1)
+                step_w = max(1, nperseg_w - noverlap_w)
+                nfft_w = max(nperseg_w, int(round(2.0 * fs_in)))
+                elig_r = [
+                    sig_in[s_i:e_i] - float(np.mean(sig_in[s_i:e_i]))
+                    for s_i, e_i in run_bounds
+                    if (e_i - s_i) >= nperseg_w
+                ]
+                all_w = np.concatenate(
+                    [
+                        np.lib.stride_tricks.sliding_window_view(
+                            r_v, nperseg_w
+                        )[::step_w]
+                        for r_v in elig_r
+                    ],
+                    axis=0,
+                )
+                w_f, p_fr = welch(
+                    all_w,
+                    fs=float(fs_in),
+                    window="hann",
+                    nperseg=nperseg_w,
+                    noverlap=0,
+                    nfft=nfft_w,
+                    detrend="constant",
+                    scaling="density",
+                    axis=-1,
+                )
+                n_fr = int(p_fr.shape[0])
+                h_n = (n_fr - 1) // 2
+                idx_b = np.arange(1, h_n + 1, dtype=np.float64)
+                m_bias = 1.0 + float(
+                    np.sum(1.0 / (2.0 * idx_b + 1.0) - 1.0 / (2.0 * idx_b))
+                )
+                w_p = np.median(p_fr, axis=0) / m_bias
+            else:
+                sig_w = sig_in - float(np.mean(sig_in))
+                nperseg_w = min(sig_w.size, target_np)
+                noverlap_w = min(int(round(0.5 * nperseg_w)), nperseg_w - 1)
+                nfft_w = max(nperseg_w, int(round(2.0 * fs_in)))
+                avg_w = (
+                    "median" if sig_w.size >= int(1.5 * nperseg_w) else "mean"
+                )
+                w_f, w_p = welch(
+                    sig_w,
+                    fs=float(fs_in),
+                    window="hann",
+                    nperseg=nperseg_w,
+                    noverlap=noverlap_w,
+                    nfft=nfft_w,
+                    scaling="density",
+                    average=avg_w,
+                )
+            w_f_arr = np.asarray(w_f, dtype=np.float64)
+            w_p_arr = np.maximum(0.0, np.asarray(w_p, dtype=np.float64))
+            return np.interp(freqs_in, w_f_arr, w_p_arr)
+
+        def _eval_win_slice(
+            seg_w: np.ndarray,
+            fs_w: float,
+            freqs_w: np.ndarray,
+            fit_ok_w: bool,
+            fooof_hi_w: float,
+            max_pks_w: int,
+            min_pk_w: float,
+            ap_mode_w: str,
+            opt_mod_w: str,
+            w_wall_s: float,
+            w_wall_exact_s: float,
+        ) -> dict[str, Any]:
+            win_b_m = (freqs_w >= beta_band[0]) & (freqs_w <= beta_band[1])
+            w_raw_sp = (
+                _unclamped_psd_on_freqs(seg_w, fs_w, freqs_w)
+                if (
+                    fit_ok_w
+                    and freqs_w.size > 0
+                    and seg_w.size >= 64
+                    and np.all(np.isfinite(seg_w))
+                    and float(np.ptp(seg_w)) > 1e-12
+                )
+                else np.array([], dtype=np.float64)
+            )
+            w_raw_b = (
+                float(np.mean(w_raw_sp[win_b_m]))
+                if (w_raw_sp.size == freqs_w.size and np.any(win_b_m))
+                else 0.0
+            )
+            w_sig_ok = bool(w_raw_b > 1e-15)
+            w_cached = (
+                cls._get_cached_beta_analysis(
+                    seg_w,
+                    sample_rate=fs_w,
+                    f_range=(1.0, fooof_hi_w),
+                    percentile_threshold=percentile_threshold,
+                    min_burst_ms=100.0,
+                    window_sec=window_sec,
+                    step_sec=step_sec,
+                    max_n_peaks=max_pks_w,
+                    min_peak_height=min_pk_w,
+                    peak_width_limits=peak_width_limits,
+                    proximity_threshold=2.0,
+                    aperiodic_mode=ap_mode_w,
+                    opt_model=opt_mod_w,
+                    target_band=beta_band,
+                    prolonged_burst_ms=prolonged_burst_ms,
+                )
+                if (w_sig_ok and seg_w.size >= max(64, int(float(fs_w) * 1.5)))
+                else None
+            )
+            w_fooof = (
+                (w_cached.get("fooof_global") or {})
+                if isinstance(w_cached, dict)
+                else {}
+            )
+            w_f_arr = np.asarray(w_fooof.get("freqs", []), dtype=np.float64)
+            w_ap_arr = np.asarray(
+                w_fooof.get("aperiodic_curve", []), dtype=np.float64
+            )
+            w_pk_arr = np.asarray(
+                w_fooof.get("peaks_curve", []), dtype=np.float64
+            )
+            w_per_sp = (10.0**w_ap_arr) * np.expm1(
+                math.log(10.0) * np.maximum(0.0, w_pk_arr)
+            )
+            w_bm = (w_f_arr >= beta_band[0]) & (w_f_arr <= beta_band[1])
+            w_per_b = float(np.mean(w_per_sp[w_bm])) if np.any(w_bm) else 0.0
+            w_b_list = (
+                (w_cached.get("bursts") or ())
+                if isinstance(w_cached, dict)
+                else ()
+            )
+            w_b_durs = np.asarray(
+                [float(b.get("duration_ms", 0.0)) for b in w_b_list],
+                dtype=np.float64,
+            )
+            w_long_ms = float(np.sum(w_b_durs[w_b_durs >= prolonged_burst_ms]))
+            w_burst_pct = float(
+                100.0 * w_long_ms / max(1.0, float(seg_w.size / fs_w) * 1000.0)
+            )
+            w_lzc_raw = (
+                cls._compute_lempel_ziv_complexity(seg_w) if w_sig_ok else 1.0
+            )
+            w_exp_raw = w_fooof.get("exponent")
+            return {
+                "valid": w_sig_ok,
+                "wall_start_s": w_wall_s,
+                "wall_start_exact_s": w_wall_exact_s,
+                "raw_beta": w_raw_b,
+                "periodic_beta": w_per_b,
+                "burst_long_pct": w_burst_pct,
+                "lzc": float(w_lzc_raw),
+                "aperiodic_exponent": float(w_exp_raw or 0.0),
+            }
+
         # Collect physical and virtual candidate channels grouped by
         # (hemisphere, visit_key, stim_state) prior to permutation-invariant
         # <= 1200 s session clustering and canonical pair deduplication.
@@ -3076,9 +3772,9 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                 seq = ch_obj.get("TimeDomainData")
                 if seq is None:
                     continue
-                fs = float(ch_obj.get("SampleRateInHz") or 250.0)
-                if not math.isfinite(fs) or fs <= 0.0:
-                    fs = 250.0
+                fs = cls.safe_sample_rate_hz(
+                    ch_obj.get("SampleRateInHz"), default=250.0
+                )
 
                 base_ch = str(ch_obj.get("BaseChannel") or ch_name)
                 parsed = cls._parse_bipolar_channel_contacts(base_ch)
@@ -3101,9 +3797,42 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                 ):
                     continue
 
-                arr = np.asarray(seq, dtype=float).ravel()
+                arr = cls.safe_float_signal_array(seq)
+                concat_gaps = bool(ch_obj.get("ConcatenateGaps", False))
+                origin_wall_s = (
+                    0.0
+                    if concat_gaps
+                    else float(ch_obj.get("FirstSampleWallSec", 0.0) or 0.0)
+                )
+                seg_info = cls.compute_timedomain_segments_and_gaps(ch_obj)
+                seg_list = seg_info["segments"]
+                gap_list = seg_info["gaps"]
+                obs_runs: list[tuple[int, int, float]] = (
+                    [(0, int(arr.size), 0.0)]
+                    if concat_gaps
+                    else (
+                        [
+                            (
+                                min(int(s_d["sample_start"]), int(arr.size)),
+                                min(int(s_d["sample_end"]), int(arr.size)),
+                                origin_wall_s
+                                + float(s_d["wall_start_exact_s"]),
+                            )
+                            for s_d in seg_list
+                        ]
+                        if seg_list
+                        else [(0, int(arr.size), origin_wall_s)]
+                    )
+                )
                 dur_sec = float(arr.size / fs) if fs > 0.0 else 0.0
-                finite_all = bool(arr.size >= 64 and np.all(np.isfinite(arr)))
+                max_seg_samples = max(
+                    (s_b - s_a for s_a, s_b, _ in obs_runs), default=0
+                )
+                finite_all = bool(
+                    arr.size >= 64
+                    and max_seg_samples >= 64
+                    and np.all(np.isfinite(arr))
+                )
                 non_flat = bool(finite_all and float(np.ptp(arr)) > 1e-15)
 
                 ch_ovr = _resolve_channel_override(hemi, pair_code, disp_pair)
@@ -3191,6 +3920,9 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                         opt_model=ch_opt_model,
                         target_band=beta_band,
                         prolonged_burst_ms=prolonged_burst_ms,
+                        segments=None if concat_gaps else seg_list,
+                        gaps=None if concat_gaps else gap_list,
+                        concatenate_across_gaps=concat_gaps,
                     )
                     if non_flat
                     else {"success": False}
@@ -3220,38 +3952,14 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
 
                 # Compute unclamped Welch PSD on the exact FOOOF frequency grid
                 # so positive signal scaling preserves exact PSD * k^2 without
-                # hitting the 1e-12 log-fit floor.
-                def _unclamped_psd_on_freqs(
-                    sig_in: np.ndarray,
-                    fs_in: float = fs,
-                    freqs_in: np.ndarray = freqs,
-                ) -> np.ndarray:
-                    sig_w = sig_in - float(np.mean(sig_in))
-                    target_np = max(16, int(round(2.0 * fs_in)))
-                    nperseg_w = min(sig_w.size, target_np)
-                    noverlap_w = min(int(round(0.5 * nperseg_w)), nperseg_w - 1)
-                    nfft_w = max(nperseg_w, int(round(2.0 * fs_in)))
-                    avg_w = (
-                        "median"
-                        if sig_w.size >= int(1.5 * nperseg_w)
-                        else "mean"
-                    )
-                    w_f, w_p = welch(
-                        sig_w,
-                        fs=float(fs_in),
-                        window="hann",
-                        nperseg=nperseg_w,
-                        noverlap=noverlap_w,
-                        nfft=nfft_w,
-                        scaling="density",
-                        average=avg_w,
-                    )
-                    w_f_arr = np.asarray(w_f, dtype=np.float64)
-                    w_p_arr = np.maximum(0.0, np.asarray(w_p, dtype=np.float64))
-                    return np.interp(freqs_in, w_f_arr, w_p_arr)
-
+                # hitting the 1e-12 log-fit floor or spanning packet gaps.
                 unclamped_psd = (
-                    _unclamped_psd_on_freqs(arr)
+                    _unclamped_psd_on_freqs(
+                        arr,
+                        fs,
+                        freqs,
+                        run_bounds=[(s_a, s_b) for s_a, s_b, _ in obs_runs],
+                    )
                     if (non_flat and freqs.size > 0)
                     else np.array([], dtype=np.float64)
                 )
@@ -3346,21 +4054,32 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                     or 0.0
                 )
                 lzc_val = (
-                    cls._compute_lempel_ziv_complexity(arr)
+                    (
+                        sum(
+                            cls._compute_lempel_ziv_complexity(arr[s_a:s_b])
+                            * float(s_b - s_a)
+                            for s_a, s_b, _ in obs_runs
+                        )
+                        / float(sum(s_b - s_a for s_a, s_b, _ in obs_runs))
+                        if len(obs_runs) > 1
+                        else cls._compute_lempel_ziv_complexity(arr)
+                    )
                     if non_flat
                     else float("nan")
                 )
 
                 win_len = max(16, int(round(window_sec * fs)))
                 step_len = max(1, int(round(step_sec * fs)))
-                max_full_wins = (
-                    0
-                    if dur_sec < window_sec
-                    else 1
-                    + int(
-                        math.floor((dur_sec - window_sec) / max(step_sec, 1e-6))
+                win_starts = [
+                    (
+                        w_s,
+                        round(w_t0 + float(w_s - s_a) / fs, 3),
+                        w_t0 + float(w_s - s_a) / fs,
                     )
-                )
+                    for s_a, s_b, w_t0 in obs_runs
+                    for w_s in range(s_a, s_b - win_len + 1, step_len)
+                ]
+                max_full_wins = len(win_starts)
                 win_pw = np.asarray(
                     cached.get("trend_pw", []) if fit_ok else [], dtype=float
                 )
@@ -3369,106 +4088,22 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                 win_pw_clean = np.where(
                     np.isfinite(win_pw) & (win_pw > 0), win_pw, 0.0
                 )
-                win_b_mask = (freqs >= beta_band[0]) & (freqs <= beta_band[1])
-                win_records: list[dict[str, Any]] = []
-                for w_i in range(max_full_wins):
-                    w_s = w_i * step_len
-                    seg_w = arr[w_s : w_s + win_len]
-                    w_raw_sp = (
-                        _unclamped_psd_on_freqs(seg_w)
-                        if (
-                            fit_ok
-                            and freqs.size > 0
-                            and seg_w.size >= 64
-                            and np.all(np.isfinite(seg_w))
-                            and float(np.ptp(seg_w)) > 1e-12
-                        )
-                        else np.array([], dtype=np.float64)
+                win_records: list[dict[str, Any]] = [
+                    _eval_win_slice(
+                        arr[w_s : w_s + win_len],
+                        fs,
+                        freqs,
+                        fit_ok,
+                        ch_fooof_hi,
+                        ch_max_pks,
+                        ch_min_pk,
+                        ch_ap_mode,
+                        ch_opt_model,
+                        w_wall,
+                        w_wall_exact,
                     )
-                    w_raw_b = (
-                        float(np.mean(w_raw_sp[win_b_mask]))
-                        if (w_raw_sp.size == freqs.size and np.any(win_b_mask))
-                        else 0.0
-                    )
-                    w_sig_ok = bool(w_raw_b > 1e-15)
-                    w_cached = (
-                        cls._get_cached_beta_analysis(
-                            seg_w,
-                            sample_rate=fs,
-                            f_range=(1.0, ch_fooof_hi),
-                            percentile_threshold=percentile_threshold,
-                            min_burst_ms=100.0,
-                            window_sec=window_sec,
-                            step_sec=step_sec,
-                            max_n_peaks=ch_max_pks,
-                            min_peak_height=ch_min_pk,
-                            peak_width_limits=peak_width_limits,
-                            proximity_threshold=2.0,
-                            aperiodic_mode=ch_ap_mode,
-                            opt_model=ch_opt_model,
-                            target_band=beta_band,
-                            prolonged_burst_ms=prolonged_burst_ms,
-                        )
-                        if (
-                            w_sig_ok
-                            and seg_w.size >= max(64, int(float(fs) * 1.5))
-                        )
-                        else None
-                    )
-                    w_fooof = (
-                        (w_cached.get("fooof_global") or {})
-                        if isinstance(w_cached, dict)
-                        else {}
-                    )
-                    w_f_arr = np.asarray(
-                        w_fooof.get("freqs", []), dtype=np.float64
-                    )
-                    w_ap_arr = np.asarray(
-                        w_fooof.get("aperiodic_curve", []), dtype=np.float64
-                    )
-                    w_pk_arr = np.asarray(
-                        w_fooof.get("peaks_curve", []), dtype=np.float64
-                    )
-                    w_per_sp = (10.0**w_ap_arr) * np.expm1(
-                        math.log(10.0) * np.maximum(0.0, w_pk_arr)
-                    )
-                    w_bm = (w_f_arr >= beta_band[0]) & (w_f_arr <= beta_band[1])
-                    w_per_b = (
-                        float(np.mean(w_per_sp[w_bm])) if np.any(w_bm) else 0.0
-                    )
-                    w_b_list = (
-                        (w_cached.get("bursts") or ())
-                        if isinstance(w_cached, dict)
-                        else ()
-                    )
-                    w_b_durs = np.asarray(
-                        [float(b.get("duration_ms", 0.0)) for b in w_b_list],
-                        dtype=np.float64,
-                    )
-                    w_long_ms = float(
-                        np.sum(w_b_durs[w_b_durs >= prolonged_burst_ms])
-                    )
-                    w_burst_pct = float(
-                        100.0
-                        * w_long_ms
-                        / max(1.0, float(seg_w.size / fs) * 1000.0)
-                    )
-                    w_lzc_raw = (
-                        cls._compute_lempel_ziv_complexity(seg_w)
-                        if w_sig_ok
-                        else 1.0
-                    )
-                    w_exp_raw = w_fooof.get("exponent")
-                    win_records.append(
-                        {
-                            "valid": w_sig_ok,
-                            "raw_beta": w_raw_b,
-                            "periodic_beta": w_per_b,
-                            "burst_long_pct": w_burst_pct,
-                            "lzc": float(w_lzc_raw),
-                            "aperiodic_exponent": float(w_exp_raw or 0.0),
-                        }
-                    )
+                    for w_s, w_wall, w_wall_exact in win_starts
+                ]
 
                 pass_dt = str(ch_obj.get("FirstPacketDateTime") or "").strip()
                 survey_pass = str(
@@ -3600,6 +4235,10 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                     "lzc": float(lzc_val) if np.isfinite(lzc_val) else 1.0,
                     "window_beta_pw": win_pw_clean,
                     "window_records": win_records,
+                    "window_by_wall": {
+                        wr["wall_start_s"]: wr for wr in win_records
+                    },
+                    "obs_runs": obs_runs,
                     "max_full_windows": max_full_wins,
                     "pass_dt": pass_dt,
                     "survey_pass": survey_pass,
@@ -3802,7 +4441,13 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                 scope_req == "rings_only"
                 or not has_segments
                 or (
-                    requested_method == "muller_ring"
+                    (
+                        requested_method in ("strelow_ring", "muller_ring")
+                        or (
+                            requested_method == "behnke_ring_normalized"
+                            and experimental_extensions_enabled
+                        )
+                    )
                     and scope_req != "segments_only"
                 )
             ):
@@ -3973,6 +4618,12 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                         "unsupported_protocol",
                         [g_reason],
                     ),
+                    "behnke_ring_normalized": cls._unavail_method_result(
+                        "behnke_ring_normalized",
+                        "commonsense_behnke_derived_ring3_normalized_v1",
+                        "unsupported_protocol",
+                        [g_reason],
+                    ),
                 }
             else:
                 methods = {
@@ -4012,10 +4663,11 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                         ),
                     ),
                 }
+                strelow_fallback_reason = ""
                 if (
                     methods["strelow"]["status"] == "missing_inputs"
                     and strelow_variant == "endpoint_all"
-                    and "strelow_variant" not in p
+                    and not explicit_strelow_endpoint
                     and all(pk in pure_linear_in for pk in MCR_DIR_HORIZ_PAIRS)
                 ):
                     methods["strelow"] = (
@@ -4026,6 +4678,48 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                             seg_d_override=strelow_horiz_override,
                             r_mm=r_mm,
                             band_hz=beta_band,
+                        )
+                    )
+                    strelow_fallback_reason = (
+                        "missing_vertical_pairs_auto_horizontal_2026"
+                    )
+                methods["strelow"]["requested_strelow_policy"] = (
+                    requested_strelow_policy
+                )
+                methods["strelow"]["effective_strelow_variant"] = (
+                    "horizontal_only_2026"
+                    if methods["strelow"].get("protocol_id")
+                    == "strelow_directional_horizontal_2026_v1"
+                    else strelow_variant
+                )
+                methods["strelow"]["strelow_fallback_reason"] = (
+                    strelow_fallback_reason
+                )
+                if not experimental_extensions_enabled:
+                    methods["behnke_ring_normalized"] = (
+                        cls._unavail_method_result(
+                            "behnke_ring_normalized",
+                            "commonsense_behnke_derived_ring3_normalized_v1",
+                            "disabled_extension",
+                            ["experimental_extension_disabled"],
+                        )
+                    )
+                elif scope_req == "segments_only":
+                    methods["behnke_ring_normalized"] = (
+                        cls._unavail_method_result(
+                            "behnke_ring_normalized",
+                            "commonsense_behnke_derived_ring3_normalized_v1",
+                            "not_applicable",
+                            ["scope_incompatible_with_ring_extension"],
+                        )
+                    )
+                else:
+                    methods["behnke_ring_normalized"] = (
+                        cls.compute_behnke_derived_normalized_ring_estimates(
+                            pure_linear_in,
+                            lead_code,
+                            band_hz=beta_band,
+                            feature_mode=bn_feature_mode,
                         )
                     )
                 if extended_8contact:
@@ -4047,6 +4741,21 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                 ("strelow_ring", "muller_ring"),
                 MCR_RING_4_CONTACTS,
             )
+            ring_agreed = ring_method_comparison.get("agreed_contact")
+            if eff_scope == "directional_6_seg" and ring_agreed in ("0", "3"):
+                outer_ring_check: dict[str, Any] = {
+                    "triggered": True,
+                    "outer_contact": str(ring_agreed),
+                    "supporting_methods": list(
+                        ring_method_comparison.get("available_method_ids") or []
+                    ),
+                }
+            else:
+                outer_ring_check = {
+                    "triggered": False,
+                    "outer_contact": None,
+                    "supporting_methods": [],
+                }
 
             # Separate exploratory ring-anchored variant (never part of
             # published method scores or agreement votes).
@@ -4073,7 +4782,7 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                 )
                 methods["ring_anchored_variant"] = {
                     "method_id": "ring_anchored_variant",
-                    "protocol_id": "commonsense_ring_anchored_exploratory_v1",
+                    "protocol_id": "commonsense_ring_anchored_variant_v1",
                     "status": "available",
                     "reason_codes": [],
                     "missing_pairs": [],
@@ -4082,62 +4791,89 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                 }
                 anchoring_decomposition = {
                     "anchored": True,
-                    "protocol_id": "commonsense_ring_anchored_exploratory_v1",
+                    "protocol_id": "commonsense_ring_anchored_variant_v1",
                     "ring_level_scores": r_sc,
                     "unanchored_segment_scores": b_sc,
                     "anchoring_scale_factors": lvl_scales,
                 }
 
-            ring_primary_mid = (
+            ring_std_mid = (
                 "muller_ring"
                 if requested_method == "muller_ring"
                 else "strelow_ring"
             )
-            if eff_scope == "directional_6_seg":
-                elig_group: tuple[str, ...] = ("behnke", "strelow", "busch")
-                agree_contacts: tuple[str, ...] = MCR_DIR_6SEG_CONTACTS
-            elif eff_scope == "ring_4":
-                elig_group = (ring_primary_mid,)
-                agree_contacts = MCR_RING_4_CONTACTS
+            if (
+                experimental_extensions_enabled
+                and requested_method == "behnke_ring_normalized"
+                and scope_req != "segments_only"
+            ):
+                requested_ring_single: str | None = "behnke_ring_normalized"
+            elif requested_method == "muller_ring":
+                requested_ring_single = "muller_ring"
+            elif requested_method in ("strelow_ring", "strelow"):
+                requested_ring_single = "strelow_ring"
             else:
-                elig_group = (
-                    ("behnke", "strelow", "busch")
-                    if has_segments
-                    else (ring_primary_mid,)
+                requested_ring_single = None
+
+            elig_group = cls._eligible_agreement_methods_for_scope(
+                eff_scope,
+                has_segments,
+                experimental_extensions_enabled=experimental_extensions_enabled,
+            )
+            agree_contacts: tuple[str, ...] = (
+                MCR_DIR_6SEG_CONTACTS
+                if (
+                    eff_scope == "directional_6_seg"
+                    or (eff_scope != "ring_4" and has_segments)
                 )
-                agree_contacts = (
-                    MCR_DIR_6SEG_CONTACTS
-                    if has_segments
-                    else MCR_RING_4_CONTACTS
-                )
+                else MCR_RING_4_CONTACTS
+            )
 
             agreement = cls.compute_method_agreement(
                 methods, elig_group, agree_contacts
             )
             avail_ids = list(agreement["available_method_ids"])
 
-            # Determine active UI/inspector mode without ever defaulting to
-            # "ensemble" or fabricating an unavailable method.
-            if eff_scope == "ring_4":
-                default_ui_mode = (
-                    ring_primary_mid
-                    if methods[ring_primary_mid]["status"] == "available"
-                    else "unavailable"
+            explicit_unavail_request = bool(
+                requested_method == "unknown_protocol"
+                or (
+                    requested_method == "behnke_ring_normalized"
+                    and (
+                        not experimental_extensions_enabled
+                        or scope_req == "segments_only"
+                        or methods["behnke_ring_normalized"]["status"]
+                        != "available"
+                    )
                 )
-                active_single_method: str | None = (
-                    ring_primary_mid
-                    if default_ui_mode == ring_primary_mid
+            )
+
+            single_req_mid: str | None = (
+                requested_ring_single
+                if eff_scope == "ring_4"
+                else (
+                    requested_method
+                    if (
+                        eff_scope == "directional_6_seg"
+                        and requested_method
+                        in ("behnke", "strelow", "busch", "behnke_8contact")
+                    )
                     else None
                 )
-            elif eff_scope == "directional_6_seg":
+            )
+
+            # Determine active UI/inspector mode without ever defaulting to
+            # "ensemble" or fabricating an unavailable method.
+            if explicit_unavail_request:
+                default_ui_mode = "unavailable"
+                active_single_method: str | None = None
+            elif eff_scope in ("directional_6_seg", "ring_4"):
                 if (
-                    requested_method
-                    in ("behnke", "strelow", "busch", "behnke_8contact")
-                    and methods.get(requested_method, {}).get("status")
+                    single_req_mid is not None
+                    and methods.get(single_req_mid, {}).get("status")
                     == "available"
                 ):
-                    default_ui_mode = requested_method
-                    active_single_method = requested_method
+                    default_ui_mode = single_req_mid
+                    active_single_method = single_req_mid
                 elif len(avail_ids) >= 2:
                     default_ui_mode = "comparison"
                     active_single_method = None
@@ -4151,12 +4887,18 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                 default_ui_mode = "unavailable"
                 active_single_method = None
 
-            if active_single_method is not None:
+            if requested_method == "unknown_protocol":
+                protocol_id = "unknown_protocol"
+            elif requested_method == "behnke_ring_normalized":
+                protocol_id = "commonsense_behnke_derived_ring3_normalized_v1"
+            elif active_single_method is not None:
                 protocol_id = str(methods[active_single_method]["protocol_id"])
             elif eff_scope == "directional_6_seg":
                 protocol_id = "directional_method_comparison_v2"
+            elif default_ui_mode == "comparison":
+                protocol_id = "ring_method_comparison_v2"
             else:
-                protocol_id = "strelow_derived_ring_v1"
+                protocol_id = str(methods[ring_std_mid]["protocol_id"])
 
             # 3D contact coordinates (z_mm, xy complex, angle_deg)
             contact_coords: dict[str, tuple[float, complex, float | None]] = {
@@ -4259,6 +5001,9 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                 "muller_ring": _compute_method_cog(
                     methods["muller_ring"], MCR_RING_4_CONTACTS
                 ),
+                "behnke_ring_normalized": _compute_method_cog(
+                    methods["behnke_ring_normalized"], MCR_RING_4_CONTACTS
+                ),
                 "behnke": _compute_method_cog(
                     methods["behnke"], MCR_DIR_6SEG_CONTACTS
                 ),
@@ -4279,7 +5024,11 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
             ]
             cog_method_id = active_single_method or (
                 agreeing_ids[0]
-                if eff_scope == "directional_6_seg" and agreeing_ids
+                if (
+                    eff_scope in ("directional_6_seg", "ring_4")
+                    and agreeing_ids
+                    and not explicit_unavail_request
+                )
                 else None
             )
 
@@ -4310,21 +5059,24 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
 
             # Temporal Rank Stability across sliding windows (nullable when
             # valid_windows < 2 or no single method is assessable).
-            stab_method = active_single_method or (
-                avail_ids[0] if len(avail_ids) == 1 else None
-            )
-            if (
-                stab_method is None
-                and eff_scope == "directional_6_seg"
-                and cog_method_id is not None
-            ):
-                stab_method = cog_method_id
-            elif (
-                stab_method is None
-                and eff_scope == "directional_6_seg"
-                and avail_ids
-            ):
-                stab_method = avail_ids[0]
+            if explicit_unavail_request:
+                stab_method: str | None = None
+            else:
+                stab_method = active_single_method or (
+                    avail_ids[0] if len(avail_ids) == 1 else None
+                )
+                if (
+                    stab_method is None
+                    and eff_scope in ("directional_6_seg", "ring_4")
+                    and cog_method_id is not None
+                ):
+                    stab_method = cog_method_id
+                elif (
+                    stab_method is None
+                    and eff_scope in ("directional_6_seg", "ring_4")
+                    and avail_ids
+                ):
+                    stab_method = avail_ids[0]
 
             eff_strelow_variant = (
                 "horizontal_only_2026"
@@ -4335,6 +5087,9 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
             if stab_method in ("strelow_ring", "muller_ring"):
                 stab_req_pairs: tuple[str, ...] = MCR_RING_REQUIRED_PAIRS
                 stab_contacts: tuple[str, ...] = MCR_RING_4_CONTACTS
+            elif stab_method == "behnke_ring_normalized":
+                stab_req_pairs = MCR_RING_ADJACENT_3_PAIRS
+                stab_contacts = MCR_RING_4_CONTACTS
             elif stab_method == "strelow" and (
                 eff_strelow_variant == "horizontal_only_2026"
             ):
@@ -4350,6 +5105,7 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                 stab_req_pairs = ()
                 stab_contacts = tuple(contacts)
 
+            aligned_stab_wins: list[dict[str, dict[str, Any]]] = []
             if (
                 stab_method
                 and stab_req_pairs
@@ -4358,15 +5114,145 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                     for pk in stab_req_pairs
                 )
             ):
-                min_win = min(
-                    int(
-                        min(
-                            len(phys_map[pk]["window_records"]),
-                            int(phys_map[pk]["max_full_windows"]),
-                        )
+                pass_grps: dict[tuple[int, str, str], list[str]] = {}
+                for pk in stab_req_pairs:
+                    g_k = (
+                        int(phys_map[pk]["rec_idx"]),
+                        str(phys_map[pk]["pass_dt"]),
+                        str(phys_map[pk].get("survey_pass") or ""),
                     )
-                    for pk in stab_req_pairs
-                )
+                    pass_grps.setdefault(g_k, []).append(pk)
+                grp_rows: dict[
+                    tuple[int, str, str], list[dict[str, dict[str, Any]]]
+                ] = {}
+                for g_k, g_pks in pass_grps.items():
+                    w_seqs = {
+                        tuple(
+                            round(float(wr["wall_start_exact_s"]), 9)
+                            for wr in phys_map[pk]["window_records"]
+                        )
+                        for pk in g_pks
+                    }
+                    if len(w_seqs) == 1:
+                        n_gw = min(
+                            min(
+                                len(phys_map[pk]["window_records"]),
+                                int(phys_map[pk]["max_full_windows"]),
+                            )
+                            for pk in g_pks
+                        )
+                        grp_rows[g_k] = [
+                            {
+                                pk: phys_map[pk]["window_records"][i_w]
+                                for pk in g_pks
+                            }
+                            for i_w in range(n_gw)
+                        ]
+                    else:
+                        p0 = phys_map[g_pks[0]]
+                        common_ivs = [
+                            (
+                                w_t0,
+                                w_t0 + float(s_b - s_a) / float(p0["fs"]),
+                            )
+                            for s_a, s_b, w_t0 in p0["obs_runs"]
+                        ]
+                        for pk_o in g_pks[1:]:
+                            po = phys_map[pk_o]
+                            po_ivs = [
+                                (
+                                    w_t0,
+                                    w_t0 + float(s_b - s_a) / float(po["fs"]),
+                                )
+                                for s_a, s_b, w_t0 in po["obs_runs"]
+                            ]
+                            common_ivs = [
+                                (max(a0, b0), min(a1, b1))
+                                for a0, a1 in common_ivs
+                                for b0, b1 in po_ivs
+                                if min(a1, b1) - max(a0, b0)
+                                >= window_sec - 1e-9
+                            ]
+                        g_aligned: list[dict[str, dict[str, Any]]] = []
+                        for iv_a, iv_b in common_ivs:
+                            n_iv = 1 + int(
+                                math.floor(
+                                    (iv_b - iv_a - window_sec + 1e-9)
+                                    / max(step_sec, 1e-6)
+                                )
+                            )
+                            for k_iv in range(n_iv):
+                                t_w_exact = iv_a + float(k_iv) * step_sec
+                                t_w = round(t_w_exact, 3)
+                                row_w: dict[str, dict[str, Any]] = {}
+                                for pk_c in g_pks:
+                                    ch_c = phys_map[pk_c]
+                                    c_wr = ch_c["window_by_wall"].get(t_w)
+                                    if (
+                                        c_wr is not None
+                                        and abs(
+                                            float(c_wr["wall_start_exact_s"])
+                                            - t_w_exact
+                                        )
+                                        <= 1e-6
+                                    ):
+                                        row_w[pk_c] = c_wr
+                                    else:
+                                        fs_c = float(ch_c["fs"])
+                                        wl_c = max(
+                                            16, int(round(window_sec * fs_c))
+                                        )
+                                        r_c = max(
+                                            (
+                                                (rt[1] - rt[0]) >= wl_c,
+                                                min(
+                                                    rt[2]
+                                                    + float(rt[1] - rt[0])
+                                                    / fs_c,
+                                                    t_w_exact + window_sec,
+                                                )
+                                                - max(rt[2], t_w_exact),
+                                                rt,
+                                            )
+                                            for rt in ch_c["obs_runs"]
+                                        )[2]
+                                        i0_c = max(
+                                            r_c[0],
+                                            min(
+                                                r_c[1] - wl_c,
+                                                r_c[0]
+                                                + int(
+                                                    round(
+                                                        (t_w_exact - r_c[2])
+                                                        * fs_c
+                                                    )
+                                                ),
+                                            ),
+                                        )
+                                        row_w[pk_c] = _eval_win_slice(
+                                            ch_c["signal"][i0_c : i0_c + wl_c],
+                                            fs_c,
+                                            ch_c["freqs_arr"],
+                                            bool(ch_c["signal_valid"]),
+                                            float(ch_c["ch_fooof_f_max"]),
+                                            int(ch_c["ch_max_n_peaks"]),
+                                            float(ch_c["ch_min_peak_height"]),
+                                            str(ch_c["ch_aperiodic_mode"]),
+                                            str(ch_c["ch_opt_model"]),
+                                            t_w,
+                                            t_w_exact,
+                                        )
+                                g_aligned.append(row_w)
+                        grp_rows[g_k] = g_aligned
+                min_win = min(len(rows_v) for rows_v in grp_rows.values())
+                aligned_stab_wins = [
+                    {
+                        pk: grp_rows[g_k][w_i][pk]
+                        for g_k, g_pks in pass_grps.items()
+                        for pk in g_pks
+                    }
+                    for w_i in range(min_win)
+                ]
             else:
                 min_win = 0
 
@@ -4379,27 +5265,22 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
             if stab_method in (
                 "strelow_ring",
                 "muller_ring",
+                "behnke_ring_normalized",
                 "behnke",
                 "strelow",
             ) and (min_win >= 2):
                 t1_cnt = {c: 0.0 for c in stab_contacts}
                 t2_cnt = {c: 0.0 for c in stab_contacts}
-                for w_i in range(min_win):
+                for w_rec_map in aligned_stab_wins:
                     w_in = {
                         pk: (
-                            float(
-                                phys_map[pk]["window_records"][w_i]["raw_beta"]
-                            )
+                            float(w_rec_map[pk]["raw_beta"])
                             if feature_mode == "raw_beta"
                             else (
-                                float(
-                                    phys_map[pk]["window_records"][w_i][
-                                        "periodic_beta"
-                                    ]
-                                )
+                                float(w_rec_map[pk]["periodic_beta"])
                                 if is_periodic_mode
                                 else _get_scalar_feature(
-                                    phys_map[pk]["window_records"][w_i],
+                                    w_rec_map[pk],
                                     feature_mode,
                                 )
                             )
@@ -4407,10 +5288,7 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                         for pk in stab_req_pairs
                     }
                     if (
-                        not all(
-                            phys_map[pk]["window_records"][w_i]["valid"]
-                            for pk in stab_req_pairs
-                        )
+                        not all(w_rec_map[pk]["valid"] for pk in stab_req_pairs)
                         or max(w_in.values()) <= 0.0
                     ):
                         continue
@@ -4421,6 +5299,16 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                     elif stab_method == "muller_ring":
                         w_res = cls.compute_muller_ring_level_estimates(
                             w_in, lead_code
+                        )
+                    elif stab_method == "behnke_ring_normalized":
+                        bn_fn = (
+                            cls.compute_behnke_derived_normalized_ring_estimates
+                        )
+                        w_res = bn_fn(
+                            w_in,
+                            lead_code,
+                            band_hz=beta_band,
+                            feature_mode=bn_feature_mode,
                         )
                     elif stab_method == "behnke":
                         w_res = cls.compute_behnke_directional_estimates(
@@ -4485,17 +5373,15 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
             }
 
             # Top contact resolution: NEVER force a winner on splits or ties!
-            if eff_scope == "directional_6_seg":
+            if explicit_unavail_request:
+                top1_contact = None
+            elif eff_scope in ("directional_6_seg", "ring_4"):
                 if active_single_method is not None:
                     top1_contact = methods[active_single_method].get(
                         "unique_top_contact"
                     )
                 else:
                     top1_contact = agreement.get("agreed_contact")
-            elif eff_scope == "ring_4":
-                top1_contact = methods[ring_primary_mid].get(
-                    "unique_top_contact"
-                )
             else:
                 top1_contact = None
 
@@ -4581,22 +5467,31 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
             # Contribution / weight matrix for linear methods; explicit Busch
             # spectral components for Busch.
             sorted_pcodes = sorted(phys_map.keys())
-            matrix_method = active_single_method or (
-                "behnke"
-                if methods["behnke"]["status"] == "available"
-                else (
-                    "strelow"
-                    if methods["strelow"]["status"] == "available"
+            if explicit_unavail_request:
+                matrix_method: str | None = None
+            else:
+                matrix_method = active_single_method or (
+                    "behnke"
+                    if methods["behnke"]["status"] == "available"
                     else (
-                        "strelow_ring"
-                        if methods["strelow_ring"]["status"] == "available"
-                        else None
+                        "strelow"
+                        if methods["strelow"]["status"] == "available"
+                        else (
+                            "strelow_ring"
+                            if methods["strelow_ring"]["status"] == "available"
+                            else None
+                        )
                     )
                 )
-            )
             if (
                 matrix_method
-                in ("strelow_ring", "muller_ring", "behnke", "strelow")
+                in (
+                    "strelow_ring",
+                    "muller_ring",
+                    "behnke_ring_normalized",
+                    "behnke",
+                    "strelow",
+                )
                 and methods[matrix_method]["status"] == "available"
             ):
                 w_m = methods[matrix_method]["weights"] or {}
@@ -4636,6 +5531,7 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
             )
             circuit_summary_hemi = str(h_meta.get("circuit_summary", "") or "")
             mono_z_map = h_meta.get("monopolar_impedance", {}) or {}
+            h_short_thr = int(h_meta.get("short_ohm_threshold") or 250)
 
             ranking_source_method = active_single_method
             ref_method_obj = (
@@ -4794,7 +5690,9 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                     if seg_zs:
                         avg_z = float(np.mean(seg_zs))
                         any_z_flag = (
-                            any(seg_flags) or avg_z > 4000 or avg_z < 250
+                            any(seg_flags)
+                            or avg_z > 4000
+                            or avg_z < h_short_thr
                         )
                         z_tag = "Check Contact" if any_z_flag else "Optimal Avg"
                         z_info = {
@@ -4839,6 +5737,7 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                 for mk in (
                     "strelow_ring",
                     "muller_ring",
+                    "behnke_ring_normalized",
                     "behnke",
                     "strelow",
                     "busch",
@@ -4847,7 +5746,12 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                     c_lookup = (
                         c[0]
                         if (
-                            mk in ("strelow_ring", "muller_ring")
+                            mk
+                            in (
+                                "strelow_ring",
+                                "muller_ring",
+                                "behnke_ring_normalized",
+                            )
                             and len(c) == 2
                         )
                         else c
@@ -4880,45 +5784,38 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                             "relative_score": None,
                         }
 
-                if eff_scope == "ring_4":
-                    sr_c = method_cells[ring_primary_mid]
-                    ring_lbl = (
-                        "Muller Ring"
-                        if ring_primary_mid == "muller_ring"
-                        else "Strelow Ring"
+                pm_spec: tuple[tuple[str, str], ...] = (
+                    (
+                        ("strelow_ring", "Strelow Ring"),
+                        ("muller_ring", "Muller Ring"),
                     )
-                    if (
-                        sr_c["status"] == "available"
-                        and sr_c["rank"] is not None
-                    ):
-                        tie_tag = " (tied)" if sr_c["is_tied_top"] else ""
-                        pm_ranks_str = (
-                            f"{ring_lbl} #{sr_c['rank']}{tie_tag} "
-                            f"({sr_c['relative_score']:.0f})"
-                        )
-                    else:
-                        pm_ranks_str = f"{ring_lbl}: Unavailable"
-                else:
-                    pm_parts: list[str] = []
-                    for mk_i, lbl_i in (
+                    + (
+                        (("behnke_ring_normalized", "Behnke Ring (Exp.)"),)
+                        if experimental_extensions_enabled
+                        else ()
+                    )
+                    if eff_scope == "ring_4"
+                    else (
                         ("behnke", "Behnke"),
                         ("strelow", "Strelow"),
                         ("busch", "Busch"),
-                        ("muller_ring", f"Muller ({c[0]})"),
+                    )
+                )
+                pm_parts: list[str] = []
+                for mk_i, lbl_i in pm_spec:
+                    mc_i = method_cells[mk_i]
+                    if (
+                        mc_i["status"] == "available"
+                        and mc_i["rank"] is not None
                     ):
-                        mc_i = method_cells[mk_i]
-                        if (
-                            mc_i["status"] == "available"
-                            and mc_i["rank"] is not None
-                        ):
-                            t_tag = " (tied)" if mc_i["is_tied_top"] else ""
-                            pm_parts.append(
-                                f"{lbl_i} #{mc_i['rank']}{t_tag} "
-                                f"({mc_i['relative_score']:.0f})"
-                            )
-                        elif mk_i != "muller_ring":
-                            pm_parts.append(f"{lbl_i}: Unavailable")
-                    pm_ranks_str = " · ".join(pm_parts)
+                        t_tag = " (tied)" if mc_i["is_tied_top"] else ""
+                        pm_parts.append(
+                            f"{lbl_i} #{mc_i['rank']}{t_tag} "
+                            f"({mc_i['relative_score']:.0f})"
+                        )
+                    else:
+                        pm_parts.append(f"{lbl_i}: Unavailable")
+                pm_ranks_str = " · ".join(pm_parts)
 
                 fooof_rel_c = (
                     float(sec_fooof_rk["relative_scores"][c])
@@ -4987,6 +5884,12 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                         "rel_pct_muller_ring": method_cells["muller_ring"][
                             "relative_score"
                         ],
+                        "rank_behnke_ring_normalized": method_cells[
+                            "behnke_ring_normalized"
+                        ]["rank"],
+                        "rel_pct_behnke_ring_normalized": method_cells[
+                            "behnke_ring_normalized"
+                        ]["relative_score"],
                         "fooof_rel_pct": fooof_rel_c,
                         "raw_rel_pct": raw_rel_c,
                         "raw_rank": raw_rk_c,
@@ -5038,82 +5941,165 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
             else:
                 phase_reversals = []
                 wpli_pairs: list[dict[str, Any]] = []
+
+                def _simultaneous_analytic_pair(
+                    runs_a: list[tuple[float, float, np.ndarray]],
+                    runs_b: list[tuple[float, float, np.ndarray]],
+                ) -> tuple[np.ndarray, np.ndarray] | None:
+                    za_parts: list[np.ndarray] = []
+                    zb_parts: list[np.ndarray] = []
+                    for wa0, fsa, za_r in runs_a:
+                        wa1 = wa0 + float(len(za_r)) / fsa
+                        for wb0, fsb, zb_r in runs_b:
+                            wb1 = wb0 + float(len(zb_r)) / fsb
+                            ov_s = max(wa0, wb0)
+                            ov_e = min(wa1, wb1)
+                            fs_eff = min(fsa, fsb)
+                            n_ov = int(
+                                math.floor((ov_e - ov_s) * fs_eff + 1e-6)
+                            )
+                            if n_ov < 8:
+                                continue
+                            if abs(fsa - fsb) <= 1e-6:
+                                ia0 = max(0, int(round((ov_s - wa0) * fsa)))
+                                ib0 = max(0, int(round((ov_s - wb0) * fsb)))
+                                n_seg = min(
+                                    n_ov,
+                                    len(za_r) - ia0,
+                                    len(zb_r) - ib0,
+                                )
+                                za_parts.append(za_r[ia0 : ia0 + n_seg])
+                                zb_parts.append(zb_r[ib0 : ib0 + n_seg])
+                            else:
+                                t_ov = (
+                                    ov_s + np.arange(n_ov, dtype=float) / fs_eff
+                                )
+                                ta_r = (
+                                    wa0
+                                    + np.arange(len(za_r), dtype=float) / fsa
+                                )
+                                tb_r = (
+                                    wb0
+                                    + np.arange(len(zb_r), dtype=float) / fsb
+                                )
+                                za_parts.append(
+                                    np.interp(t_ov, ta_r, np.real(za_r))
+                                    + 1j * np.interp(t_ov, ta_r, np.imag(za_r))
+                                )
+                                zb_parts.append(
+                                    np.interp(t_ov, tb_r, np.real(zb_r))
+                                    + 1j * np.interp(t_ov, tb_r, np.imag(zb_r))
+                                )
+                    if not za_parts:
+                        return None
+                    return (
+                        np.concatenate(za_parts),
+                        np.concatenate(zb_parts),
+                    )
+
                 for g_key, grp_chs in pass_groups.items():
                     if len(grp_chs) < 2:
                         continue
-                    analytic_map: dict[str, np.ndarray] = {}
+                    analytic_runs_map: dict[
+                        str, list[tuple[float, float, np.ndarray]]
+                    ] = {}
                     for pcode, info in grp_chs.items():
                         sig = info["signal"]
-                        fs_c = info["fs"]
-                        try:
-                            bp_sig = dp_cls.bandpass(
-                                sig,
-                                fs_c,
-                                beta_band[0],
-                                min(beta_band[1], 0.45 * fs_c),
-                                order=3,
-                            )
-                            analytic_map[pcode] = hilbert(bp_sig)
-                        except (ValueError, TypeError, RuntimeError):
-                            pass
+                        fs_c = float(info["fs"])
+                        ch_z_runs: list[tuple[float, float, np.ndarray]] = []
+                        for s_a, s_b, w_t0 in info["obs_runs"]:
+                            if (s_b - s_a) >= 16:
+                                try:
+                                    bp_seg = dp_cls.bandpass(
+                                        sig[s_a:s_b],
+                                        fs_c,
+                                        beta_band[0],
+                                        min(beta_band[1], 0.45 * fs_c),
+                                        order=3,
+                                    )
+                                    ch_z_runs.append(
+                                        (w_t0, fs_c, hilbert(bp_seg))
+                                    )
+                                except (ValueError, TypeError, RuntimeError):
+                                    pass
+                        if ch_z_runs:
+                            analytic_runs_map[pcode] = ch_z_runs
 
                     pass_lbl = f"{g_key[2]} ({g_key[3]})"
                     for pair_a, pair_b, shared_contact in (
                         ("01", "12", "1"),
                         ("12", "23", "2"),
                     ):
-                        if pair_a in analytic_map and pair_b in analytic_map:
-                            za = analytic_map[pair_a]
-                            zb = analytic_map[pair_b]
-                            n_min = min(len(za), len(zb))
-                            xa = np.real(za[:n_min])
-                            xb = np.real(zb[:n_min])
-                            if grp_chs[pair_a].get("flipped_polarity"):
-                                xa = -xa
-                            if grp_chs[pair_b].get("flipped_polarity"):
-                                xb = -xb
-                            r_val = float(np.corrcoef(xa, xb)[0, 1])
-                            cross = za[:n_min] * np.conj(zb[:n_min])
-                            dphi_deg = float(
-                                np.rad2deg(np.angle(np.mean(cross)))
+                        if (
+                            pair_a in analytic_runs_map
+                            and pair_b in analytic_runs_map
+                        ):
+                            sim_ab = _simultaneous_analytic_pair(
+                                analytic_runs_map[pair_a],
+                                analytic_runs_map[pair_b],
                             )
-                            is_rev = (r_val <= -0.20) or (
-                                abs(dphi_deg) >= 115.0
-                            )
-                            phase_reversals.append(
-                                {
-                                    "pair_a": grp_chs[pair_a]["display_pair"],
-                                    "pair_b": grp_chs[pair_b]["display_pair"],
-                                    "shared_contact": shared_contact,
-                                    "r": r_val,
-                                    "dphi_deg": dphi_deg,
-                                    "is_reversal": is_rev,
-                                    "pass_dt": pass_lbl,
-                                }
-                            )
+                            if sim_ab is not None:
+                                za, zb = sim_ab
+                                xa = np.real(za)
+                                xb = np.real(zb)
+                                if grp_chs[pair_a].get("flipped_polarity"):
+                                    xa = -xa
+                                if grp_chs[pair_b].get("flipped_polarity"):
+                                    xb = -xb
+                                r_val = float(np.corrcoef(xa, xb)[0, 1])
+                                cross = za * np.conj(zb)
+                                dphi_deg = float(
+                                    np.rad2deg(np.angle(np.mean(cross)))
+                                )
+                                is_rev = (r_val <= -0.20) or (
+                                    abs(dphi_deg) >= 115.0
+                                )
+                                phase_reversals.append(
+                                    {
+                                        "pair_a": grp_chs[pair_a][
+                                            "display_pair"
+                                        ],
+                                        "pair_b": grp_chs[pair_b][
+                                            "display_pair"
+                                        ],
+                                        "shared_contact": shared_contact,
+                                        "r": r_val,
+                                        "dphi_deg": dphi_deg,
+                                        "is_reversal": is_rev,
+                                        "pass_dt": pass_lbl,
+                                    }
+                                )
 
-                    p_codes = sorted(analytic_map.keys())
+                    p_codes = sorted(analytic_runs_map.keys())
                     for idx_a in range(len(p_codes)):
                         for idx_b in range(idx_a + 1, len(p_codes)):
                             pa = p_codes[idx_a]
                             pb = p_codes[idx_b]
-                            za = analytic_map[pa]
-                            zb = analytic_map[pb]
-                            n_min = min(len(za), len(zb))
-                            im_csd = np.imag(za[:n_min] * np.conj(zb[:n_min]))
-                            denom = float(np.mean(np.abs(im_csd)))
-                            if denom > 1e-12:
-                                wpli_ab = float(abs(np.mean(im_csd)) / denom)
-                                wpli_pairs.append(
-                                    {
-                                        "pair_a": grp_chs[pa]["display_pair"],
-                                        "pair_b": grp_chs[pb]["display_pair"],
-                                        "pair_code_a": pa,
-                                        "pair_code_b": pb,
-                                        "wpli": wpli_ab,
-                                        "pass_dt": pass_lbl,
-                                    }
-                                )
+                            sim_ab = _simultaneous_analytic_pair(
+                                analytic_runs_map[pa], analytic_runs_map[pb]
+                            )
+                            if sim_ab is not None:
+                                za, zb = sim_ab
+                                im_csd = np.imag(za * np.conj(zb))
+                                denom = float(np.mean(np.abs(im_csd)))
+                                if denom > 1e-12:
+                                    wpli_ab = float(
+                                        abs(np.mean(im_csd)) / denom
+                                    )
+                                    wpli_pairs.append(
+                                        {
+                                            "pair_a": grp_chs[pa][
+                                                "display_pair"
+                                            ],
+                                            "pair_b": grp_chs[pb][
+                                                "display_pair"
+                                            ],
+                                            "pair_code_a": pa,
+                                            "pair_code_b": pb,
+                                            "wpli": wpli_ab,
+                                            "pass_dt": pass_lbl,
+                                        }
+                                    )
 
                 mean_wpli = (
                     float(np.mean([x["wpli"] for x in wpli_pairs]))
@@ -5169,11 +6155,22 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                 )
             elif (
                 top1_contact is not None
-                and eff_scope == "directional_6_seg"
+                and eff_scope in ("directional_6_seg", "ring_4")
                 and agreement.get("agreed_contact")
             ):
+                ag_ref_m = agreeing_ids[0]
                 adbs_compat = cls.compute_sense_pair_and_adbs_compatibility(
-                    top1_contact, [top1_contact], {top1_contact: 1.0}
+                    top1_contact,
+                    (
+                        methods[ag_ref_m]["sorted_contacts"]
+                        if eff_scope == "ring_4"
+                        else [top1_contact]
+                    ),
+                    (
+                        methods[ag_ref_m]["raw_scores"]
+                        if eff_scope == "ring_4"
+                        else {top1_contact: 1.0}
+                    ),
                 )
             else:
                 adbs_compat = cls.compute_sense_pair_and_adbs_compatibility(
@@ -5275,6 +6272,70 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                 else "supported"
             )
 
+            visible_modes = [
+                "comparison",
+                *elig_group,
+            ]
+
+            initial_inspection_mode = (
+                default_ui_mode
+                if default_ui_mode in visible_modes
+                else (
+                    requested_method
+                    if requested_method in visible_modes
+                    else visible_modes[0]
+                )
+            )
+            selected_inspection_contact = (
+                top1_contact
+                if top1_contact is not None
+                else (
+                    str(methods[active_single_method]["top_contacts"][0])
+                    if (
+                        active_single_method is not None
+                        and methods[active_single_method].get("top_contacts")
+                    )
+                    else None
+                )
+            )
+            active_proto_meta = MCR_PROTOCOLS.get(protocol_id, {})
+            export_identity = {
+                "method_id": active_single_method or default_ui_mode,
+                "protocol_id": protocol_id,
+                "protocol_version": str(
+                    active_proto_meta.get("protocol_version", "1.0.0")
+                ),
+                "display_name": str(
+                    active_proto_meta.get("display_name", protocol_id)
+                ),
+                "evidence_class": str(
+                    active_proto_meta.get(
+                        "evidence_class", "published_projection"
+                    )
+                ),
+                "clinical_validation": str(
+                    active_proto_meta.get(
+                        "clinical_validation", "not_established"
+                    )
+                ),
+                "verification_state": str(
+                    active_proto_meta.get(
+                        "verification_state", "numerical_verified"
+                    )
+                ),
+                "is_experimental_extension": bool(
+                    active_single_method == "behnke_ring_normalized"
+                ),
+                "experimental_extensions_enabled": (
+                    experimental_extensions_enabled
+                ),
+                "selected_extension_protocol_id": (
+                    selected_extension_protocol_id
+                    if experimental_extensions_enabled
+                    else ""
+                ),
+            }
+
             return {
                 "schema_version": MCR_SCHEMA_VERSION,
                 "algorithm_version": MCR_ALGORITHM_VERSION,
@@ -5293,6 +6354,16 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                 "default_ui_mode": default_ui_mode,
                 "active_single_method": active_single_method,
                 "protocol_id": protocol_id,
+                "visible_modes": visible_modes,
+                "initial_inspection_mode": initial_inspection_mode,
+                "selected_inspection_contact": selected_inspection_contact,
+                "export_identity": export_identity,
+                "experimental_extensions_enabled": (
+                    experimental_extensions_enabled
+                ),
+                "selected_extension_protocol_id": (
+                    selected_extension_protocol_id
+                ),
                 "feature_mode": feature_mode,
                 "active_feature_mode": feature_mode,
                 "feature_definition": feature_definition,
@@ -5323,6 +6394,7 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                 "methods": methods,
                 "agreement": agreement,
                 "ring_method_comparison": ring_method_comparison,
+                "outer_ring_check": outer_ring_check,
                 "stability": stability,
                 "eligible_methods": list(agreement["eligible_method_ids"]),
                 "available_methods": avail_ids,
@@ -5423,6 +6495,7 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                 scope_override=contact_scope,
             )
 
+            base_leaf = dict(ev_res)
             both_modes_present = (
                 ev_res["lead_type"] == "directional_1_3_3_1"
                 and ev_res["has_rings"]
@@ -5435,7 +6508,7 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                     "network_type": ev_res["network_type"],
                 }
                 view_directional = (
-                    ev_res
+                    dict(base_leaf)
                     if ev_res["contact_scope"] == "directional_6_seg"
                     else _evaluate_hemisphere_channel_map(
                         hemi,
@@ -5448,7 +6521,7 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                     )
                 )
                 view_rings = (
-                    ev_res
+                    dict(base_leaf)
                     if ev_res["contact_scope"] == "ring_4"
                     else _evaluate_hemisphere_channel_map(
                         hemi,
@@ -5467,7 +6540,7 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
             else:
                 ev_res["mode_views"] = {}
 
-            ev_res["sessions"] = [ev_res]
+            ev_res["sessions"] = [dict(base_leaf)]
             ev_res["n_sessions"] = len(s_list)
             results_by_hemi[hemi] = ev_res
 
@@ -5478,6 +6551,12 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
             "params": {
                 "field_name": str(p.get("field_name", "") or ""),
                 "method": requested_method,
+                "experimental_extensions_enabled": (
+                    experimental_extensions_enabled
+                ),
+                "selected_extension_protocol_id": (
+                    selected_extension_protocol_id
+                ),
                 "extended_8contact": extended_8contact,
                 "ring_anchor_mode": ring_anchor_mode,
                 "feature_mode": feature_mode,
@@ -5725,8 +6804,12 @@ class MonopolarReviewProcessor(SignalPrimitivesMixin):
                     lfp_rank = None
 
             tw_in = tw_lookup.get(c_up, {})
-            eff_ma = _to_pos_float(tw_in.get("Effect_mA"))
-            se_ma = _to_pos_float(tw_in.get("SE_mA"))
+            eff_ma = _to_pos_float(
+                tw_in.get("Effect_mA", tw_in.get("EffectThreshold_mA"))
+            )
+            se_ma = _to_pos_float(
+                tw_in.get("SE_mA", tw_in.get("SideEffectThreshold_mA"))
+            )
             se_type = str(tw_in.get("SE_Type") or "").strip()
 
             tw_ma = None

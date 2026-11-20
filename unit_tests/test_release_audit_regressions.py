@@ -464,6 +464,11 @@ class ClinicalSummaryRegressions(unittest.TestCase):
             get_clinical_sidebar_summary=lambda: {"patient": {}},
         )
         model_anon = SimpleNamespace(
+            dataset_fingerprint=("fp",),
+            patient_info={},
+            get_clinical_sidebar_summary=lambda: {"patient": {}},
+        )
+        model_anon_no_fp = SimpleNamespace(
             patient_info={},
             get_clinical_sidebar_summary=lambda: {"patient": {}},
         )
@@ -493,7 +498,12 @@ class ClinicalSummaryRegressions(unittest.TestCase):
                 (("fp",), "", "", ""), model_anon
             )
         )
-        self.assertTrue(
+        self.assertFalse(
+            is_clinician_notes_owner_matching_model(
+                (("fp",), "", "", ""), model_anon_no_fp
+            )
+        )
+        self.assertFalse(
             is_clinician_notes_owner_matching_model("Legacy|PAT-A", model_anon)
         )
         self.assertTrue(

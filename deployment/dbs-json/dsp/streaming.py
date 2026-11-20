@@ -14,7 +14,6 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from scipy.ndimage import binary_dilation
 from scipy.signal import butter, sosfiltfilt, stft, welch
 
 from core.config import classify_oscillation_band
@@ -50,6 +49,54 @@ class StreamingProcessor(SignalPrimitivesMixin):
             "SampleRateInHz": rec_obj.get("SampleRateInHz"),
             "TherapySnapshot": rec_obj.get("TherapySnapshot"),
             "LfpData": lfp_data or [],
+        }
+        serialized = json.dumps(
+            canonical_payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=True,
+            default=str,
+        )
+        return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+    @classmethod
+    def compute_timedomain_record_id(cls, rec_obj: dict) -> str:
+        """Compute a deterministic content-aware SHA-256 identity for a TD rec.
+
+        Distinguishes raw time-domain records across passes, sessions, and
+        non-identical `TimeDomainData` payloads sharing the same timestamp and
+        channel label.
+        """
+        dt = str(rec_obj.get("FirstPacketDateTime") or "").strip()
+        raw_ch = str(rec_obj.get("Channel") or "").strip()
+        norm_ch = (
+            str(cls.transform_channel(raw_ch)).strip().upper().replace(" ", "-")
+        )
+        td_raw = rec_obj.get("TimeDomainData")
+        td_hash = ""
+        td_len = 0
+        if isinstance(td_raw, (list, tuple, np.ndarray)):
+            try:
+                arr = np.ascontiguousarray(
+                    np.asarray(td_raw, dtype=np.float64).ravel()
+                )
+                td_len = int(arr.size)
+                td_hash = hashlib.sha256(arr.tobytes()).hexdigest()
+            except (TypeError, ValueError, OverflowError):
+                td_len = len(td_raw)
+                td_hash = hashlib.sha256(
+                    json.dumps(list(td_raw), default=str).encode("utf-8")
+                ).hexdigest()
+        canonical_payload = {
+            "FirstPacketDateTime": dt,
+            "Channel": norm_ch,
+            "Pass": str(rec_obj.get("Pass") or ""),
+            "SampleRateInHz": rec_obj.get("SampleRateInHz"),
+            "TicksInMses": str(rec_obj.get("TicksInMses") or ""),
+            "GlobalSequences": str(rec_obj.get("GlobalSequences") or ""),
+            "GlobalPacketSizes": str(rec_obj.get("GlobalPacketSizes") or ""),
+            "TimeDomainLen": td_len,
+            "TimeDomainSha256": td_hash,
         }
         serialized = json.dumps(
             canonical_payload,
@@ -119,13 +166,25 @@ class StreamingProcessor(SignalPrimitivesMixin):
         return plot_ready_data
 
     @staticmethod
-    def _sanitize_lfp_scalar(val):
+    def _finite_scalar(val: Any) -> float | None:
+        """Return finite float value (excluding bool/np.bool_), else None."""
+        if not isinstance(
+            val, (int, float, np.integer, np.floating)
+        ) or isinstance(val, (bool, np.bool_)):
+            return None
+        try:
+            f_val = float(val)
+        except OverflowError:
+            return None
+        return f_val if np.isfinite(f_val) else None
+
+    @classmethod
+    def _sanitize_lfp_scalar(cls, val):
         """Mask Percept negative or 4,294,967,295 censored LFP values."""
-        if isinstance(val, (int, float)):
-            if not np.isfinite(val) or val < 0 or val >= 4294967295:
-                return None
-            return val
-        return None
+        f_val = cls._finite_scalar(val)
+        if f_val is None or f_val < 0 or f_val >= 4294967295:
+            return None
+        return val
 
     @classmethod
     def prepare_brainsense_lfp_plot_data(
@@ -147,25 +206,34 @@ class StreamingProcessor(SignalPrimitivesMixin):
                 lfp_entries = lfp_entry
                 sample_rate = None
 
-            if not lfp_entries:
+            if not isinstance(lfp_entries, (list, tuple)) or not lfp_entries:
                 continue
 
-            fs_val = (
-                float(sample_rate)
-                if isinstance(sample_rate, (int, float)) and sample_rate > 0
-                else 2.0
+            fs_val = cls._safe_sample_rate_hz(sample_rate, default=2.0)
+            step_ms = 1000.0 / fs_val
+            valid_rows = [
+                (idx_e, entry, cls._finite_scalar(entry.get("TicksInMs")))
+                for idx_e, entry in enumerate(lfp_entries)
+                if isinstance(entry, dict)
+            ]
+            if not valid_rows:
+                continue
+
+            first_valid = next(
+                (
+                    (idx_e, tk_f)
+                    for idx_e, _, tk_f in valid_rows
+                    if tk_f is not None
+                ),
+                None,
             )
+            has_any_tick = first_valid is not None
             wrap_offset_ms = 0.0
-            prev_raw_tick = None
-            has_any_tick = False
+            prev_raw_tick: float | None = None
+            prev_unwrapped_ms: float | None = None
             indexed_entries = []
-            for idx_e, entry in enumerate(lfp_entries):
-                if not isinstance(entry, dict):
-                    continue
-                raw_t = entry.get("TicksInMs")
-                if isinstance(raw_t, (int, float)) and np.isfinite(raw_t):
-                    has_any_tick = True
-                    raw_tf = float(raw_t)
+            for idx_e, entry, raw_tf in valid_rows:
+                if raw_tf is not None:
                     if (
                         prev_raw_tick is not None
                         and (raw_tf - prev_raw_tick) < -1600000.0
@@ -173,15 +241,32 @@ class StreamingProcessor(SignalPrimitivesMixin):
                         wrap_offset_ms += 3276800.0
                     prev_raw_tick = raw_tf
                     unwrapped_ms = raw_tf + wrap_offset_ms
+                elif first_valid is not None:
+                    if prev_unwrapped_ms is not None:
+                        unwrapped_ms = prev_unwrapped_ms + step_ms
+                    else:
+                        first_idx, first_ms = first_valid
+                        unwrapped_ms = first_ms - (first_idx - idx_e) * step_ms
                 else:
-                    unwrapped_ms = (idx_e / fs_val) * 1000.0
+                    unwrapped_ms = idx_e * step_ms
+                prev_unwrapped_ms = unwrapped_ms
                 indexed_entries.append((unwrapped_ms, idx_e, entry))
-
-            if not indexed_entries:
-                continue
 
             indexed_entries.sort(key=lambda item: (item[0], item[1]))
             base_ms = indexed_entries[0][0] if reset_time else 0.0
+            tick_secs_raw = (
+                [(u_ms - base_ms) / 1000.0 for u_ms, _, _ in indexed_entries]
+                if has_any_tick
+                else []
+            )
+            use_tick_secs = has_any_tick and all(
+                np.isfinite(ts) for ts in tick_secs_raw
+            )
+            ordered_entries = (
+                indexed_entries
+                if use_tick_secs
+                else [(0.0, idx_e, entry) for idx_e, entry, _ in valid_rows]
+            )
 
             seq_list = []
             ticks_list = []
@@ -190,21 +275,21 @@ class StreamingProcessor(SignalPrimitivesMixin):
             left_lfp_list = []
             left_ma_list = []
 
-            for unwrapped_ms, idx_e, entry in indexed_entries:
+            for pos_i, (_, idx_e, entry) in enumerate(ordered_entries):
                 seq_list.append(entry.get("Seq"))
                 ticks_list.append(
-                    (unwrapped_ms - base_ms) / 1000.0
-                    if has_any_tick
-                    else (idx_e / fs_val)
+                    tick_secs_raw[pos_i] if use_tick_secs else (idx_e / fs_val)
                 )
-                right = entry.get("Right", {}) or {}
-                left = entry.get("Left", {}) or {}
+                raw_r = entry.get("Right")
+                raw_l = entry.get("Left")
+                right = raw_r if isinstance(raw_r, dict) else {}
+                left = raw_l if isinstance(raw_l, dict) else {}
                 right_lfp_list.append(
                     cls._sanitize_lfp_scalar(right.get("LFP"))
                 )
-                right_ma_list.append(right.get("mA"))
+                right_ma_list.append(cls._finite_scalar(right.get("mA")))
                 left_lfp_list.append(cls._sanitize_lfp_scalar(left.get("LFP")))
-                left_ma_list.append(left.get("mA"))
+                left_ma_list.append(cls._finite_scalar(left.get("mA")))
 
             if outlier_threshold is not None:
                 left_lfp_list = cls.remove_outliers(
@@ -217,7 +302,7 @@ class StreamingProcessor(SignalPrimitivesMixin):
             plot_data.append(
                 {
                     "key": key,
-                    "SampleRateInHz": sample_rate,
+                    "SampleRateInHz": fs_val,
                     "Seq": seq_list,
                     "TicksInSec": ticks_list,
                     "Right_LFP": right_lfp_list,
@@ -354,13 +439,9 @@ class StreamingProcessor(SignalPrimitivesMixin):
                         else s_obj.get("AmplitudeInMilliAmps")
                     )
                 )
-                if raw_ma is not None:
-                    try:
-                        fv = float(raw_ma)
-                        if np.isfinite(fv):
-                            ma_samples.append(fv)
-                    except (TypeError, ValueError):
-                        pass
+                ma_f = cls._finite_scalar(raw_ma)
+                if ma_f is not None:
+                    ma_samples.append(ma_f)
         if ma_samples:
             base_snap["_has_lfp_ma_samples"] = True
             base_snap["_observed_max_ma"] = float(max(ma_samples))
@@ -681,12 +762,16 @@ class StreamingProcessor(SignalPrimitivesMixin):
         rate_hz = side_snap.get("RateInHertz") or side_snap.get("RateInHz")
         pulse_us = side_snap.get("PulseWidthInMicroSecond")
         adaptive_mode = str(side_snap.get("StreamingAdaptiveMode") or "")
-        adaptive_status = str(side_snap.get("AdaptiveTherapyStatus") or "")
-        avg_dur_raw = side_snap.get("AveragingDurationInMilliSeconds")
+        adaptive_status = str(
+            side_snap.get("AdaptiveTherapyStatus")
+            or snap.get("AdaptiveTherapyStatus")
+            or ""
+        )
+        avg_dur_f = cls._finite_scalar(
+            side_snap.get("AveragingDurationInMilliSeconds")
+        )
         avg_duration_ms = (
-            float(avg_dur_raw)
-            if isinstance(avg_dur_raw, (int, float)) and avg_dur_raw > 0
-            else None
+            avg_dur_f if avg_dur_f is not None and avg_dur_f > 0.0 else None
         )
 
         # Per Medtronic Percept White Paper (Table 1, pp. 13-14):
@@ -723,14 +808,12 @@ class StreamingProcessor(SignalPrimitivesMixin):
             )
 
         td_raw = rec.get("TimeDomainData")
-        td_arr = td_raw if td_raw is not None else []
+        td_arr = td_raw if isinstance(td_raw, (list, tuple, np.ndarray)) else []
         n_td = len(td_arr)
-        fs = float(rec.get("SampleRateInHz") or 250.0)
-        if fs <= 0:
-            fs = 250.0
-        lfp_fs = float(paired.get("SampleRateInHz") or 2.0)
-        if lfp_fs <= 0:
-            lfp_fs = 2.0
+        fs = cls._safe_sample_rate_hz(rec.get("SampleRateInHz"), default=250.0)
+        lfp_fs = cls._safe_sample_rate_hz(
+            paired.get("SampleRateInHz"), default=2.0
+        )
 
         td_ticks = cls._parse_csv_ints(rec.get("TicksInMses", ""))
         td_psizes = cls._parse_csv_ints(rec.get("GlobalPacketSizes", ""))
@@ -750,17 +833,23 @@ class StreamingProcessor(SignalPrimitivesMixin):
             for ps in td_psizes[:-1]:
                 running_s += int(ps)
                 pkt_starts.append(running_s)
-            end_tick = (
-                float(td_ticks[-1]) + (float(td_psizes[-1]) / fs) * 1000.0
-            )
-            ref_ticks = np.asarray(
-                [float(t) for t in td_ticks] + [end_tick], dtype=float
-            )
-            ref_samples = np.asarray(
-                [float(s) for s in pkt_starts] + [float(n_td)], dtype=float
-            )
-            # Ensure non-decreasing for np.interp
-            if np.any(np.diff(ref_ticks) < 0):
+            try:
+                end_tick = (
+                    float(td_ticks[-1]) + (float(td_psizes[-1]) / fs) * 1000.0
+                )
+                ref_ticks = np.asarray(
+                    [float(t) for t in td_ticks] + [end_tick], dtype=float
+                )
+                ref_samples = np.asarray(
+                    [float(s) for s in pkt_starts] + [float(n_td)], dtype=float
+                )
+            except OverflowError:
+                use_tick_interp = False
+            # Ensure finite and non-decreasing for np.interp
+            if use_tick_interp and (
+                not np.all(np.isfinite(ref_ticks))
+                or np.any(np.diff(ref_ticks) < 0)
+            ):
                 use_tick_interp = False
 
         # Unwrap 15-bit hardware timer rollover (3,276,800 ms = 32,768 * 100 ms)
@@ -771,36 +860,46 @@ class StreamingProcessor(SignalPrimitivesMixin):
         if use_tick_interp:
             first_lfp_tick = next(
                 (
-                    float(e["TicksInMs"])
+                    tk_f
                     for e in lfp_data
                     if isinstance(e, dict)
-                    and isinstance(e.get("TicksInMs"), (int, float))
+                    for tk_f in (cls._finite_scalar(e.get("TicksInMs")),)
+                    if tk_f is not None
                 ),
                 None,
             )
-            if (
-                first_lfp_tick is not None
-                and abs(ref_ticks[0] - first_lfp_tick) > 10000.0
-            ):
-                cand_wrap = (
-                    round((ref_ticks[0] - first_lfp_tick) / 3276800.0)
-                    * 3276800.0
-                )
-                if abs((first_lfp_tick + cand_wrap) - ref_ticks[0]) <= 5000.0:
-                    lfp_tick_wrap_offset = cand_wrap
-                else:
-                    lfp_tick_wrap_offset = (ref_ticks[0] - first_lfp_tick) + (
-                        3.0 / lfp_fs
-                    ) * 1000.0
+            if first_lfp_tick is not None:
+                diff_ms = ref_ticks[0] - first_lfp_tick
+                if not np.isfinite(diff_ms):
+                    use_tick_interp = False
+                elif abs(diff_ms) > 10000.0:
+                    cand_wrap = round(diff_ms / 3276800.0) * 3276800.0
+                    if (
+                        abs((first_lfp_tick + cand_wrap) - ref_ticks[0])
+                        <= 5000.0
+                    ):
+                        lfp_tick_wrap_offset = cand_wrap
+                    else:
+                        lfp_tick_wrap_offset = diff_ms + (3.0 / lfp_fs) * 1000.0
 
         points = []
         overrange_count = 0
-        prev_tick_ms = None
+        prev_raw_tick_ms: float | None = None
+        prev_side_unwrapped_ms: float | None = None
         expected_lfp_ms = round(1000.0 / lfp_fs)
 
         for idx_pt, entry in enumerate(lfp_data):
             if not isinstance(entry, dict):
                 continue
+            tick_ms = cls._finite_scalar(entry.get("TicksInMs"))
+            if tick_ms is not None:
+                if (
+                    prev_raw_tick_ms is not None
+                    and (tick_ms - prev_raw_tick_ms) < -1600000.0
+                ):
+                    lfp_tick_wrap_offset += 3276800.0
+                prev_raw_tick_ms = tick_ms
+
             side_d = entry.get(side)
             if not isinstance(side_d, dict):
                 continue
@@ -810,27 +909,26 @@ class StreamingProcessor(SignalPrimitivesMixin):
                 continue
 
             lfp_clean = None
-            if isinstance(lfp_raw, (int, float)):
-                if lfp_raw < 0 or lfp_raw >= 4294967295:
+            lfp_f = cls._finite_scalar(lfp_raw)
+            if lfp_f is not None:
+                if lfp_f < 0 or lfp_f >= 4294967295:
                     overrange_count += 1
                     lfp_clean = None
                 else:
-                    lfp_clean = float(lfp_raw)
-            ma_val = float(ma_raw) if isinstance(ma_raw, (int, float)) else None
+                    lfp_clean = lfp_f
+            ma_val = cls._finite_scalar(ma_raw)
 
-            tick_ms = entry.get("TicksInMs")
             gap_before = False
-            if isinstance(tick_ms, (int, float)) and prev_tick_ms is not None:
-                dt_lfp_tick = float(tick_ms) - float(prev_tick_ms)
-                if dt_lfp_tick < -1600000.0:
-                    dt_lfp_tick += 3276800.0
-                if dt_lfp_tick > max(1100.0, expected_lfp_ms * 2.2):
+            t_m = 0.0
+            if tick_ms is not None:
+                t_m = tick_ms + lfp_tick_wrap_offset
+                if prev_side_unwrapped_ms is not None and (
+                    t_m - prev_side_unwrapped_ms
+                ) > max(1100.0, expected_lfp_ms * 2.2):
                     gap_before = True
-            if isinstance(tick_ms, (int, float)):
-                prev_tick_ms = float(tick_ms)
+                prev_side_unwrapped_ms = t_m
 
-            if use_tick_interp and isinstance(tick_ms, (int, float)):
-                t_m = float(tick_ms) + lfp_tick_wrap_offset
+            if use_tick_interp and tick_ms is not None:
                 if t_m <= ref_ticks[0]:
                     s_idx = max(0.0, (t_m - ref_ticks[0]) * (fs / 1000.0))
                 elif t_m >= ref_ticks[-1]:
@@ -849,9 +947,7 @@ class StreamingProcessor(SignalPrimitivesMixin):
                     "t_sec": round(float(s_idx / fs), 4)
                     if n_td > 0
                     else round(float(idx_pt) / lfp_fs, 4),
-                    "tick_ms": int(tick_ms)
-                    if isinstance(tick_ms, (int, float))
-                    else None,
+                    "tick_ms": int(tick_ms) if tick_ms is not None else None,
                     "lfp": lfp_clean,
                     "ma": ma_val,
                     "gap_before": bool(gap_before),
@@ -861,32 +957,51 @@ class StreamingProcessor(SignalPrimitivesMixin):
         if not points:
             return {}
 
+        status_tok = adaptive_status.rsplit(".", maxsplit=1)[-1].upper()
+        mode_tok = adaptive_mode.rsplit(".", maxsplit=1)[-1].upper()
+        lo_lim_f = cls._finite_scalar(side_snap.get("LowerLimitInMilliAmps"))
+        hi_lim_f = cls._finite_scalar(side_snap.get("UpperLimitInMilliAmps"))
+        up_th_f = cls._finite_scalar(upper_thresh)
+        lo_th_f = cls._finite_scalar(lower_thresh)
+        thresh_unconfigured = bool(
+            status_tok in ("NOT_CONFIGURED", "DISABLED", "OFF")
+            or mode_tok in ("PASSIVE", "DISABLED", "OFF")
+            or (
+                lo_lim_f is not None
+                and hi_lim_f is not None
+                and abs(hi_lim_f - lo_lim_f) < 1e-6
+            )
+            or (
+                not mode_tok
+                and not status_tok
+                and up_th_f is not None
+                and lo_th_f is not None
+                and abs(up_th_f - 30.0) < 1e-6
+                and abs(lo_th_f - 20.0) < 1e-6
+            )
+        )
         valid_up = (
-            float(upper_thresh)
-            if isinstance(upper_thresh, (int, float))
-            and 0.0 < float(upper_thresh) < 4294967295.0
+            up_th_f
+            if not thresh_unconfigured
+            and up_th_f is not None
+            and 0.0 < up_th_f < 4294967295.0
             else None
         )
         valid_lo = (
-            float(lower_thresh)
-            if isinstance(lower_thresh, (int, float))
-            and 0.0 < float(lower_thresh) < 4294967295.0
+            lo_th_f
+            if not thresh_unconfigured
+            and lo_th_f is not None
+            and 0.0 < lo_th_f < 4294967295.0
             else None
         )
         return {
             "has_data": True,
             "side": side,
-            "freq_hz": float(freq_hz)
-            if isinstance(freq_hz, (int, float))
-            else None,
+            "freq_hz": cls._finite_scalar(freq_hz),
             "upper_thresh": valid_up,
             "lower_thresh": valid_lo,
-            "rate_hz": float(rate_hz)
-            if isinstance(rate_hz, (int, float))
-            else None,
-            "pulse_us": float(pulse_us)
-            if isinstance(pulse_us, (int, float))
-            else None,
+            "rate_hz": cls._finite_scalar(rate_hz),
+            "pulse_us": cls._finite_scalar(pulse_us),
             "overrange_count": int(overrange_count),
             "sample_rate_hz": float(lfp_fs),
             "fft_size": int(fft_size),
@@ -926,12 +1041,28 @@ class StreamingProcessor(SignalPrimitivesMixin):
             }
 
         td_val = rec.get("TimeDomainData")
-        td = td_val if td_val is not None else []
+        td = td_val if isinstance(td_val, (list, tuple, np.ndarray)) else []
         total_samples = len(td)
-        fs = float(rec.get("SampleRateInHz") or 250.0)
-        seqs = cls._parse_csv_ints(rec.get("GlobalSequences", ""))
-        psizes = cls._parse_csv_ints(rec.get("GlobalPacketSizes", ""))
-        ticks = cls._parse_csv_ints(rec.get("TicksInMses", ""))
+        fs = cls._safe_sample_rate_hz(rec.get("SampleRateInHz"), default=250.0)
+
+        def _valid_int_vec(raw_vec: list[int]) -> list[int]:
+            return (
+                raw_vec
+                if all(
+                    (v_f := cls._finite_scalar(v)) is not None
+                    and abs(v_f) <= 1e15
+                    for v in raw_vec
+                )
+                else []
+            )
+
+        seqs = _valid_int_vec(
+            cls._parse_csv_ints(rec.get("GlobalSequences", ""))
+        )
+        psizes = _valid_int_vec(
+            cls._parse_csv_ints(rec.get("GlobalPacketSizes", ""))
+        )
+        ticks = _valid_int_vec(cls._parse_csv_ints(rec.get("TicksInMses", "")))
 
         art_status = str(rec.get("ArtifactStatus", "") or "")
         sqc_artifact = "SQC_ARTIFACT_PRESENT" in art_status.upper()
@@ -1167,8 +1298,8 @@ class StreamingProcessor(SignalPrimitivesMixin):
             "has_ticks": has_ticks,
         }
 
-    @staticmethod
-    def audit_brainsense_lfp_record_integrity(rec: dict) -> dict:
+    @classmethod
+    def audit_brainsense_lfp_record_integrity(cls, rec: dict) -> dict:
         """Audit packet completeness and overrange values for a BrainSenseLfp (2
         Hz) record.
         """
@@ -1179,21 +1310,30 @@ class StreamingProcessor(SignalPrimitivesMixin):
                 "missing_packets": 0,
                 "overrange_count": 0,
             }
-        lfp_data = rec.get("LfpData", []) or []
-        fs = float(rec.get("SampleRateInHz") or 2.0)
-        expected_ms = round(1000.0 / fs) if fs > 0 else 500.0
+        raw_lfp = rec.get("LfpData")
+        lfp_data = raw_lfp if isinstance(raw_lfp, (list, tuple)) else []
+        fs = cls._safe_sample_rate_hz(rec.get("SampleRateInHz"), default=2.0)
+        expected_ms = round(1000.0 / fs)
 
-        ticks = [
-            float(entry["TicksInMs"])
-            for entry in lfp_data
-            if isinstance(entry, dict) and entry.get("TicksInMs") is not None
-        ]
+        ticks: list[float] = []
+        for entry in lfp_data:
+            if not isinstance(entry, dict):
+                continue
+            raw_tk = entry.get("TicksInMs")
+            if raw_tk is None or isinstance(raw_tk, (bool, np.bool_)):
+                continue
+            try:
+                tk_f = float(raw_tk)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if np.isfinite(tk_f):
+                ticks.append(tk_f)
         missing_packets = 0
         stim_switch_gaps = 0
         missing_s = 0.0
         for i in range(len(ticks) - 1):
             dt_ms = ticks[i + 1] - ticks[i]
-            if dt_ms > max(1000.0, expected_ms * 2.2):
+            if np.isfinite(dt_ms) and dt_ms > max(1000.0, expected_ms * 2.2):
                 miss_ms = max(0.0, float(dt_ms - expected_ms))
                 if 5000.0 <= dt_ms <= 8500.0:
                     stim_switch_gaps += 1
@@ -1454,7 +1594,20 @@ class StreamingProcessor(SignalPrimitivesMixin):
         }
 
     @staticmethod
+    def _channel_reconstructed_lead_offset_s(ch_obj: dict) -> float:
+        """Return leading in-gap wall offset in seconds for plot alignment."""
+        if not isinstance(ch_obj, dict) or ch_obj.get("ConcatenateGaps"):
+            return 0.0
+        origin_s = float(ch_obj.get("FirstSampleWallSec", 0.0) or 0.0)
+        raw_win_s = ch_obj.get("WallIntervalStartSec")
+        win_s = float(raw_win_s if raw_win_s is not None else origin_s)
+        return max(0.0, origin_s - win_s)
+
+    channel_reconstructed_lead_offset_s = _channel_reconstructed_lead_offset_s
+
+    @classmethod
     def reconstruct_timedomain_with_gaps(
+        cls,
         side_data: dict,
         signal_override: np.ndarray = None,
         fill_mode: str = "nan",
@@ -1480,19 +1633,16 @@ class StreamingProcessor(SignalPrimitivesMixin):
             if isinstance(side_data, dict)
             else []
         )
-        sig = np.asarray(
-            signal_override if signal_override is not None else raw_td,
-            dtype=float,
+        sig = cls.safe_float_signal_array(
+            signal_override if signal_override is not None else raw_td
         )
-        fs = float(
-            (
-                side_data.get("SampleRateInHz")
-                if isinstance(side_data, dict)
-                else 250.0
-            )
-            or 250.0
+        fs = cls.safe_sample_rate_hz(
+            side_data.get("SampleRateInHz")
+            if isinstance(side_data, dict)
+            else None,
+            default=250.0,
         )
-        if sig.size == 0 or fs <= 0:
+        if sig.size == 0:
             return np.array([], dtype=float), sig, []
 
         integrity = (
@@ -1509,8 +1659,9 @@ class StreamingProcessor(SignalPrimitivesMixin):
             all_gaps.append({**g, "type": "packet_drop"})
         all_gaps.sort(key=lambda x: x.get("sample_idx", 0))
 
+        lead_off = cls._channel_reconstructed_lead_offset_s(side_data)
         if not all_gaps:
-            t_sec = np.arange(len(sig), dtype=float) / fs
+            t_sec = lead_off + np.arange(len(sig), dtype=float) / fs
             return t_sec, sig, []
 
         segments = []
@@ -1552,8 +1703,8 @@ class StreamingProcessor(SignalPrimitivesMixin):
                 )
                 gap_windows.append(
                     {
-                        "t_start": round(t_stitch, 3),
-                        "t_end": round(t_stitch, 3),
+                        "t_start": round(lead_off + t_stitch, 3),
+                        "t_end": round(lead_off + t_stitch, 3),
                         "duration_s": 0.0,
                         "missing_ms": 0.0,
                         "missing_s": 0.0,
@@ -1586,8 +1737,8 @@ class StreamingProcessor(SignalPrimitivesMixin):
                 label = f"Dropped Packets ({n_pkts_val} pkt, {miss_s_val:.2f}s)"
             gap_windows.append(
                 {
-                    "t_start": round(t_start, 3),
-                    "t_end": round(t_end, 3),
+                    "t_start": round(lead_off + t_start, 3),
+                    "t_end": round(lead_off + t_end, 3),
                     "duration_s": miss_s_val,
                     "missing_ms": miss_ms,
                     "missing_s": miss_s_val,
@@ -1626,7 +1777,7 @@ class StreamingProcessor(SignalPrimitivesMixin):
             )
 
         recon_sig = np.concatenate(segments) if segments else sig
-        recon_t = (
+        recon_t = lead_off + (
             np.concatenate(t_segments)
             if t_segments
             else (np.arange(len(recon_sig), dtype=float) / fs)
@@ -1661,9 +1812,9 @@ class StreamingProcessor(SignalPrimitivesMixin):
             }
         td = ch_obj.get("TimeDomainData")
         n_total = len(td) if isinstance(td, (list, np.ndarray)) else 0
-        fs = float(ch_obj.get("SampleRateInHz") or 250.0)
-        if fs <= 0:
-            fs = 250.0
+        fs = StreamingProcessor.safe_sample_rate_hz(
+            ch_obj.get("SampleRateInHz"), default=250.0
+        )
         stored_dur_s = n_total / fs
         if n_total == 0:
             return {
@@ -1725,8 +1876,11 @@ class StreamingProcessor(SignalPrimitivesMixin):
                     "raw_time_s": round(raw_t, 3),
                     "wall_start_s": round(w_start, 3),
                     "wall_end_s": round(w_end, 3),
+                    "wall_start_exact_s": w_start,
+                    "wall_end_exact_s": w_end,
                     "missing_ms": miss_ms,
                     "missing_s": round(miss_s, 3),
+                    "missing_exact_s": miss_s,
                     "inter_gap_ms": inter_gap_ms
                     if g_type == "recording_stitch"
                     else miss_ms,
@@ -1763,10 +1917,12 @@ class StreamingProcessor(SignalPrimitivesMixin):
                     "raw_end_s": round(b_m / fs, 3),
                     "wall_start_s": round(w_s, 3),
                     "wall_end_s": round(w_e, 3),
+                    "wall_start_exact_s": w_s,
+                    "wall_end_exact_s": w_e,
                 }
             )
             if idx < len(gaps_out):
-                cum_before_seg += gaps_out[idx]["missing_s"]
+                cum_before_seg += gaps_out[idx]["missing_exact_s"]
 
         longest_seg = (
             max(segments_out, key=lambda s: s["dur_s"])
@@ -1779,6 +1935,7 @@ class StreamingProcessor(SignalPrimitivesMixin):
             "stored_dur_s": round(stored_dur_s, 3),
             "missing_dur_s": round(cum_missing_s, 3),
             "wall_dur_s": round(stored_dur_s + cum_missing_s, 3),
+            "wall_dur_exact_s": stored_dur_s + cum_missing_s,
             "gaps": gaps_out,
             "segments": segments_out,
             "longest_segment": longest_seg,
@@ -1791,7 +1948,9 @@ class StreamingProcessor(SignalPrimitivesMixin):
         """
         n_total = int(seg_info.get("n_total", 0))
         fs = float(seg_info.get("fs", 250.0) or 250.0)
-        wall_dur_s = float(seg_info.get("wall_dur_s", 0.0))
+        wall_dur_s = float(
+            seg_info.get("wall_dur_exact_s", seg_info.get("wall_dur_s", 0.0))
+        )
         if n_total <= 0:
             return 0
         if t_wall <= 0.0:
@@ -1799,11 +1958,15 @@ class StreamingProcessor(SignalPrimitivesMixin):
         if t_wall >= wall_dur_s - 1e-6:
             return n_total
         for g in seg_info.get("gaps", []):
-            if g["wall_start_s"] < t_wall < g["wall_end_s"]:
+            g_ws = float(g.get("wall_start_exact_s", g["wall_start_s"]))
+            g_we = float(g.get("wall_end_exact_s", g["wall_end_s"]))
+            if g_ws < t_wall < g_we:
                 return int(g["sample_idx"])
         for seg in seg_info.get("segments", []):
-            if seg["wall_start_s"] - 1e-6 <= t_wall <= seg["wall_end_s"] + 1e-6:
-                offset = int(round((t_wall - seg["wall_start_s"]) * fs))
+            s_ws = float(seg.get("wall_start_exact_s", seg["wall_start_s"]))
+            s_we = float(seg.get("wall_end_exact_s", seg["wall_end_s"]))
+            if s_ws - 1e-6 <= t_wall <= s_we + 1e-6:
+                offset = int(round((t_wall - s_ws) * fs))
                 return int(
                     min(
                         seg["sample_end"],
@@ -1828,14 +1991,15 @@ class StreamingProcessor(SignalPrimitivesMixin):
         or continuous raw/concatenated sample time `sample_idx / fs` when
         False).
         """
-        fs = float((ch_obj or {}).get("SampleRateInHz") or 250.0)
-        if fs <= 0:
-            fs = 250.0
+        fs = cls.safe_sample_rate_hz(
+            (ch_obj or {}).get("SampleRateInHz"), default=250.0
+        )
         s_val = max(0.0, float(sample_idx))
         if not use_reconstructed_axis or (
             isinstance(ch_obj, dict) and ch_obj.get("ConcatenateGaps")
         ):
             return round(s_val / fs, 4)
+        lead_off = cls._channel_reconstructed_lead_offset_s(ch_obj)
         if seg_info is None:
             seg_info = cls.compute_timedomain_segments_and_gaps(ch_obj)
         segments = (
@@ -1846,16 +2010,20 @@ class StreamingProcessor(SignalPrimitivesMixin):
             b_m = float(seg.get("sample_end", 0))
             if a_m - 1e-6 <= s_val <= b_m + 1e-6:
                 return round(
-                    float(seg.get("wall_start_s", 0.0)) + (s_val - a_m) / fs, 4
+                    lead_off
+                    + float(seg.get("wall_start_s", 0.0))
+                    + (s_val - a_m) / fs,
+                    4,
                 )
         if segments and s_val > float(segments[-1].get("sample_end", 0)):
             last_seg = segments[-1]
             return round(
-                float(last_seg.get("wall_end_s", 0.0))
+                lead_off
+                + float(last_seg.get("wall_end_s", 0.0))
                 + (s_val - float(last_seg.get("sample_end", 0))) / fs,
                 4,
             )
-        return round(s_val / fs, 4)
+        return round(lead_off + s_val / fs, 4)
 
     @classmethod
     def crop_timedomain_interval(
@@ -1904,20 +2072,78 @@ class StreamingProcessor(SignalPrimitivesMixin):
                 td = ch_obj.get("TimeDomainData")
                 if not isinstance(td, (list, np.ndarray)) or len(td) == 0:
                     continue
+                is_concat_prior = bool(ch_obj.get("ConcatenateGaps", False))
+                prior_origin = (
+                    0.0
+                    if is_concat_prior
+                    else float(ch_obj.get("FirstSampleWallSec", 0.0) or 0.0)
+                )
+                lead_offset = cls._channel_reconstructed_lead_offset_s(ch_obj)
+                prior_win_start = prior_origin - lead_offset
                 seg_info = cls.compute_timedomain_segments_and_gaps(ch_obj)
                 fs = seg_info["fs"]
                 n_total = seg_info["n_total"]
-                wall_dur_s = seg_info["wall_dur_s"]
+                wall_dur_s = float(seg_info["wall_dur_exact_s"])
+                seg_list_pre = seg_info.get("segments") or []
 
-                t0_wall = float(start_s) if start_s is not None else 0.0
-                t1_wall = float(end_s) if end_s is not None else wall_dur_s
+                req_t0 = float(start_s) if start_s is not None else 0.0
+                req_t1 = (
+                    float(end_s)
+                    if end_s is not None
+                    else (lead_offset + wall_dur_s)
+                )
+                t0_wall = req_t0 - lead_offset
+                t1_wall = req_t1 - lead_offset
                 s0 = cls._wall_time_to_sample_idx(t0_wall, seg_info)
                 s1 = cls._wall_time_to_sample_idx(t1_wall, seg_info)
                 if s1 <= s0:
-                    s0 = max(0, min(s0, n_total - 1))
-                    s1 = n_total
+                    if t1_wall <= t0_wall:
+                        s0 = max(0, min(s0, n_total))
+                        s1 = s0
+                    else:
+                        has_seg_overlap = any(
+                            [
+                                min(t1_wall, float(seg_m["wall_end_exact_s"]))
+                                - max(
+                                    t0_wall, float(seg_m["wall_start_exact_s"])
+                                )
+                                > 1e-9
+                                for seg_m in seg_list_pre
+                            ]
+                        )
+                        if has_seg_overlap:
+                            s0 = max(0, min(s0, n_total - 1))
+                            s1 = min(n_total, s0 + 1)
+                        else:
+                            s0 = max(0, min(s0, n_total))
+                            s1 = s0
+
+                eff_win_start = float(prior_win_start + max(0.0, req_t0))
+                eff_win_end = float(prior_win_start + max(0.0, req_t0, req_t1))
+                if concatenate_gaps:
+                    ch_obj["FirstSampleWallSec"] = 0.0
+                elif s1 <= s0:
+                    ch_obj["FirstSampleWallSec"] = eff_win_start
+                else:
+                    s0_rel_wall = [
+                        float(seg_m["wall_start_exact_s"])
+                        + float(s0 - int(seg_m["sample_start"])) / fs
+                        for seg_m in seg_list_pre
+                        if int(seg_m["sample_start"])
+                        <= s0
+                        < int(seg_m["sample_end"])
+                    ][0]
+                    ch_obj["FirstSampleWallSec"] = float(
+                        prior_origin + s0_rel_wall
+                    )
 
                 ch_obj["ConcatenateGaps"] = bool(concatenate_gaps)
+                ch_obj["WallIntervalStartSec"] = (
+                    0.0 if concatenate_gaps else eff_win_start
+                )
+                ch_obj["WallIntervalEndSec"] = (
+                    0.0 if concatenate_gaps else eff_win_end
+                )
                 if s0 != 0 or s1 != n_total:
                     td_slice = np.ascontiguousarray(td[s0:s1], dtype=np.float64)
                     td_slice.setflags(write=False)
@@ -1932,8 +2158,6 @@ class StreamingProcessor(SignalPrimitivesMixin):
                         ch_obj["data"] = d_slice
                     ch_obj["IntervalStartSec"] = round(s0 / fs, 3)
                     ch_obj["IntervalEndSec"] = round(s1 / fs, 3)
-                    ch_obj["WallIntervalStartSec"] = round(t0_wall, 3)
-                    ch_obj["WallIntervalEndSec"] = round(t1_wall, 3)
 
                 # Synchronize PairedLfp (2 Hz LFP + mA) sample indices with the
                 # cropped [s0, s1] window
@@ -1946,7 +2170,7 @@ class StreamingProcessor(SignalPrimitivesMixin):
                         if not isinstance(pt, dict):
                             continue
                         p_idx = float(pt.get("sample_idx", 0.0))
-                        if s0 - 1e-3 <= p_idx <= s1 + 1e-3:
+                        if s1 > s0 and s0 - 1e-3 <= p_idx <= s1 + 1e-3:
                             pt_new = dict(pt)
                             pt_new["sample_idx"] = round(
                                 max(0.0, min(float(s1 - s0), p_idx - s0)), 3
@@ -2225,11 +2449,32 @@ class StreamingProcessor(SignalPrimitivesMixin):
 
                     if sel_datetime not in filtered_data:
                         filtered_data[sel_datetime] = {}
+                    rec_id = cls.compute_timedomain_record_id(rec)
+                    base_disp_key = ch_display_key
+                    if base_disp_key in filtered_data[sel_datetime]:
+                        existing_id = filtered_data[sel_datetime][
+                            base_disp_key
+                        ].get("_record_id")
+                        if existing_id != rec_id:
+                            dup_n = 2
+                            while (
+                                f"{base_disp_key} #{dup_n}"
+                                in filtered_data[sel_datetime]
+                                and filtered_data[sel_datetime][
+                                    f"{base_disp_key} #{dup_n}"
+                                ].get("_record_id")
+                                != rec_id
+                            ):
+                                dup_n += 1
+                            ch_display_key = f"{base_disp_key} #{dup_n}"
                     filtered_data[sel_datetime][ch_display_key] = {
+                        "_record_id": rec_id,
                         "TicksInMses": rec.get("TicksInMses"),
                         "GlobalSequences": rec.get("GlobalSequences"),
                         "GlobalPacketSizes": rec.get("GlobalPacketSizes"),
-                        "SampleRateInHz": rec.get("SampleRateInHz"),
+                        "SampleRateInHz": cls.safe_sample_rate_hz(
+                            rec.get("SampleRateInHz"), default=250.0
+                        ),
                         "TimeDomainData": rec.get("TimeDomainData"),
                         "StimHz": stim_hz,
                         "StimMa": stim_ma,
@@ -2240,6 +2485,11 @@ class StreamingProcessor(SignalPrimitivesMixin):
                         "FirstPacketDateTime": rec.get("FirstPacketDateTime"),
                         "SurveyPass": rec.get("Pass"),
                         "PairedLfp": paired_lfp,
+                        "_source_cohort": tuple(
+                            rec.get("_source_session_ids")
+                            or rec.get("_source_files")
+                            or ()
+                        ),
                     }
 
         plot_ready_data = cls.prepare_brainsense_timedomain_plot_data(
@@ -2378,11 +2628,32 @@ class StreamingProcessor(SignalPrimitivesMixin):
 
                     if sel_datetime not in filtered_data:
                         filtered_data[sel_datetime] = {}
+                    rec_id = cls.compute_timedomain_record_id(rec)
+                    base_disp_key = ch_display_key
+                    if base_disp_key in filtered_data[sel_datetime]:
+                        existing_id = filtered_data[sel_datetime][
+                            base_disp_key
+                        ].get("_record_id")
+                        if existing_id != rec_id:
+                            dup_n = 2
+                            while (
+                                f"{base_disp_key} #{dup_n}"
+                                in filtered_data[sel_datetime]
+                                and filtered_data[sel_datetime][
+                                    f"{base_disp_key} #{dup_n}"
+                                ].get("_record_id")
+                                != rec_id
+                            ):
+                                dup_n += 1
+                            ch_display_key = f"{base_disp_key} #{dup_n}"
                     filtered_data[sel_datetime][ch_display_key] = {
+                        "_record_id": rec_id,
                         "TicksInMses": rec.get("TicksInMses"),
                         "GlobalSequences": rec.get("GlobalSequences"),
                         "GlobalPacketSizes": rec.get("GlobalPacketSizes"),
-                        "SampleRateInHz": rec.get("SampleRateInHz"),
+                        "SampleRateInHz": cls.safe_sample_rate_hz(
+                            rec.get("SampleRateInHz"), default=250.0
+                        ),
                         "TimeDomainData": rec.get("TimeDomainData"),
                         "StimHz": stim_hz,
                         "StimMa": stim_ma,
@@ -2553,6 +2824,10 @@ class StreamingProcessor(SignalPrimitivesMixin):
 
                 # Apply bandpass filter only if bandpass_filter is not an empty
                 # dict
+                fs_bp = cls.safe_sample_rate_hz(
+                    side_dict[side].get("SampleRateInHz"), default=0.0
+                )
+                seq_bp = cls.safe_float_signal_array(seq)
                 if (
                     isinstance(bandpass_filter, dict)
                     and bandpass_filter
@@ -2561,28 +2836,27 @@ class StreamingProcessor(SignalPrimitivesMixin):
                     and "filter_order" in bandpass_filter
                     and bandpass_filter["low_freq"]
                     < bandpass_filter["high_freq"]
-                    and side_dict[side].get("SampleRateInHz")
-                    and seq is not None
-                    and len(seq) > 0
+                    and fs_bp > 0.0
+                    and seq_bp.size > 0
                 ):
-                    fs = side_dict[side].get("SampleRateInHz")
+                    fs = fs_bp
                     low = bandpass_filter["low_freq"]
                     high = bandpass_filter["high_freq"]
                     order = bandpass_filter["filter_order"]
 
                     try:
                         bp_seq = np.ascontiguousarray(
-                            cls.bandpass(seq, fs, low, high, order=order),
+                            cls.bandpass(seq_bp, fs, low, high, order=order),
                             dtype=np.float64,
                         )
                         bp_seq.setflags(write=False)
                         seq = bp_seq
-                    except (ValueError, TypeError, RuntimeError):
+                    except (ValueError, TypeError, RuntimeError, OverflowError):
                         # If filtering fails, just use the original sequence
                         pass
 
                 record[side] = {
-                    "SampleRateInHz": side_dict[side].get("SampleRateInHz"),
+                    "SampleRateInHz": fs_bp if fs_bp > 0.0 else None,
                     "TimeDomainData": seq,
                 }
                 # Pass through extra metadata fields (including TicksInMses,
@@ -2611,6 +2885,8 @@ class StreamingProcessor(SignalPrimitivesMixin):
         if m_rec:
             return f"Rec {m_rec.group(1)}{m_rec.group(2)}"
         return txt
+
+    normalize_rec_label = _normalize_rec_label
 
     @classmethod
     def _extract_base_channel_and_rec_label(
@@ -2683,15 +2959,20 @@ class StreamingProcessor(SignalPrimitivesMixin):
             dt_key = rec.get("FirstPacketDateTime")
             if not dt_key:
                 continue
-            fs = float(rec.get("SampleRateInHz") or 250.0)
+            fs = cls._safe_sample_rate_hz(
+                rec.get("SampleRateInHz"), default=250.0
+            )
             ticks = cls._parse_csv_ints(rec.get("TicksInMses"))
             psizes = cls._parse_csv_ints(rec.get("GlobalPacketSizes"))
             td_b = rec.get("TimeDomainData")
-            td_arr = td_b if td_b is not None else []
-            if ticks:
-                t_start_ms = float(ticks[0])
-                last_psize = float(psizes[-1]) if psizes else 250.0
-                t_end_ms = float(ticks[-1]) + (last_psize / fs) * 1000.0
+            td_arr = td_b if isinstance(td_b, (list, tuple, np.ndarray)) else []
+            t0_f = cls._finite_scalar(ticks[0]) if ticks else None
+            t1_f = cls._finite_scalar(ticks[-1]) if ticks else None
+            if t0_f is not None and t1_f is not None:
+                ps_f = cls._finite_scalar(psizes[-1]) if psizes else None
+                last_psize = ps_f if ps_f is not None else 250.0
+                t_start_ms = t0_f
+                t_end_ms = t1_f + (last_psize / fs) * 1000.0
                 prev_b = dt_tick_bounds.get(dt_key)
                 if prev_b is None:
                     dt_tick_bounds[dt_key] = (
@@ -2848,12 +3129,13 @@ class StreamingProcessor(SignalPrimitivesMixin):
             sec_sorted = sorted(sec_list, key=_sort_key)
             if len(sec_sorted) == 1:
                 single_obj = sec_sorted[0]["ch_obj"]
+                single_obj.pop("_source_cohort", None)
                 stitched_record[base_ch] = single_obj
                 continue
 
-            fs = float(sec_sorted[0]["ch_obj"].get("SampleRateInHz") or 250.0)
-            if fs <= 0:
-                fs = 250.0
+            fs = cls.safe_sample_rate_hz(
+                sec_sorted[0]["ch_obj"].get("SampleRateInHz"), default=250.0
+            )
 
             combined_td = []
             combined_ticks_ms = []
@@ -2880,8 +3162,10 @@ class StreamingProcessor(SignalPrimitivesMixin):
 
             for m_idx, sec in enumerate(sec_sorted):
                 c_obj = sec["ch_obj"]
-                sec_raw = c_obj.get("TimeDomainData")
-                sec_td = list(sec_raw) if sec_raw is not None else []
+                sec_arr = cls.safe_float_signal_array(
+                    c_obj.get("TimeDomainData")
+                )
+                sec_td = sec_arr.tolist()
                 n_sec = len(sec_td)
                 if n_sec == 0:
                     continue
@@ -2904,27 +3188,45 @@ class StreamingProcessor(SignalPrimitivesMixin):
                 if m_idx >= 1:
                     prev_sec = sec_sorted[m_idx - 1]
                     prev_obj = prev_sec["ch_obj"]
-                    prev_fs = float(prev_obj.get("SampleRateInHz") or fs)
+                    prev_fs = cls.safe_sample_rate_hz(
+                        prev_obj.get("SampleRateInHz"), default=fs
+                    )
                     prev_ticks = cls._parse_csv_ints(
                         prev_obj.get("TicksInMses")
                     )
                     prev_psizes = cls._parse_csv_ints(
                         prev_obj.get("GlobalPacketSizes")
                     )
+                    prev_t1 = (
+                        cls._finite_scalar(prev_ticks[-1])
+                        if prev_ticks
+                        else None
+                    )
+                    sec_t0 = (
+                        cls._finite_scalar(sec_ticks_ms[0])
+                        if sec_ticks_ms
+                        else None
+                    )
                     if (
-                        prev_ticks
-                        and sec_ticks_ms
-                        and sec_ticks_ms[0] >= prev_ticks[-1]
+                        prev_t1 is not None
+                        and sec_t0 is not None
+                        and sec_t0 >= prev_t1
                     ):
-                        last_psize = (
-                            float(prev_psizes[-1]) if prev_psizes else 250.0
+                        ps_f = (
+                            cls._finite_scalar(prev_psizes[-1])
+                            if prev_psizes
+                            else None
                         )
-                        prev_end_ms = (
-                            float(prev_ticks[-1])
-                            + (last_psize / prev_fs) * 1000.0
-                        )
-                        inter_gap_ms = max(
-                            0.0, float(sec_ticks_ms[0]) - prev_end_ms
+                        last_psize = ps_f if ps_f is not None else 250.0
+                        prev_end_ms = prev_t1 + (last_psize / prev_fs) * 1000.0
+                        raw_gap_ms = sec_t0 - prev_end_ms
+                        inter_gap_ms = (
+                            max(0.0, raw_gap_ms)
+                            if (
+                                np.isfinite(prev_end_ms)
+                                and np.isfinite(raw_gap_ms)
+                            )
+                            else 0.0
                         )
                     else:
                         try:
@@ -3085,6 +3387,20 @@ class StreamingProcessor(SignalPrimitivesMixin):
                 k: (dict(v) if isinstance(v, dict) else v)
                 for k, v in sec_sorted[0]["ch_obj"].items()
             }
+            src_rids = list(
+                dict.fromkeys(
+                    str(r_tok)
+                    for sec_entry in sec_sorted
+                    for r_tok in (
+                        *(sec_entry["ch_obj"].get("_source_record_ids") or []),
+                        sec_entry["ch_obj"].get("_record_id"),
+                    )
+                    if r_tok
+                )
+            )
+            first_obj.pop("_source_cohort", None)
+            if src_rids:
+                first_obj["_source_record_ids"] = src_rids
             comb_arr = np.ascontiguousarray(combined_td, dtype=np.float64)
             comb_arr.setflags(write=False)
             first_obj["TimeDomainData"] = comb_arr
@@ -3195,9 +3511,22 @@ class StreamingProcessor(SignalPrimitivesMixin):
                 out_records.append(rec)
                 continue
 
-            new_rec = copy.deepcopy(rec)
-            # Map base channel name -> channel dict within this record
-            base_map = {}
+            new_rec = {
+                k: copy.deepcopy(v)
+                for k, v in rec.items()
+                if not (isinstance(v, dict) and v.get("VirtualMontage"))
+            }
+            # Partition wide-ring channels into simultaneous recording cohorts
+            # keyed by (prefix, bracket_suffix, src_cohort, occ_idx) so shared
+            # timestamps never overwrite #1 with #2 or mix separate recordings.
+            cohorts_by_side: dict[
+                str,
+                dict[
+                    tuple[str, str, tuple[Any, ...], int],
+                    dict[str, tuple[str, dict[str, Any]]],
+                ],
+            ] = {"Left": {}, "Right": {}}
+            occ_counts: dict[tuple[str, str, tuple[Any, ...], str], int] = {}
             for k, v in new_rec.items():
                 if (
                     k == "key"
@@ -3205,98 +3534,157 @@ class StreamingProcessor(SignalPrimitivesMixin):
                     or "TimeDomainData" not in v
                 ):
                     continue
-                b_ch = str(v.get("BaseChannel") or k.split(" [")[0]).strip()
-                base_map[b_ch] = (k, v)
+                b_ch = re.sub(
+                    r"\s+#\d+$",
+                    "",
+                    str(v.get("BaseChannel") or k.split(" [")[0]).strip(),
+                )
+                if b_ch not in (
+                    "0-3-Left",
+                    "1-3-Left",
+                    "0-2-Left",
+                    "0-3-Right",
+                    "1-3-Right",
+                    "0-2-Right",
+                ):
+                    continue
+                side_k = "Left" if b_ch.endswith("-Left") else "Right"
+                k_pos = k.find(b_ch)
+                prefix = k[:k_pos] if k_pos > 0 else ""
+                raw_tail = k[k_pos + len(b_ch) :] if k_pos >= 0 else ""
+                bracket_suffix = re.sub(r"\s+#\d+$", "", raw_tail)
+                src_cohort = tuple(v.get("_source_cohort") or ())
+                occ_key = (prefix, bracket_suffix, src_cohort, b_ch)
+                occ_idx = occ_counts.get(occ_key, 0)
+                occ_counts[occ_key] = occ_idx + 1
+                cohort_key = (prefix, bracket_suffix, src_cohort, occ_idx)
+                cohorts_by_side[side_k].setdefault(cohort_key, {})[b_ch] = (
+                    k,
+                    v,
+                )
 
             for side in ("Left", "Right"):
                 k_03 = f"0-3-{side}"
                 k_13 = f"1-3-{side}"
                 k_02 = f"0-2-{side}"
-                has_03 = k_03 in base_map
-                has_13 = k_13 in base_map
-                has_02 = k_02 in base_map
-                if not has_03 or (not has_13 and not has_02):
-                    continue
+                for (
+                    prefix,
+                    bracket_suffix,
+                    _,
+                    _,
+                ), base_map in cohorts_by_side[side].items():
+                    has_03 = k_03 in base_map
+                    has_13 = k_13 in base_map
+                    has_02 = k_02 in base_map
+                    if not has_03 or (not has_13 and not has_02):
+                        continue
 
-                orig_k03, obj_03 = base_map[k_03]
-                td03 = obj_03.get("TimeDomainData")
-                arr_03 = np.asarray(
-                    td03 if td03 is not None else [], dtype=float
-                )
-                td13 = (
-                    base_map[k_13][1].get("TimeDomainData") if has_13 else None
-                )
-                arr_13 = (
-                    np.asarray(td13 if td13 is not None else [], dtype=float)
-                    if has_13
-                    else None
-                )
-                td02 = (
-                    base_map[k_02][1].get("TimeDomainData") if has_02 else None
-                )
-                arr_02 = (
-                    np.asarray(td02 if td02 is not None else [], dtype=float)
-                    if has_02
-                    else None
-                )
-
-                lengths = [len(arr_03)]
-                if arr_13 is not None:
-                    lengths.append(len(arr_13))
-                if arr_02 is not None:
-                    lengths.append(len(arr_02))
-                min_n = min(lengths)
-                if min_n <= 0:
-                    continue
-
-                arr_03 = arr_03[:min_n]
-                if arr_13 is not None:
-                    arr_13 = arr_13[:min_n]
-                if arr_02 is not None:
-                    arr_02 = arr_02[:min_n]
-
-                # Kirchhoff linear combinations for adjacent ring pairs
-                virt_defs = []
-                if arr_13 is not None:
-                    virt_defs.append(
-                        (
-                            f"0-1-{side} (Virtual)",
-                            arr_03 - arr_13,
-                            f"(0-3-{side}) - (1-3-{side})",
-                        )
+                    _, obj_03 = base_map[k_03]
+                    arr_03 = StreamingProcessor.safe_float_signal_array(
+                        obj_03.get("TimeDomainData")
                     )
-                if arr_13 is not None and arr_02 is not None:
-                    virt_defs.append(
-                        (
-                            f"1-2-{side} (Virtual)",
-                            arr_02 - arr_03 + arr_13,
-                            f"(0-2-{side}) - (0-3-{side}) + (1-3-{side})",
+                    arr_13 = (
+                        StreamingProcessor.safe_float_signal_array(
+                            base_map[k_13][1].get("TimeDomainData")
                         )
+                        if has_13
+                        else None
                     )
-                if arr_02 is not None:
-                    virt_defs.append(
-                        (
-                            f"2-3-{side} (Virtual)",
-                            arr_03 - arr_02,
-                            f"(0-3-{side}) - (0-2-{side})",
+                    arr_02 = (
+                        StreamingProcessor.safe_float_signal_array(
+                            base_map[k_02][1].get("TimeDomainData")
                         )
+                        if has_02
+                        else None
                     )
 
-                # Preserve any suffix from orig_k03 (e.g. " [Rec 1 @ 14:15:39]")
-                suffix = (
-                    orig_k03[len(k_03) :] if orig_k03.startswith(k_03) else ""
-                )
+                    lengths = [len(arr_03)]
+                    if arr_13 is not None:
+                        lengths.append(len(arr_13))
+                    if arr_02 is not None:
+                        lengths.append(len(arr_02))
+                    min_n = min(lengths)
+                    if min_n <= 0:
+                        continue
 
-                for virt_base, virt_arr, formula_str in virt_defs:
-                    virt_key = f"{virt_base}{suffix}"
-                    virt_obj = copy.deepcopy(obj_03)
-                    virt_obj["TimeDomainData"] = np.round(virt_arr, 6).tolist()
-                    virt_obj["BaseChannel"] = virt_base
-                    virt_obj["VirtualMontage"] = True
-                    virt_obj["VirtualFormula"] = formula_str
-                    if isinstance(virt_obj.get("Integrity"), dict):
-                        virt_obj["Integrity"]["total_samples"] = int(min_n)
-                    new_rec[virt_key] = virt_obj
+                    arr_03 = arr_03[:min_n]
+                    if arr_13 is not None:
+                        arr_13 = arr_13[:min_n]
+                    if arr_02 is not None:
+                        arr_02 = arr_02[:min_n]
+
+                    # Kirchhoff linear combinations for adjacent ring pairs
+                    virt_defs: list[tuple[str, Any, str, tuple[str, ...]]] = []
+                    if arr_13 is not None:
+                        virt_defs.append(
+                            (
+                                f"0-1-{side} (Virtual)",
+                                arr_03 - arr_13,
+                                f"(0-3-{side}) - (1-3-{side})",
+                                (k_03, k_13),
+                            )
+                        )
+                    if arr_13 is not None and arr_02 is not None:
+                        virt_defs.append(
+                            (
+                                f"1-2-{side} (Virtual)",
+                                arr_02 - arr_03 + arr_13,
+                                f"(0-2-{side}) - (0-3-{side}) + (1-3-{side})",
+                                (k_02, k_03, k_13),
+                            )
+                        )
+                    if arr_02 is not None:
+                        virt_defs.append(
+                            (
+                                f"2-3-{side} (Virtual)",
+                                arr_03 - arr_02,
+                                f"(0-3-{side}) - (0-2-{side})",
+                                (k_03, k_02),
+                            )
+                        )
+
+                    for (
+                        virt_base,
+                        virt_arr,
+                        formula_str,
+                        req_src_keys,
+                    ) in virt_defs:
+                        src_v_ids = list(
+                            dict.fromkeys(
+                                str(r_tok)
+                                for k_src in req_src_keys
+                                for r_tok in (
+                                    *(
+                                        base_map[k_src][1].get(
+                                            "_source_record_ids"
+                                        )
+                                        or []
+                                    ),
+                                    base_map[k_src][1].get("_record_id"),
+                                )
+                                if r_tok
+                            )
+                        )
+                        base_virt_key = f"{prefix}{virt_base}{bracket_suffix}"
+                        virt_key = base_virt_key
+                        if virt_key in new_rec:
+                            dup_n = 2
+                            while f"{base_virt_key} #{dup_n}" in new_rec:
+                                dup_n += 1
+                            virt_key = f"{base_virt_key} #{dup_n}"
+                        virt_obj = copy.deepcopy(obj_03)
+                        virt_obj.pop("_record_id", None)
+                        if src_v_ids:
+                            virt_obj["_source_record_ids"] = src_v_ids
+                        virt_obj["TimeDomainData"] = np.round(
+                            virt_arr, 6
+                        ).tolist()
+                        virt_obj["BaseChannel"] = virt_base
+                        virt_obj["VirtualMontage"] = True
+                        virt_obj["VirtualFormula"] = formula_str
+                        if isinstance(virt_obj.get("Integrity"), dict):
+                            virt_obj["Integrity"]["total_samples"] = int(min_n)
+                        new_rec[virt_key] = virt_obj
 
             out_records.append(new_rec)
 
@@ -3341,12 +3729,13 @@ class StreamingProcessor(SignalPrimitivesMixin):
                 if not isinstance(record[side], dict):
                     continue
                 seq = record[side].get("TimeDomainData")
-                fs = record[side].get("SampleRateInHz")
+                fs = cls.safe_sample_rate_hz(
+                    record[side].get("SampleRateInHz"), default=0.0
+                )
                 if (
                     seq is not None
                     and isinstance(seq, (list, np.ndarray))
-                    and fs is not None
-                    and isinstance(fs, (int, float))
+                    and fs > 0.0
                     and len(seq) > 0
                     and low < high
                 ):
@@ -3401,7 +3790,13 @@ class StreamingProcessor(SignalPrimitivesMixin):
                                 )
                                 bp_arr.setflags(write=False)
                                 record[side]["TimeDomainData"] = bp_arr
-                    except (ValueError, TypeError, RuntimeError, KeyError):
+                    except (
+                        ValueError,
+                        TypeError,
+                        RuntimeError,
+                        KeyError,
+                        OverflowError,
+                    ):
                         pass
 
         for (_, fs_val), items in contiguous_batches.items():
@@ -3436,7 +3831,13 @@ class StreamingProcessor(SignalPrimitivesMixin):
                         )
                         bp_arr.setflags(write=False)
                         ch_dict["TimeDomainData"] = bp_arr
-                    except (ValueError, TypeError, RuntimeError, KeyError):
+                    except (
+                        ValueError,
+                        TypeError,
+                        RuntimeError,
+                        KeyError,
+                        OverflowError,
+                    ):
                         pass
         return brainsense_td_data
 
@@ -3500,19 +3901,25 @@ class StreamingProcessor(SignalPrimitivesMixin):
                     s_data = ch_obj.get("TimeDomainData")
                     if s_data is None:
                         s_data = ch_obj.get("data")
-                    raw_ch_fs = ch_obj.get("SampleRateInHz")
-                    fs = float(250.0 if raw_ch_fs is None else raw_ch_fs)
+                    fs = cls.safe_sample_rate_hz(
+                        ch_obj.get("SampleRateInHz"), default=250.0
+                    )
                 elif ch_name in ("data", "TimeDomainData"):
                     s_data = ch_obj
-                    raw_rec_fs = rec_copy.get("SampleRateInHz")
-                    fs = float(250.0 if raw_rec_fs is None else raw_rec_fs)
+                    fs = cls.safe_sample_rate_hz(
+                        rec_copy.get("SampleRateInHz"), default=250.0
+                    )
 
+                raw_arr = (
+                    cls.safe_float_signal_array(s_data)
+                    if isinstance(s_data, (list, np.ndarray))
+                    else np.empty(0, dtype=np.float64)
+                )
+                lo_req = max(1.0, min(fp1, fp2 - 1.0))
                 if (
-                    s_data is not None
-                    and isinstance(s_data, (list, np.ndarray))
-                    and len(s_data) > int(fs * 2.0)
+                    raw_arr.size > max(16, int(np.ceil(fs * 2.0)))
+                    and (fs * 0.45) > lo_req
                 ):
-                    raw_arr = np.array(s_data, dtype=np.float64)
                     sig_fp = cls._signal_cache_fingerprint(raw_arr, fs)
                     pats_cache_key = (
                         sig_fp,
@@ -3726,25 +4133,25 @@ class StreamingProcessor(SignalPrimitivesMixin):
                     s_data = ch_obj.get("TimeDomainData")
                     if s_data is None:
                         s_data = ch_obj.get("data")
-                    fs = float(ch_obj.get("SampleRateInHz", 250.0) or 250.0)
+                    fs = cls.safe_sample_rate_hz(
+                        ch_obj.get("SampleRateInHz"), default=250.0
+                    )
                     plfp = ch_obj.get("PairedLfp")
                     if isinstance(plfp, dict) and plfp.get("rate_hz"):
-                        try:
-                            paired_rate_hz = float(plfp["rate_hz"])
-                        except (ValueError, TypeError):
-                            paired_rate_hz = None
+                        paired_rate_hz = cls._finite_scalar(plfp["rate_hz"])
                 elif ch_name in ("data", "TimeDomainData"):
                     s_data = ch_obj
-                    fs = float(rec_copy.get("SampleRateInHz", 250.0) or 250.0)
+                    fs = cls.safe_sample_rate_hz(
+                        rec_copy.get("SampleRateInHz"), default=250.0
+                    )
 
-                if (
-                    s_data is None
-                    or not isinstance(s_data, (list, np.ndarray))
-                    or len(s_data) < int(fs * 1.0)
-                ):
+                raw_arr = (
+                    cls.safe_float_signal_array(s_data)
+                    if isinstance(s_data, (list, np.ndarray))
+                    else np.empty(0, dtype=np.float64)
+                )
+                if raw_arr.size < max(16, int(np.ceil(fs * 1.0))):
                     continue
-
-                raw_arr = np.asarray(s_data, dtype=np.float64)
                 ch_id = f"{key}|{ch_name}"
                 ch_candidates = list(candidate_rates)
                 if (
@@ -4097,11 +4504,11 @@ class StreamingProcessor(SignalPrimitivesMixin):
         Unified Signal & Spectrum Inspector.
         Returns dict with keys: f, psd, nperseg, nfft, n_segs, win_sec, f_nyq.
         """
-        sig = np.asarray(signal_array, dtype=float)
+        sig = cls.safe_float_signal_array(signal_array)
         sig = sig[np.isfinite(sig)]
-        fs = float(fs or 250.0)
+        fs = cls.safe_sample_rate_hz(fs, default=250.0)
         f_nyq = fs / 2.0
-        if len(sig) < int(fs * 2.0):
+        if len(sig) < max(4, int(np.ceil(fs * 2.0))):
             return None
         cache_key = cls._signal_cache_fingerprint(sig, fs)
         cached = cls._cache_get(cls._INSPECTOR_PSD_CACHE, cache_key)
@@ -4113,7 +4520,7 @@ class StreamingProcessor(SignalPrimitivesMixin):
             win_sec = 4.0
         else:
             win_sec = 2.0
-        nperseg = min(len(sig), int(fs * win_sec))
+        nperseg = max(2, min(len(sig), int(fs * win_sec)))
         nfft = max(nperseg, 2048)
         f_arr, psd_arr = welch(sig, fs=fs, nperseg=nperseg, nfft=nfft)
         n_segs = max(1, int((len(sig) - nperseg) / max(1, nperseg // 2)) + 1)
@@ -4150,11 +4557,18 @@ class StreamingProcessor(SignalPrimitivesMixin):
         Returns dict with keys: f_plot, t_stft, P_raw_db, P_clean_db, vmin,
         vmax.
         """
-        raw_arr = np.asarray(raw_tf, dtype=float)
-        clean_arr = np.asarray(clean_tf, dtype=float)
-        if len(raw_arr) < 128 or len(clean_arr) < 128:
+        raw_arr = cls.safe_float_signal_array(raw_tf)
+        clean_arr = cls.safe_float_signal_array(clean_tf)
+        min_len = min(len(raw_arr), len(clean_arr))
+        if (
+            min_len < 128
+            or not np.all(np.isfinite(raw_arr))
+            or not np.all(np.isfinite(clean_arr))
+        ):
             return None
-        fs = float(fs or 250.0)
+        raw_arr = raw_arr[:min_len]
+        clean_arr = clean_arr[:min_len]
+        fs = cls.safe_sample_rate_hz(fs, default=250.0)
         cache_key = (
             cls._signal_cache_fingerprint(raw_arr, fs),
             cls._signal_cache_fingerprint(clean_arr, fs),
@@ -4164,15 +4578,15 @@ class StreamingProcessor(SignalPrimitivesMixin):
         cached = cls._cache_get(cls._INSPECTOR_STFT_CACHE, cache_key)
         if cached is not None:
             return cached
-        nperseg = min(len(raw_arr), 192)
+        nperseg = min(min_len, 192)
         base_step = max(1, nperseg - min(int(nperseg * 0.92), nperseg - 1))
-        hop = max(base_step, int(np.ceil(len(raw_arr) / 900.0)))
+        hop = max(base_step, int(np.ceil(min_len / 900.0)))
         if hop <= nperseg - 1:
             noverlap = nperseg - hop
             step_decim = 1
         else:
             noverlap = 0
-            step_decim = max(1, int(np.ceil((len(raw_arr) / nperseg) / 900.0)))
+            step_decim = max(1, int(np.ceil((min_len / nperseg) / 900.0)))
         nfft_len = max(512, 1 << int(np.ceil(np.log2(max(nperseg * 4, 512)))))
         f_stft, t_stft, z_raw = stft(
             raw_arr,
@@ -4191,6 +4605,8 @@ class StreamingProcessor(SignalPrimitivesMixin):
             nfft=nfft_len,
         )
         mask_f = (f_stft >= f_min) & (f_stft <= f_max)
+        if not np.any(mask_f):
+            return None
         f_plot = np.round(f_stft[mask_f].astype(np.float32), 3)
         if step_decim > 1 and z_raw.shape[1] > step_decim:
             t_stft = t_stft[::step_decim]
@@ -4198,25 +4614,21 @@ class StreamingProcessor(SignalPrimitivesMixin):
             z_clean = z_clean[:, ::step_decim]
         t_stft = np.round(t_stft.astype(np.float32), 3)
         p_raw_db = np.round(
-            10.0
-            * np.log10(
-                np.maximum(
-                    np.float32(1e-12),
-                    np.abs(z_raw[mask_f, :]).astype(np.float32) ** 2,
-                )
-            ),
+            (
+                20.0 * np.log10(np.maximum(1e-6, np.abs(z_raw[mask_f, :])))
+            ).astype(np.float32),
             2,
         )
         p_clean_db = np.round(
-            10.0
-            * np.log10(
-                np.maximum(
-                    np.float32(1e-12),
-                    np.abs(z_clean[mask_f, :]).astype(np.float32) ** 2,
-                )
-            ),
+            (
+                20.0 * np.log10(np.maximum(1e-6, np.abs(z_clean[mask_f, :])))
+            ).astype(np.float32),
             2,
         )
+        if not (
+            np.all(np.isfinite(p_raw_db)) and np.all(np.isfinite(p_clean_db))
+        ):
+            return None
         vmin = float(np.percentile(p_clean_db, 10.0))
         vmax = float(np.percentile(p_raw_db, 99.5))
         if vmax <= vmin:
@@ -4238,8 +4650,69 @@ class StreamingProcessor(SignalPrimitivesMixin):
         )
         return res
 
-    @staticmethod
+    @classmethod
+    def _resolve_upstream_fooof_peak(
+        cls,
+        td_arr: np.ndarray,
+        fs_use: float,
+        eff_band: tuple[float, float],
+    ) -> dict:
+        """Resolve or reuse cached FOOOF peak on the upstream 250 Hz stream."""
+        tgt_key = (float(eff_band[0]), float(eff_band[1]))
+        sig_fp = cls._signal_cache_fingerprint(td_arr, float(fs_use))
+        lite_key = ("fooof_peak_v1", sig_fp, tgt_key)
+        cached_lite = cls._cache_get(cls._BETA_BURST_CHANNEL_CACHE, lite_key)
+        if isinstance(cached_lite, dict):
+            return dict(cached_lite)
+
+        with cls._CACHE_LOCK:
+            for k_c, v_c in reversed(cls._BETA_BURST_CHANNEL_CACHE.items()):
+                if (
+                    isinstance(k_c, tuple)
+                    and len(k_c) >= 18
+                    and k_c[0] == "burst_v4"
+                    and k_c[1] == sig_fp
+                    and k_c[7] is None
+                    and k_c[16] is None
+                    and k_c[17] == tgt_key
+                    and isinstance(v_c, dict)
+                    and isinstance(v_c.get("beta_peak"), dict)
+                ):
+                    pk_hit = dict(v_c["beta_peak"])
+                    cls._cache_put(
+                        cls._BETA_BURST_CHANNEL_CACHE, lite_key, pk_hit
+                    )
+                    return dict(pk_hit)
+
+        fa_mod = cls._load_fooof_analyzer()
+        sig_f = np.where(np.isfinite(td_arr), td_arr, 0.0)
+        eff_f_lo = min(1.0, max(0.5, tgt_key[0] - 2.0))
+        eff_f_hi = min(0.48 * float(fs_use), max(40.0, tgt_key[1] + 5.0))
+        w_freqs, w_psd = fa_mod.compute_robust_welch_psd(
+            sig_f,
+            fs=float(fs_use),
+            seg_sec=2.0,
+            overlap_frac=0.5,
+            average="median",
+        )
+        fooof_glob = fa_mod.fit_fooof(
+            w_freqs,
+            w_psd,
+            f_range=(eff_f_lo, eff_f_hi),
+            max_n_peaks=3,
+            min_peak_height=0.08,
+            peak_width_limits=(1.5, 12.0),
+            proximity_threshold=2.0,
+        )
+        pk_info = dict(
+            fa_mod.extract_canonical_beta_peak(fooof_glob, beta_range=tgt_key)
+        )
+        cls._cache_put(cls._BETA_BURST_CHANNEL_CACHE, lite_key, pk_info)
+        return dict(pk_info)
+
+    @classmethod
     def compute_streaming_dose_response(
+        cls,
         paired_lfp: dict = None,
         lfp_vec=None,
         ma_vec=None,
@@ -4250,6 +4723,8 @@ class StreamingProcessor(SignalPrimitivesMixin):
         beta_band: tuple = (13.0, 30.0),
         sidx_vec=None,
         target_band: tuple | None = None,
+        td_foi_mode: str = "programmed",
+        td_custom_foi_hz: float | None = None,
     ) -> dict:
         """Compute automated mA dose-response LFP suppression curve and knees.
 
@@ -4261,16 +4736,22 @@ class StreamingProcessor(SignalPrimitivesMixin):
         Feldmann et al., *Eur. J. Neurol.* 2021).
 
         Methodological Notes:
-          - Stationary plateaus are separated from in-flight ramps using the
-            recording's 75th-percentile dwell duration and settled lower-half
-            blocks free of post-switch transients.
+          - Stationary plateaus are isolated via causal hardware averaging-block
+            attribution (`AveragingDurationInMilliSeconds`, typically `3.0 s` in
+            `2 Hz` Sensing Only mode, so holding each step `>= 6.0 s` [`2 × 3`
+            `s`] guarantees at least one uncontaminated hardware block). When
+            clinicians sweep continuously (`< 3.0 s` per step), quasi-static
+            blocks are causally attributed to their window-mean `mA` (`◇`
+            `is_ramp_bin=True`).
+          - All-sample plateau `mean_lfp` (`Mean ± SEM`) and `median_lfp`
+            preserve genuine non-monotonic physiology (`< 0%` enhancement and
+            supra-peak `has_rebound`) while tagging brief holds (`< 4` blocks /
+            `< 12 s`) via `is_brief_hold`.
           - Default ED20 (`>= 20%` drop, `I_min` -> Suggested Upper aDBS LFP
-            Threshold in `LSB / a.u.`) and ED75 (`>= 75%` of peak suppression,
-            `I_max` -> Suggested Lower aDBS LFP Threshold) landmarks estimate
-            response onset and plateau knee alongside bedside motor exams.
-          - On `250 Hz µV` streams (`td_250hz`), 1.0 s sliding RMS windows in
-            FOI `+/- 2.5 Hz` are smoothed via weighted PAVA isotonic regression
-            and a 3-point monotonic `[0.25, 0.50, 0.25]` Gaussian kernel.
+            Threshold in `LSB / a.u.`) and ED75 (`>= 75%` of peak suppression
+            at `mA >= I_min`, `I_max` -> Suggested Lower aDBS LFP Threshold)
+            enforce `I_min < I_max` and `Upper > Lower` via post-onset remaining
+            dynamic-range knees (`Case A`) and pre-cliff bracketing (`Case B`).
 
         Args:
             paired_lfp: Optional aligned `2 Hz` `BrainSenseLfp` dictionary from
@@ -4291,6 +4772,12 @@ class StreamingProcessor(SignalPrimitivesMixin):
                 alignment vector into `td_signal`.
             target_band: Explicit target oscillation band `(low_hz, high_hz)`
                 in `Hz` overriding `beta_band`.
+            td_foi_mode: Frequency-of-interest source for the `250 Hz`
+                time-domain dose-response curve (`"programmed"` default,
+                `"fooof_peak"` reusing the upstream processed stream's FOOOF
+                fit, or `"custom"`).
+            td_custom_foi_hz: Explicit center frequency in `Hz` when
+                `td_foi_mode == "custom"`.
 
         Returns:
             Dictionary with `available`, `steps` (`mA`, settled LFP in `Percept
@@ -4305,11 +4792,13 @@ class StreamingProcessor(SignalPrimitivesMixin):
         threshold_mode_label = "Dual Threshold (256-pt FFT · Δf 0.98 Hz)"
         avg_duration_ms = None
         if isinstance(paired_lfp, dict):
-            sr_in = paired_lfp.get("sample_rate_hz") or paired_lfp.get(
-                "SampleRateInHz"
+            sr_in = cls.safe_sample_rate_hz(
+                paired_lfp.get("sample_rate_hz"), default=0.0
+            ) or cls.safe_sample_rate_hz(
+                paired_lfp.get("SampleRateInHz"), default=0.0
             )
-            if isinstance(sr_in, (int, float)) and float(sr_in) > 0:
-                fs_lfp = float(sr_in)
+            if sr_in > 0.0:
+                fs_lfp = sr_in
             fft_size = int(paired_lfp.get("fft_size") or 256)
             fft_bin_hz = float(
                 paired_lfp.get("fft_bin_hz")
@@ -4457,12 +4946,12 @@ class StreamingProcessor(SignalPrimitivesMixin):
                 "clinical_summary": "No valid finite LFP/mA samples.",
             }
 
-        # Filter out extreme hardware switch-blanking transients (e.g. 25,000
-        # a.u. spike on 800 a.u. baseline)
+        # Filter out extreme hardware switch-blanking overflows (e.g. 25,000
+        # a.u. spike on 800 a.u. baseline) without clipping physiological bursts
         fin_lfp = lfp_arr[valid_mask]
         med_global = float(np.median(fin_lfp)) if len(fin_lfp) > 0 else 0.0
-        if med_global > 0 and float(np.max(fin_lfp)) > 8.0 * med_global:
-            valid_mask = valid_mask & (lfp_arr <= 6.0 * med_global)
+        if med_global > 0 and float(np.max(fin_lfp)) > 15.0 * med_global:
+            valid_mask = valid_mask & (lfp_arr <= 12.0 * med_global)
 
         # Stage 1: 100% Data-Driven Slew-vs-Dwell Segmentation & Dynamic Step
         # Resolution (0.01 mA / 0.05 mA / 0.10 mA)
@@ -4516,12 +5005,12 @@ class StreamingProcessor(SignalPrimitivesMixin):
                     raw_runs.append((run_start, idx_pt, exact_run_ma))
                 run_start = idx_pt
 
-        # Data-driven stationary dwell vs. in-flight ramp transition separation:
-        # Compare each run's length to the recording's own 75th-percentile
-        # stationary dwell length (q75_dwell)
-        multi_dwell_lens = [
-            e_i - s_i for (s_i, e_i, _) in raw_runs if (e_i - s_i) >= 2
-        ]
+        # Causal hardware averaging-bucket attribution (zero heuristic ratios):
+        # In Percept BrainSenseLfp, each non-overlapping hardware block of size
+        # hw_block_samples (AveragingDurationInMilliSeconds, typically 3000 ms =
+        # 6 samples at 2 Hz) integrates power over the preceding window of
+        # length hw_block_samples. Holding an amplitude >= 2 * AveragingDuration
+        # (>= 6.0 s at 3.0 s blocks) guarantees >= 1 uncontaminated block.
         hw_block_samples = max(
             2,
             int(
@@ -4535,86 +5024,156 @@ class StreamingProcessor(SignalPrimitivesMixin):
                 )
             ),
         )
-        if len(multi_dwell_lens) >= 2:
-            q75_dwell = float(np.percentile(multi_dwell_lens, 75))
-            # Monotonic intermediate steps shorter than 28% of the recording's
-            # typical plateau (capped by 1.5x hw_block)
-            # are in-flight ramp transitions; rapid clinician stepping has
-            # smaller q75_dwell so rapid steps are kept!
-            slew_dwell_cut = max(
-                2,
-                min(
-                    int(round(0.28 * q75_dwell)),
-                    int(round(1.5 * hw_block_samples)),
-                ),
+        ramp_step_tol = min(0.30, max(0.05, 0.22 * ma_total_span))
+        ramp_bin_w = 0.05 if ma_total_span < 0.40 else 0.25
+        causal_run_blocks: dict[tuple[int, int], list[float]] = {}
+        causal_ramp_blocks: list[tuple[int, int, float, float]] = []
+        causal_all_blocks: list[
+            tuple[int, int, float, float, tuple[int, int] | None]
+        ] = []
+        if (
+            isinstance(avg_duration_ms, (int, float))
+            and float(avg_duration_ms) > 0
+        ):
+            run_bounds = [(s_i, e_i) for (s_i, e_i, _) in raw_runs]
+            b0 = 0
+            for idx_b in range(1, n_pts + 1):
+                if (
+                    idx_b == n_pts
+                    or not np.isfinite(lfp_arr[idx_b])
+                    or not np.isfinite(lfp_arr[b0])
+                    or abs(float(lfp_arr[idx_b]) - float(lfp_arr[b0])) > 1e-5
+                ):
+                    if np.isfinite(lfp_arr[b0]):
+                        val_b = float(lfp_arr[b0])
+                        k_sub = max(
+                            1, int(round((idx_b - b0) / hw_block_samples))
+                        )
+                        for sub in range(k_sub):
+                            sb0 = b0 + sub * hw_block_samples
+                            if sb0 == 0:
+                                w0, w1 = 0, min(n_pts, hw_block_samples)
+                            elif sb0 >= hw_block_samples:
+                                w0, w1 = sb0 - hw_block_samples, sb0
+                            else:
+                                continue
+                            if bool(valid_mask[sb0]):
+                                w_ma = ma_arr[w0:w1]
+                                matched_run: tuple[int, int] | None = None
+                                for s_i, e_i in run_bounds:
+                                    if s_i <= w0 and w1 <= e_i:
+                                        causal_run_blocks.setdefault(
+                                            (s_i, e_i), []
+                                        ).append(val_b)
+                                        matched_run = (s_i, e_i)
+                                        break
+                                if np.all(np.isfinite(w_ma)):
+                                    m_bar_b = float(np.mean(w_ma))
+                                    causal_all_blocks.append(
+                                        (w0, w1, m_bar_b, val_b, matched_run)
+                                    )
+                                    if (
+                                        matched_run is None
+                                        and float(np.max(np.abs(np.diff(w_ma))))
+                                        <= ramp_step_tol
+                                    ):
+                                        causal_ramp_blocks.append(
+                                            (w0, w1, m_bar_b, val_b)
+                                        )
+                    b0 = idx_b
+            stationary_runs = [
+                (s_i, e_i, m_ex)
+                for (s_i, e_i, m_ex) in raw_runs
+                if (s_i, e_i) in causal_run_blocks
+            ]
+            ramp_lvls = (
+                {
+                    round(round(it[2] / ramp_bin_w) * ramp_bin_w, 2)
+                    for it in causal_ramp_blocks
+                }
+                if len(causal_ramp_blocks) >= 2
+                else set()
             )
-            glitch_dwell_cut = max(
-                2, min(int(round(0.20 * q75_dwell)), hw_block_samples)
-            )
-            stationary_runs = []
-            n_rr = len(raw_runs)
-            for idx_r, (s_i, e_i, m_ex) in enumerate(raw_runs):
-                r_len = e_i - s_i
-                if r_len < 2:
-                    continue
-                is_monotonic_mid = False
-                if 0 < idx_r < n_rr - 1:
-                    m_prev = raw_runs[idx_r - 1][2]
-                    m_next = raw_runs[idx_r + 1][2]
-                    if (m_prev < m_ex < m_next) or (m_prev > m_ex > m_next):
-                        is_monotonic_mid = True
-                if is_monotonic_mid and r_len < slew_dwell_cut:
-                    continue
-                if r_len < glitch_dwell_cut:
-                    continue
-                stationary_runs.append((s_i, e_i, m_ex))
+            if (
+                len({m_ex for (_, _, m_ex) in stationary_runs}) < 2
+                and len(ramp_lvls) < 2
+            ):
+                causal_run_blocks.clear()
+                causal_ramp_blocks.clear()
+                causal_all_blocks.clear()
+
+        if not causal_run_blocks and len(causal_ramp_blocks) < 2:
+            stationary_runs = [
+                (s_i, e_i, m_ex)
+                for (s_i, e_i, m_ex) in raw_runs
+                if (e_i - s_i) >= hw_block_samples
+            ]
             if len({m_ex for (_, _, m_ex) in stationary_runs}) < 2:
                 stationary_runs = [
                     (s_i, e_i, m_ex)
                     for (s_i, e_i, m_ex) in raw_runs
                     if (e_i - s_i) >= 2
                 ]
-        else:
-            stationary_runs = [
-                (s_i, e_i, m_ex)
-                for (s_i, e_i, m_ex) in raw_runs
-                if (e_i - s_i) >= 2
-            ]
 
-        # Continuous slow-ramp fallback: if mA changes on almost every sample (<
-        # 2 multi-sample dwells),
-        # bin continuous trajectory adaptively at 0.05 mA (or 0.01 mA for fine
-        # spans)
-        if len({m_ex for (_, _, m_ex) in stationary_runs}) < 2:
-            bin_step = 0.01 if ma_total_span < 0.25 else 0.05
-            binned_runs = []
-            b_start = 0
-            b_cur = (
-                round(round(float(ma_arr[0]) / bin_step) * bin_step, 2)
-                if np.isfinite(ma_arr[0])
-                else np.nan
-            )
-            for idx_pt in range(1, n_pts + 1):
-                b_i = (
-                    round(round(float(ma_arr[idx_pt]) / bin_step) * bin_step, 2)
-                    if (idx_pt < n_pts and np.isfinite(ma_arr[idx_pt]))
+            if len({m_ex for (_, _, m_ex) in stationary_runs}) < 2:
+                bin_step = 0.01 if ma_total_span < 0.25 else 0.05
+                binned_runs = []
+                b_start = 0
+                b_cur = (
+                    round(round(float(ma_arr[0]) / bin_step) * bin_step, 2)
+                    if np.isfinite(ma_arr[0])
                     else np.nan
                 )
-                if idx_pt == n_pts or b_i != b_cur:
-                    if np.isfinite(b_cur) and (idx_pt - b_start) >= 2:
-                        seg_m = ma_arr[b_start:idx_pt]
-                        seg_m = seg_m[np.isfinite(seg_m)]
-                        ex_m = (
-                            round(float(np.median(seg_m)), 2)
-                            if len(seg_m) > 0
-                            else b_cur
+                for idx_pt in range(1, n_pts + 1):
+                    b_i = (
+                        round(
+                            round(float(ma_arr[idx_pt]) / bin_step) * bin_step,
+                            2,
                         )
-                        binned_runs.append((b_start, idx_pt, ex_m))
-                    b_start = idx_pt
-                    b_cur = b_i
-            stationary_runs = binned_runs
+                        if (idx_pt < n_pts and np.isfinite(ma_arr[idx_pt]))
+                        else np.nan
+                    )
+                    if idx_pt == n_pts or b_i != b_cur:
+                        if np.isfinite(b_cur) and (idx_pt - b_start) >= 2:
+                            seg_m = ma_arr[b_start:idx_pt]
+                            seg_m = seg_m[np.isfinite(seg_m)]
+                            ex_m = (
+                                round(float(np.median(seg_m)), 2)
+                                if len(seg_m) > 0
+                                else b_cur
+                            )
+                            binned_runs.append((b_start, idx_pt, ex_m))
+                        b_start = idx_pt
+                        b_cur = b_i
+                stationary_runs = binned_runs
 
-        if not stationary_runs:
+            if len({m_ex for (_, _, m_ex) in stationary_runs}) < 2:
+                stateless_ramp = []
+                for idx_q in range(n_pts):
+                    if not valid_mask[idx_q]:
+                        continue
+                    nb_steps = []
+                    if idx_q > 0 and np.isfinite(ma_arr[idx_q - 1]):
+                        nb_steps.append(
+                            abs(float(ma_arr[idx_q]) - float(ma_arr[idx_q - 1]))
+                        )
+                    if idx_q + 1 < n_pts and np.isfinite(ma_arr[idx_q + 1]):
+                        nb_steps.append(
+                            abs(float(ma_arr[idx_q + 1]) - float(ma_arr[idx_q]))
+                        )
+                    if nb_steps and max(nb_steps) <= ramp_step_tol:
+                        stateless_ramp.append(
+                            (
+                                idx_q,
+                                idx_q + 1,
+                                float(ma_arr[idx_q]),
+                                float(lfp_arr[idx_q]),
+                            )
+                        )
+                if len(stateless_ramp) >= 4:
+                    causal_ramp_blocks = stateless_ramp
+
+        if not stationary_runs and len(causal_ramp_blocks) < 2:
             return {
                 "has_titration": False,
                 "steps": [],
@@ -4674,7 +5233,11 @@ class StreamingProcessor(SignalPrimitivesMixin):
             (s_i, e_i, cluster_exact_ma[lvl_to_cluster[m_ex]])
             for (s_i, e_i, m_ex) in stationary_runs
         ]
-        min_held_ma = min(m_v for (_, _, m_v) in held_runs)
+        min_held_ma = (
+            min(m_v for (_, _, m_v) in held_runs)
+            if held_runs
+            else min(it[2] for it in causal_ramp_blocks)
+        )
 
         # Data-driven post-ramp baseline equilibrium check (zero blind
         # assumptions):
@@ -4721,7 +5284,11 @@ class StreamingProcessor(SignalPrimitivesMixin):
 
         # Classify clinician titration trajectory (Step-Up vs Step-Down vs
         # Multi-Pass)
-        run_ma_seq = [m_v for (_, _, m_v) in held_runs]
+        run_ma_seq = (
+            [m_v for (_, _, m_v) in held_runs]
+            if len(held_runs) >= 2
+            else [round(it[2], 2) for it in causal_ramp_blocks]
+        )
         run_diffs = [
             run_ma_seq[i + 1] - run_ma_seq[i]
             for i in range(len(run_ma_seq) - 1)
@@ -4734,78 +5301,168 @@ class StreamingProcessor(SignalPrimitivesMixin):
         else:
             titration_direction = "multi_pass"
 
-        # Stage 2: Hardware Hold-Block Deduplication & Step-Switch Transient
-        # De-Jumping
-        # Medtronic Percept BrainSenseLfp updates LFP power on a fixed averaging
-        # window (AveragingDurationInMilliSeconds,
-        # typically 3000 ms = 6 identical 2 Hz samples per block). Stepping mA
-        # creates a voltage transient in the first
-        # averaging block after the switch. We collapse consecutive identical
-        # samples into independent hardware blocks,
-        # drop step-edge jump blocks, and extract the settled steady-state floor
-        # of each plateau.
-        def _extract_settled_blocks(
-            seg_vals: np.ndarray, is_baseline_step: bool
-        ) -> np.ndarray:
+        # Stage 2: All-Sample Hardware Block Aggregation & Dwell Confidence
+        # Collapses repeated 2 Hz hardware hold samples into independent
+        # non-overlapping blocks without censoring intra-step surges; variance
+        # appears directly in SEM error bars, brief holds (< 4 blocks) are
+        # flagged via is_brief_hold, and sub-block continuous sweeps via
+        # is_ramp_bin.
+        def _dedup_hold_blocks(seg_vals: np.ndarray) -> np.ndarray:
             blocks = []
             cur_v = float(seg_vals[0])
-            cur_n = 1
             for v in seg_vals[1:]:
                 fv = float(v)
-                if abs(fv - cur_v) <= 1e-5:
-                    cur_n += 1
-                else:
-                    blocks.append((cur_v, cur_n))
+                if abs(fv - cur_v) > 1e-5:
+                    blocks.append(cur_v)
                     cur_v = fv
-                    cur_n = 1
-            blocks.append((cur_v, cur_n))
-            # If the input is synthetic (almost every sample is distinct rather
-            # than 6-sample hardware hold blocks),
-            # trim ±1s ramp edges directly without aggressive block-floor
-            # sub-selection
-            mean_block_len = float(len(seg_vals)) / max(1, len(blocks))
-            if mean_block_len < 1.8:
-                if len(seg_vals) >= 6:
-                    return seg_vals[2:-1]
-                elif len(seg_vals) >= 4:
-                    return seg_vals[1:]
+            blocks.append(cur_v)
+            if float(len(seg_vals)) / max(1, len(blocks)) < 1.8:
                 return seg_vals
-            b_vals = [b[0] for b in blocks]
-            if len(b_vals) <= 2:
-                return np.asarray(b_vals, dtype=float)
-            if is_baseline_step:
-                arr_b = np.asarray(b_vals, dtype=float)
-                q25, q50, q75 = np.percentile(arr_b, [25, 50, 75])
-                iqr = max(q75 - q25, 1.0)
-                clean_b = arr_b[
-                    (arr_b >= q25 - 1.5 * iqr) & (arr_b <= q50 + 1.2 * iqr)
-                ]
-                return clean_b if len(clean_b) >= 2 else arr_b
-            # Drop carry-over block at index 0 (still holding previous step's
-            # LFP accumulator)
-            core_b = (
-                b_vals[1:]
-                if (blocks[0][1] < 5 or len(b_vals) >= 4)
-                else b_vals[:]
+            return np.asarray(blocks, dtype=float)
+
+        def _pick_sustained_ed20(
+            step_seq: list[dict[str, Any]], count_key: str, min_cum: int
+        ) -> dict[str, Any] | None:
+            cands = [s for s in step_seq[1:] if s["suppression_pct"] >= 20.0]
+            if not cands:
+                return None
+            n_st = len(step_seq)
+            for idx_s in range(1, n_st):
+                st_cur = step_seq[idx_s]
+                if st_cur["suppression_pct"] < 20.0:
+                    continue
+                if not st_cur.get("is_brief_hold", False):
+                    return st_cur
+                j_s = idx_s
+                cum_n = 0
+                while j_s < n_st and step_seq[j_s]["suppression_pct"] >= 20.0:
+                    cum_n += int(step_seq[j_s].get(count_key, 1))
+                    j_s += 1
+                if cum_n >= min_cum or j_s == n_st:
+                    return st_cur
+            return cands[0]
+
+        def _resolve_imin_imax_window(
+            step_seq: list[dict[str, Any]], count_key: str, min_cum: int
+        ) -> dict[str, Any]:
+            non_ramp = [s for s in step_seq if not s.get("is_ramp_bin", False)]
+            eval_seq = non_ramp if len(non_ramp) >= 3 else step_seq
+            base_v = float(eval_seq[0]["mean_lfp"])
+            base_m = float(eval_seq[0]["ma_level"])
+            pk_st = max(eval_seq, key=lambda s: s["suppression_pct"])
+            mx_sp = max(0.0, float(pk_st["suppression_pct"]))
+            pk_m = float(pk_st["ma_level"])
+            imin_st = _pick_sustained_ed20(eval_seq, count_key, min_cum)
+            m_floor = (
+                float(imin_st["ma_level"]) if imin_st is not None else base_m
             )
-            # Drop leading post-switch transient jump block(s)
-            while len(core_b) >= 3 and core_b[0] > 1.10 * float(
-                np.median(core_b[1:])
+            p_cut = max(25.0, 0.75 * mx_sp)
+            p_cands = [
+                s
+                for s in eval_seq[1:]
+                if s["suppression_pct"] >= p_cut
+                and m_floor - 1e-6 <= s["ma_level"] <= pk_m + 1e-6
+            ]
+            imax_st = (
+                p_cands[0] if p_cands else (pk_st if mx_sp > 10.0 else None)
+            )
+            c_mode = None
+            imin_m_out = (
+                float(imin_st["ma_level"]) if imin_st is not None else None
+            )
+            imax_m_out = (
+                float(imax_st["ma_level"]) if imax_st is not None else None
+            )
+            imin_sp_out = (
+                float(imin_st["suppression_pct"])
+                if imin_st is not None
+                else None
+            )
+            imax_sp_out = (
+                float(imax_st["suppression_pct"])
+                if imax_st is not None
+                else None
+            )
+            sug_up = (
+                float(imin_st["mean_lfp"])
+                if imin_st is not None
+                else float(0.80 * base_v)
+            )
+            sug_lo = (
+                float(imax_st["mean_lfp"])
+                if imax_st is not None
+                else float(0.50 * base_v)
+            )
+            if (
+                imin_st is not None
+                and imax_st is not None
+                and abs(float(imax_st["ma_level"]) - float(imin_st["ma_level"]))
+                < 1e-6
             ):
-                core_b = core_b[1:]
-            # Drop trailing pre-switch transient jump block
-            if len(core_b) >= 3 and core_b[-1] > 1.12 * float(
-                np.median(core_b[:-1])
-            ):
-                core_b = core_b[:-1]
-            arr_b = np.asarray(core_b, dtype=float)
-            # Extract settled lower-half blocks (steady-state floor free of
-            # intra-step phasic burst jumps)
-            if len(arr_b) >= 3:
-                s_sorted = np.sort(arr_b)
-                k_keep = max(2, int(np.ceil(len(s_sorted) * 0.55)))
-                arr_b = s_sorted[:k_keep]
-            return arr_b
+                k_idx = eval_seq.index(imin_st)
+                higher = [
+                    s
+                    for s in eval_seq[k_idx + 1 :]
+                    if s["ma_level"] <= pk_m + 1e-6
+                    and float(s["mean_lfp"]) < float(imin_st["mean_lfp"]) - 1e-9
+                ]
+                if higher:
+                    rem_d = float(imin_st["mean_lfp"]) - float(
+                        pk_st["mean_lfp"]
+                    )
+                    tgt_v = float(imin_st["mean_lfp"]) - 0.50 * rem_d
+                    knee_hi = [
+                        s
+                        for s in higher
+                        if float(s["mean_lfp"]) <= tgt_v + 1e-9
+                    ]
+                    imax_st = knee_hi[0]
+                    imax_m_out = float(imax_st["ma_level"])
+                    imax_sp_out = float(imax_st["suppression_pct"])
+                    sug_lo = float(imax_st["mean_lfp"])
+                    c_mode = "post_onset_knee"
+                elif k_idx >= 2:
+                    pre_st = eval_seq[k_idx - 1]
+                    imin_st = pre_st
+                    imin_m_out = float(pre_st["ma_level"])
+                    imin_sp_out = float(pre_st["suppression_pct"])
+                    c_mode = "terminal_cliff_bracket"
+                    sug_up = max(
+                        min(float(pre_st["mean_lfp"]), float(0.80 * base_v)),
+                        sug_lo + max(1e-6, 0.05 * base_v),
+                    )
+                elif mx_sp >= 35.0:
+                    imin_m_out = round(
+                        base_m + (20.0 / mx_sp) * (pk_m - base_m), 2
+                    )
+                    imin_sp_out = 20.0
+                    sug_up = max(
+                        float(0.80 * base_v),
+                        sug_lo + max(1e-6, 0.05 * base_v),
+                    )
+                    c_mode = "interpolated_ed20"
+                else:
+                    sug_up = max(
+                        float(0.85 * base_v),
+                        sug_lo + max(1e-6, 0.05 * base_v),
+                    )
+                    c_mode = "mild_single_step"
+            elif sug_up <= sug_lo and base_v > 0:
+                sug_up = min(float(0.95 * base_v), sug_lo + 0.10 * base_v)
+            return {
+                "peak_step": pk_st,
+                "max_supp": mx_sp,
+                "peak_ma": pk_m,
+                "i_min_step": imin_st,
+                "i_max_step": imax_st,
+                "i_min_ma": imin_m_out,
+                "i_max_ma": imax_m_out,
+                "i_min_supp": imin_sp_out,
+                "i_max_supp": imax_sp_out,
+                "sugg_upper": sug_up,
+                "sugg_lower": sug_lo,
+                "cliff_mode": c_mode,
+            }
 
         level_blocks: dict = {}
         level_raw_counts: dict = {}
@@ -4815,17 +5472,52 @@ class StreamingProcessor(SignalPrimitivesMixin):
             ]
             if len(seg_indices) < 2:
                 continue
-            seg_v = lfp_arr[seg_indices]
-            settled_b = _extract_settled_blocks(
-                seg_v, is_baseline_step=abs(m_v - min_held_ma) <= 0.05
-            )
-            level_blocks.setdefault(m_v, []).extend(settled_b.tolist())
+            c_blks = causal_run_blocks.get((s_i, e_i))
+            if c_blks:
+                level_blocks.setdefault(m_v, []).extend(c_blks)
+            else:
+                seg_v = lfp_arr[seg_indices]
+                level_blocks.setdefault(m_v, []).extend(
+                    _dedup_hold_blocks(seg_v).tolist()
+                )
             level_raw_counts[m_v] = level_raw_counts.get(m_v, 0) + len(
                 seg_indices
             )
 
+        plat_levels = sorted(level_blocks.keys())
+        min_ramp_blocks = 2 if len(plat_levels) >= 3 else 1
+        eligible_ramp_items = [
+            it
+            for it in causal_ramp_blocks
+            if all(
+                min(
+                    abs(it[2] - p_lv),
+                    abs(
+                        round(round(it[2] / ramp_bin_w) * ramp_bin_w, 2) - p_lv
+                    ),
+                )
+                > 0.49 * ramp_bin_w
+                for p_lv in plat_levels
+            )
+        ]
+
+        ramp_bin_vals: dict[float, list[float]] = {}
+        ramp_bin_mas: dict[float, list[float]] = {}
+        ramp_bin_spans: dict[float, list[tuple[int, int]]] = {}
+        ramp_bin_keys: dict[float, list[tuple[int, int]]] = {}
+        for w0_r, w1_r, m_bar, v_r in eligible_ramp_items:
+            b_ma = round(round(m_bar / ramp_bin_w) * ramp_bin_w, 2)
+            ramp_bin_vals.setdefault(b_ma, []).append(v_r)
+            ramp_bin_mas.setdefault(b_ma, []).append(float(m_bar))
+            ramp_bin_keys.setdefault(b_ma, []).append((w0_r, w1_r))
+            spans_b = ramp_bin_spans.setdefault(b_ma, [])
+            if spans_b and w0_r <= spans_b[-1][1]:
+                spans_b[-1] = (spans_b[-1][0], max(spans_b[-1][1], w1_r))
+            else:
+                spans_b.append((w0_r, w1_r))
+
         steps = []
-        for ma_val in sorted(level_blocks.keys()):
+        for ma_val in plat_levels:
             b_list = np.asarray(level_blocks[ma_val], dtype=float)
             raw_cnt = int(level_raw_counts.get(ma_val, len(b_list)))
             mean_v = float(np.mean(b_list))
@@ -4840,6 +5532,8 @@ class StreamingProcessor(SignalPrimitivesMixin):
                     "ma_level": round(ma_val, 2),
                     "n_samples": raw_cnt,
                     "n_blocks": len(b_list),
+                    "is_brief_hold": bool(len(b_list) < 4),
+                    "is_ramp_bin": False,
                     "duration_sec": round(dur_s, 1),
                     "settled_lfp": mean_v,
                     "mean_lfp": mean_v,
@@ -4849,6 +5543,56 @@ class StreamingProcessor(SignalPrimitivesMixin):
                 }
             )
 
+        ramp_td_runs: list[tuple[int, int, float]] = []
+        kept_ramp_keys: set[tuple[int, int]] = set()
+        for b_ma in sorted(ramp_bin_vals.keys()):
+            r_list = np.asarray(ramp_bin_vals[b_ma], dtype=float)
+            m_list = ramp_bin_mas[b_ma]
+            sp_list = ramp_bin_spans[b_ma]
+            raw_cnt_r = sum(e_r - s_r for (s_r, e_r) in sp_list)
+            if raw_cnt_r < 2 or len(r_list) < min_ramp_blocks:
+                continue
+            for s_r, e_r in sp_list:
+                ramp_td_runs.append((s_r, e_r, b_ma))
+            kept_ramp_keys.update(ramp_bin_keys[b_ma])
+            mean_r = float(np.mean(r_list))
+            med_r = float(np.median(r_list))
+            sd_r = float(np.std(r_list, ddof=1)) if len(r_list) > 1 else 0.0
+            sem_r = (
+                float(sd_r / np.sqrt(len(r_list))) if len(r_list) > 1 else 0.0
+            )
+            steps.append(
+                {
+                    "ma_level": b_ma,
+                    "n_samples": int(raw_cnt_r),
+                    "n_blocks": len(r_list),
+                    "is_brief_hold": True,
+                    "is_ramp_bin": True,
+                    "ramp_ma_min": round(float(min(m_list)), 2),
+                    "ramp_ma_max": round(float(max(m_list)), 2),
+                    "duration_sec": round(float(raw_cnt_r * dt_med), 1),
+                    "settled_lfp": mean_r,
+                    "mean_lfp": mean_r,
+                    "median_lfp": med_r,
+                    "sd_lfp": sd_r,
+                    "sem_lfp": sem_r,
+                }
+            )
+
+        held_run_keys = {(s_i, e_i) for (s_i, e_i, _) in held_runs}
+        context_blocks = [
+            {
+                "ma": round(m_b, 2),
+                "lfp": v_b,
+                "t_sec": round(float(t_arr[w0_b]), 1),
+                "included": bool(
+                    (m_run in held_run_keys) or ((w0_b, w1_b) in kept_ramp_keys)
+                ),
+            }
+            for (w0_b, w1_b, m_b, v_b, m_run) in causal_all_blocks
+        ]
+
+        steps = sorted(steps, key=lambda s: s["ma_level"])
         if len(steps) < 2 or (
             steps[-1]["ma_level"] - steps[0]["ma_level"]
         ) < max(0.01, merge_tol):
@@ -4861,109 +5605,42 @@ class StreamingProcessor(SignalPrimitivesMixin):
                 ),
             }
 
-        # Stage 3: Weighted Pool-Adjacent-Violators Algorithm (PAVA Isotonic
-        # Regression)
-        # Computes the maximum-likelihood monotonically non-increasing
-        # dose-response envelope across mA steps
-        # so transient phasic beta bursts on individual 15s steps do not cause
-        # the suppression curve to zig-zag.
-        steps = sorted(steps, key=lambda s: s["ma_level"])
-        n_st = len(steps)
-        pools: list[tuple[float, float, list[int]]] = [
-            (
-                float(steps[i]["settled_lfp"]),
-                float(max(1, steps[i].get("n_blocks", 1))),
-                [i],
-            )
-            for i in range(n_st)
-        ]
-        p_idx = 0
-        while p_idx < len(pools) - 1:
-            if pools[p_idx][0] < pools[p_idx + 1][0]:
-                w_tot = pools[p_idx][1] + pools[p_idx + 1][1]
-                v_avg = (
-                    pools[p_idx][0] * pools[p_idx][1]
-                    + pools[p_idx + 1][0] * pools[p_idx + 1][1]
-                ) / w_tot
-                merged_idxs = pools[p_idx][2] + pools[p_idx + 1][2]
-                pools[p_idx : p_idx + 2] = [(v_avg, w_tot, merged_idxs)]
-                if p_idx > 0:
-                    p_idx -= 1
-            else:
-                p_idx += 1
-        for v_avg, _, idxs in pools:
-            for i_s in idxs:
-                steps[i_s]["pava_lfp"] = float(v_avg)
-
-        # Monotonic 3-Point Gaussian Kernel Smoothing ([0.25, 0.50, 0.25] on
-        # interior steps):
-        # Smooths flat PAVA pool corners while mathematically preserving strict
-        # monotonicity.
-        pava_vals = [float(s["pava_lfp"]) for s in steps]
-        for i_s in range(n_st):
-            if 0 < i_s < n_st - 1:
-                steps[i_s]["iso_lfp"] = float(
-                    0.25 * pava_vals[i_s - 1]
-                    + 0.50 * pava_vals[i_s]
-                    + 0.25 * pava_vals[i_s + 1]
-                )
-            else:
-                steps[i_s]["iso_lfp"] = float(pava_vals[i_s])
-
+        # Stage 3: Unbiased Empirical Step Dose-Response & Landmarks
+        # Preserves true non-monotonic physiology (sub-threshold enhancement
+        # < 0% suppression and supra-peak high-amplitude rebounds) without
+        # isotonic regression or lower-tail floor censoring.
         base_ma = float(steps[0]["ma_level"])
-        base_lfp = float(steps[0]["iso_lfp"])
-        raw_base_lfp = float(steps[0]["settled_lfp"])
+        base_lfp = float(steps[0]["mean_lfp"])
         for s in steps:
-            if raw_base_lfp > 1e-9:
-                s["settled_suppression_pct"] = float(
-                    100.0 * (raw_base_lfp - s["settled_lfp"]) / raw_base_lfp
-                )
-            else:
-                s["settled_suppression_pct"] = 0.0
             if base_lfp > 1e-9:
-                supp = max(0.0, 100.0 * (base_lfp - s["iso_lfp"]) / base_lfp)
+                supp = float(100.0 * (base_lfp - s["mean_lfp"]) / base_lfp)
             else:
                 supp = 0.0
-            s["suppression_pct"] = float(supp)
-            s["mean_lfp"] = float(s["iso_lfp"])
+            s["suppression_pct"] = supp
+            s["settled_suppression_pct"] = supp
 
-        peak_step = max(steps, key=lambda s: s["suppression_pct"])
-        max_supp = float(peak_step["suppression_pct"])
-        peak_supp_ma = float(peak_step["ma_level"])
+        lm_2hz = _resolve_imin_imax_window(steps, "n_blocks", 6)
+        max_supp = float(lm_2hz["max_supp"])
+        peak_supp_ma = float(lm_2hz["peak_ma"])
         max_tested_ma = float(steps[-1]["ma_level"])
-        # Onset I_min: first step above baseline with >= 20% beta suppression
-        onset_steps = [s for s in steps[1:] if s["suppression_pct"] >= 20.0]
-        i_min_step = onset_steps[0] if onset_steps else None
-        # Plateau Knee I_max: first step above baseline achieving >= 75% of
-        # max_supp (and at least 25% suppression)
-        plateau_cut = max(25.0, 0.75 * max_supp)
-        plateau_steps = [
-            s for s in steps[1:] if s["suppression_pct"] >= plateau_cut
+        cliff_mode = lm_2hz["cliff_mode"]
+        rebound_steps = [
+            s
+            for s in steps[1:]
+            if s["ma_level"] > peak_supp_ma + 1e-6
+            and (max_supp - s["suppression_pct"]) >= 10.0
         ]
-        i_max_step = (
-            plateau_steps[0]
-            if plateau_steps
-            else (steps[-1] if max_supp > 10.0 else None)
+        has_rebound = bool(max_supp >= 15.0 and rebound_steps)
+        rebound_from_ma = (
+            float(rebound_steps[0]["ma_level"]) if has_rebound else None
         )
 
-        i_min_ma = float(i_min_step["ma_level"]) if i_min_step else None
-        i_max_ma = float(i_max_step["ma_level"]) if i_max_step else None
-        i_min_supp_pct = (
-            float(i_min_step["suppression_pct"]) if i_min_step else None
-        )
-        i_max_supp_pct = (
-            float(i_max_step["suppression_pct"]) if i_max_step else None
-        )
-        sugg_upper_lfp = (
-            float(i_min_step["mean_lfp"])
-            if i_min_step
-            else float(0.80 * base_lfp)
-        )
-        sugg_lower_lfp = (
-            float(i_max_step["mean_lfp"])
-            if i_max_step
-            else float(0.50 * base_lfp)
-        )
+        i_min_ma = lm_2hz["i_min_ma"]
+        i_max_ma = lm_2hz["i_max_ma"]
+        i_min_supp_pct = lm_2hz["i_min_supp"]
+        i_max_supp_pct = lm_2hz["i_max_supp"]
+        sugg_upper_lfp = float(lm_2hz["sugg_upper"])
+        sugg_lower_lfp = float(lm_2hz["sugg_lower"])
 
         eff_tb = (
             target_band
@@ -4989,13 +5666,19 @@ class StreamingProcessor(SignalPrimitivesMixin):
                 if i_max_ma is not None
                 else f"{max_tested_ma:.2f} mA"
             )
+            rebound_note = (
+                f" Non-monotonic LFP rebound observed above "
+                f"{peak_supp_ma:.2f} mA (≥{rebound_from_ma:.2f} mA)."
+                if has_rebound and rebound_from_ma is not None
+                else ""
+            )
             clin_sum = (
                 f"Dose-dependent {supp_band_lbl} suppression across "
                 f"{len(steps)} steps ({base_ma:.2f}–{max_tested_ma:.2f} mA): "
                 f"Imin = {imin_str} · Imax = {imax_str} · "
                 f"Peak = {max_supp:.1f}% at {peak_supp_ma:.2f} mA "
                 f"(aDBS Window: {sugg_lower_lfp:.1f}–"
-                f"{sugg_upper_lfp:.1f} a.u.)."
+                f"{sugg_upper_lfp:.1f} a.u.).{rebound_note}"
             )
         else:
             clin_sum = (
@@ -5005,8 +5688,8 @@ class StreamingProcessor(SignalPrimitivesMixin):
                 "Verify FOI peak alignment or test higher amplitude steps."
             )
 
-        # Robust Smoothed 250 Hz Sensing Time-Domain Dose-Response (Settled Step
-        # Floor + PAVA + 3-Point Monotonic Smoothing)
+        # All-sample 250 Hz Sensing Time-Domain Dose-Response (1.0 s sliding
+        # RMS windows across each held plateau, Mean ± SEM & Median)
         td_250hz = None
         if td_signal is not None:
             try:
@@ -5027,26 +5710,6 @@ class StreamingProcessor(SignalPrimitivesMixin):
                                 idx_all[fin_td],
                                 td_clean[fin_td],
                             )
-                        # Despike brief step-switching capacitive impulses (> 5
-                        # * MAD) before zero-phase bandpass filtering
-                        med_td = float(np.median(td_clean))
-                        mad_td = (
-                            float(np.median(np.abs(td_clean - med_td))) * 1.4826
-                        )
-                        spk_mask = np.abs(td_clean - med_td) > 5.0 * max(
-                            mad_td, 1.0
-                        )
-                        if np.any(spk_mask) and not np.all(spk_mask):
-                            spk_mask = binary_dilation(
-                                spk_mask, iterations=max(1, int(0.18 * fs_use))
-                            )
-                            if not np.all(spk_mask):
-                                idx_all = np.arange(len(td_clean))
-                                td_clean[spk_mask] = np.interp(
-                                    idx_all[spk_mask],
-                                    idx_all[~spk_mask],
-                                    td_clean[~spk_mask],
-                                )
 
                         step_2hz_by_ma = {
                             round(float(s["ma_level"]), 2): s for s in steps
@@ -5054,8 +5717,8 @@ class StreamingProcessor(SignalPrimitivesMixin):
                         win_td = max(64, int(round(1.0 * fs_use)))
                         hop_td = max(16, win_td // 2)
 
-                        # Pre-compute trimmed 250 Hz sample slices per held
-                        # plateau (packet-drop / blanking-gap safe)
+                        # Pre-compute 250 Hz sample slices per held plateau
+                        # (packet-drop / blanking-gap safe)
                         sidx_interp = None
                         if sidx_arr is not None and len(sidx_arr) >= n_pts:
                             fin_sidx = np.isfinite(sidx_arr[:n_pts])
@@ -5072,8 +5735,38 @@ class StreamingProcessor(SignalPrimitivesMixin):
                             and float(t_arr[n_pts - 1]) * fs_use
                             > len(td_clean) * 1.05
                         )
+
+                        def _map_lfp_span(
+                            i_start: int, i_end_incl: int
+                        ) -> tuple[int, int]:
+                            if sidx_interp is not None:
+                                s0_r = int(round(float(sidx_interp[i_start])))
+                                s1_r = int(
+                                    round(
+                                        float(sidx_interp[i_end_incl])
+                                        + dt_med * fs_use
+                                    )
+                                )
+                            elif use_prop_map:
+                                sc_td = float(len(td_clean)) / float(
+                                    max(1, n_pts)
+                                )
+                                s0_r = int(round(i_start * sc_td))
+                                s1_r = int(round((i_end_incl + 1) * sc_td))
+                            else:
+                                s0_r = int(
+                                    round(float(t_arr[i_start]) * fs_use)
+                                )
+                                s1_r = int(
+                                    round(
+                                        (float(t_arr[i_end_incl]) + dt_med)
+                                        * fs_use
+                                    )
+                                )
+                            return s0_r, s1_r
+
                         plateau_td_slices = []
-                        for s_i, e_i, m_v in held_runs:
+                        for s_i, e_i, m_v in [*held_runs, *ramp_td_runs]:
                             seg_indices = [
                                 idx_c
                                 for idx_c in range(s_i, e_i)
@@ -5081,49 +5774,33 @@ class StreamingProcessor(SignalPrimitivesMixin):
                             ]
                             if len(seg_indices) < 2:
                                 continue
-                            if sidx_interp is not None:
-                                s0_raw = int(
-                                    round(float(sidx_interp[seg_indices[0]]))
-                                )
-                                s1_raw = int(
-                                    round(
-                                        float(sidx_interp[seg_indices[-1]])
-                                        + dt_med * fs_use
-                                    )
-                                )
-                            elif use_prop_map:
-                                scale_td = float(len(td_clean)) / float(
-                                    max(1, n_pts)
-                                )
-                                s0_raw = int(round(seg_indices[0] * scale_td))
-                                s1_raw = int(
-                                    round((seg_indices[-1] + 1) * scale_td)
-                                )
-                            else:
-                                s0_raw = int(
-                                    round(float(t_arr[seg_indices[0]]) * fs_use)
-                                )
-                                s1_raw = int(
-                                    round(
-                                        (float(t_arr[seg_indices[-1]]) + dt_med)
-                                        * fs_use
-                                    )
-                                )
-                            s0_raw = max(0, min(len(td_clean), s0_raw))
-                            s1_raw = max(s0_raw, min(len(td_clean), s1_raw))
-                            if (s1_raw - s0_raw) >= int(3.0 * fs_use):
-                                s0_tr = min(
-                                    s1_raw - win_td, s0_raw + int(1.5 * fs_use)
-                                )
-                                s1_tr = max(
-                                    s0_tr + win_td, s1_raw - int(0.5 * fs_use)
-                                )
-                            else:
-                                s0_tr, s1_tr = s0_raw, s1_raw
+                            s0_raw, s1_raw = _map_lfp_span(
+                                seg_indices[0], seg_indices[-1]
+                            )
+                            s0_tr = max(0, min(len(td_clean), s0_raw))
+                            s1_tr = max(s0_tr, min(len(td_clean), s1_raw))
                             if s1_tr > s0_tr:
                                 plateau_td_slices.append(
                                     (s0_tr, s1_tr, float(m_v))
                                 )
+
+                        ctx_td_slices = []
+                        for w0_b, w1_b, m_b, _, m_run in causal_all_blocks:
+                            s0_c_raw, s1_c_raw = _map_lfp_span(w0_b, w1_b - 1)
+                            s0_c = max(0, min(len(td_clean) - 1, s0_c_raw))
+                            s1_c = max(s0_c + 1, min(len(td_clean), s1_c_raw))
+                            ctx_td_slices.append(
+                                (
+                                    s0_c,
+                                    s1_c,
+                                    round(m_b, 2),
+                                    round(float(t_arr[w0_b]), 1),
+                                    bool(
+                                        (m_run in held_run_keys)
+                                        or ((w0_b, w1_b) in kept_ramp_keys)
+                                    ),
+                                )
+                            )
 
                         def _eval_td_band(
                             f_lo_b: float,
@@ -5180,72 +5857,55 @@ class StreamingProcessor(SignalPrimitivesMixin):
 
                             td_steps_b = []
                             sorted_mas = sorted(td_level_wins.keys())
-                            for idx_m, ma_val in enumerate(sorted_mas):
+                            for ma_val in sorted_mas:
                                 w_arr = np.asarray(
                                     td_level_wins[ma_val], dtype=float
                                 )
-                                if len(w_arr) >= 4:
-                                    q25_w, q75_w = np.percentile(
-                                        w_arr, [25, 75]
-                                    )
-                                    iqr_w = max(q75_w - q25_w, 1e-4)
-                                    clean_w = w_arr[
-                                        (w_arr >= q25_w - 1.5 * iqr_w)
-                                        & (w_arr <= q75_w + 1.5 * iqr_w)
-                                    ]
-                                    w_arr = clean_w
                                 med_uv = float(np.median(w_arr))
                                 mean_uv = float(np.mean(w_arr))
-                                # Settled Step Floor: interquartile mean for I_0
-                                # baseline, lower-tertile mean (<= P35) for
-                                # stimulated steps
-                                if len(w_arr) >= 4:
-                                    if idx_m == 0:
-                                        q25_s, q75_s = np.percentile(
-                                            w_arr, [25, 75]
-                                        )
-                                        mid_w = w_arr[
-                                            (w_arr >= q25_s) & (w_arr <= q75_s)
-                                        ]
-                                        settled_uv = (
-                                            float(np.mean(mid_w))
-                                            if len(mid_w) > 0
-                                            else med_uv
-                                        )
-                                    else:
-                                        q35_s = float(np.percentile(w_arr, 35))
-                                        low_w = w_arr[w_arr <= q35_s]
-                                        settled_uv = (
-                                            float(np.mean(low_w))
-                                            if len(low_w) > 0
-                                            else med_uv
-                                        )
-                                else:
-                                    settled_uv = med_uv
                                 sd_uv = (
                                     float(np.std(w_arr, ddof=1))
                                     if len(w_arr) > 1
                                     else 0.0
                                 )
+                                n_eff_w = max(1.0, 0.5 * (len(w_arr) + 1))
                                 sem_uv = (
-                                    float(sd_uv / np.sqrt(len(w_arr)))
+                                    float(sd_uv / np.sqrt(n_eff_w))
                                     if len(w_arr) > 1
                                     else 0.0
                                 )
                                 s2_ref = step_2hz_by_ma.get(
                                     round(ma_val, 2), {}
                                 )
+                                dur_td = round(
+                                    float(td_level_durs.get(ma_val, 0.0)), 1
+                                )
                                 td_steps_b.append(
                                     {
                                         "ma_level": round(ma_val, 2),
                                         "n_windows": len(w_arr),
-                                        "duration_sec": round(
-                                            float(
-                                                td_level_durs.get(ma_val, 0.0)
-                                            ),
-                                            1,
+                                        "is_brief_hold": bool(
+                                            s2_ref.get(
+                                                "is_brief_hold", dur_td < 12.0
+                                            )
                                         ),
-                                        "settled_lfp": settled_uv,
+                                        "is_ramp_bin": bool(
+                                            s2_ref.get("is_ramp_bin", False)
+                                        ),
+                                        "ramp_ma_min": float(
+                                            s2_ref.get(
+                                                "ramp_ma_min", round(ma_val, 2)
+                                            )
+                                        ),
+                                        "ramp_ma_max": float(
+                                            s2_ref.get(
+                                                "ramp_ma_max", round(ma_val, 2)
+                                            )
+                                        ),
+                                        "duration_sec": dur_td,
+                                        "settled_lfp": mean_uv,
+                                        "mean_lfp": mean_uv,
+                                        "median_lfp": med_uv,
                                         "raw_median_uv": med_uv,
                                         "raw_mean_uv": mean_uv,
                                         "sem_lfp": sem_uv,
@@ -5258,108 +5918,87 @@ class StreamingProcessor(SignalPrimitivesMixin):
                             if len(td_steps_b) < 2:
                                 return None
 
-                            # Weighted PAVA Isotonic Regression on settled_lfp
-                            # across amplitude steps
-                            n_tb = len(td_steps_b)
-                            t_pools: list[tuple[float, float, list[int]]] = [
-                                (
-                                    float(td_steps_b[i]["settled_lfp"]),
-                                    float(max(1, td_steps_b[i]["n_windows"])),
-                                    [i],
-                                )
-                                for i in range(n_tb)
-                            ]
-                            tp_i = 0
-                            while tp_i < len(t_pools) - 1:
-                                if t_pools[tp_i][0] < t_pools[tp_i + 1][0]:
-                                    w_t = (
-                                        t_pools[tp_i][1] + t_pools[tp_i + 1][1]
-                                    )
-                                    v_a = (
-                                        t_pools[tp_i][0] * t_pools[tp_i][1]
-                                        + t_pools[tp_i + 1][0]
-                                        * t_pools[tp_i + 1][1]
-                                    ) / w_t
-                                    m_idxs = (
-                                        t_pools[tp_i][2] + t_pools[tp_i + 1][2]
-                                    )
-                                    t_pools[tp_i : tp_i + 2] = [
-                                        (v_a, w_t, m_idxs)
-                                    ]
-                                    if tp_i > 0:
-                                        tp_i -= 1
-                                else:
-                                    tp_i += 1
-                            for v_a, _, idxs_t in t_pools:
-                                for i_t in idxs_t:
-                                    td_steps_b[i_t]["pava_lfp"] = float(v_a)
-
-                            # 3-Point Monotonic Gaussian Kernel Smoothing
-                            # ([0.25, 0.50, 0.25])
-                            pava_td = [float(s["pava_lfp"]) for s in td_steps_b]
-                            for i_t in range(n_tb):
-                                if 0 < i_t < n_tb - 1:
-                                    td_steps_b[i_t]["mean_lfp"] = float(
-                                        0.25 * pava_td[i_t - 1]
-                                        + 0.50 * pava_td[i_t]
-                                        + 0.25 * pava_td[i_t + 1]
-                                    )
-                                else:
-                                    td_steps_b[i_t]["mean_lfp"] = float(
-                                        pava_td[i_t]
-                                    )
-
                             base_td_uv = float(td_steps_b[0]["mean_lfp"])
-                            raw_base_uv = float(td_steps_b[0]["settled_lfp"])
                             for ts in td_steps_b:
-                                if raw_base_uv > 1e-9:
-                                    ts["settled_suppression_pct"] = float(
-                                        100.0
-                                        * (raw_base_uv - ts["settled_lfp"])
-                                        / raw_base_uv
-                                    )
-                                else:
-                                    ts["settled_suppression_pct"] = 0.0
                                 if base_td_uv > 1e-9:
-                                    ts["suppression_pct"] = float(
-                                        max(
-                                            0.0,
-                                            100.0
-                                            * (base_td_uv - ts["mean_lfp"])
-                                            / base_td_uv,
-                                        )
+                                    supp_td = float(
+                                        100.0
+                                        * (base_td_uv - ts["mean_lfp"])
+                                        / base_td_uv
                                     )
                                 else:
-                                    ts["suppression_pct"] = 0.0
+                                    supp_td = 0.0
+                                ts["suppression_pct"] = supp_td
+                                ts["settled_suppression_pct"] = supp_td
 
-                            pk_td = max(
-                                td_steps_b, key=lambda s: s["suppression_pct"]
+                            lm_td = _resolve_imin_imax_window(
+                                td_steps_b, "n_windows", 18
                             )
-                            max_supp_td = float(pk_td["suppression_pct"])
-                            pk_ma_td = float(pk_td["ma_level"])
-                            onset_td = [
+                            max_supp_td = float(lm_td["max_supp"])
+                            pk_ma_td = float(lm_td["peak_ma"])
+                            imin_td_step = lm_td["i_min_step"]
+                            imax_td_step = lm_td["i_max_step"]
+                            rebound_td = [
                                 s
                                 for s in td_steps_b[1:]
-                                if s["suppression_pct"] >= 20.0
+                                if s["ma_level"] > pk_ma_td + 1e-6
+                                and (max_supp_td - s["suppression_pct"]) >= 10.0
                             ]
-                            imin_td_step = onset_td[0] if onset_td else None
-                            plat_cut_td = max(25.0, 0.75 * max_supp_td)
-                            plat_td = [
-                                s
-                                for s in td_steps_b[1:]
-                                if s["suppression_pct"] >= plat_cut_td
-                            ]
-                            imax_td_step = (
-                                plat_td[0]
-                                if plat_td
-                                else (
-                                    td_steps_b[-1]
-                                    if max_supp_td > 10.0
-                                    else None
+                            has_rebound_td = bool(
+                                max_supp_td >= 15.0 and rebound_td
+                            )
+                            rebound_ma_td = (
+                                float(rebound_td[0]["ma_level"])
+                                if has_rebound_td
+                                else None
+                            )
+                            td_lo_au = (
+                                float(imax_td_step["mapped_au_lfp"])
+                                if imax_td_step is not None
+                                and float(
+                                    imax_td_step.get("mapped_au_lfp", 0.0)
+                                )
+                                > 0.0
+                                else sugg_lower_lfp
+                            )
+                            td_up_au = (
+                                float(imin_td_step["mapped_au_lfp"])
+                                if imin_td_step is not None
+                                and lm_td["cliff_mode"]
+                                not in (
+                                    "terminal_cliff_bracket",
+                                    "interpolated_ed20",
+                                    "mild_single_step",
+                                )
+                                and float(
+                                    imin_td_step.get("mapped_au_lfp", 0.0)
+                                )
+                                > td_lo_au
+                                else max(
+                                    sugg_upper_lfp,
+                                    td_lo_au + max(1.0, 0.05 * base_lfp),
                                 )
                             )
+                            td_context_blocks = [
+                                {
+                                    "ma": c_ma,
+                                    "lfp": float(
+                                        np.sqrt(np.mean(x_bp[c_s0:c_s1] ** 2))
+                                    ),
+                                    "t_sec": c_t,
+                                    "included": c_inc,
+                                }
+                                for (
+                                    c_s0,
+                                    c_s1,
+                                    c_ma,
+                                    c_t,
+                                    c_inc,
+                                ) in ctx_td_slices
+                            ]
                             return {
                                 "steps": td_steps_b,
+                                "context_blocks": td_context_blocks,
                                 "band_label": b_label,
                                 "center_hz": round(float(b_center), 2)
                                 if b_center is not None
@@ -5373,48 +6012,23 @@ class StreamingProcessor(SignalPrimitivesMixin):
                                 ),
                                 "max_suppression_pct": max_supp_td,
                                 "peak_suppression_ma": pk_ma_td,
-                                "i_min_ma": float(imin_td_step["ma_level"])
-                                if imin_td_step
-                                else None,
-                                "i_max_ma": float(imax_td_step["ma_level"])
-                                if imax_td_step
-                                else None,
-                                "i_min_suppression_pct": float(
-                                    imin_td_step["suppression_pct"]
-                                )
-                                if imin_td_step
-                                else None,
-                                "i_max_suppression_pct": float(
-                                    imax_td_step["suppression_pct"]
-                                )
-                                if imax_td_step
-                                else None,
+                                "has_rebound": has_rebound_td,
+                                "rebound_from_ma": rebound_ma_td,
+                                "cliff_mode": lm_td["cliff_mode"],
+                                "i_min_ma": lm_td["i_min_ma"],
+                                "i_max_ma": lm_td["i_max_ma"],
+                                "i_min_suppression_pct": lm_td["i_min_supp"],
+                                "i_max_suppression_pct": lm_td["i_max_supp"],
                                 "suggested_upper_uv": float(
-                                    imin_td_step["mean_lfp"]
-                                )
-                                if imin_td_step
-                                else float(0.80 * base_td_uv),
+                                    lm_td["sugg_upper"]
+                                ),
                                 "suggested_lower_uv": float(
-                                    imax_td_step["mean_lfp"]
-                                )
-                                if imax_td_step
-                                else float(0.50 * base_td_uv),
-                                "suggested_upper_au": float(
-                                    imin_td_step["mapped_au_lfp"]
-                                )
-                                if imin_td_step
-                                else sugg_upper_lfp,
-                                "suggested_lower_au": float(
-                                    imax_td_step["mapped_au_lfp"]
-                                )
-                                if imax_td_step
-                                else sugg_lower_lfp,
+                                    lm_td["sugg_lower"]
+                                ),
+                                "suggested_upper_au": td_up_au,
+                                "suggested_lower_au": td_lo_au,
                             }
 
-                        # Lock 250 Hz evaluation strictly to the clinician's
-                        # configured FOI
-                        # (±2.5 Hz for 256-pt FFT Dual/Inverse Mode, or ±3.91 Hz
-                        # for 64-pt FFT Single Threshold Mode)
                         eff_band = (
                             target_band
                             if (
@@ -5423,9 +6037,54 @@ class StreamingProcessor(SignalPrimitivesMixin):
                             )
                             else beta_band
                         )
-                        if freq_hz is not None and 2.0 <= float(freq_hz) <= (
+                        upstream_fooof = cls._resolve_upstream_fooof_peak(
+                            td_arr,
+                            fs_use,
+                            (float(eff_band[0]), float(eff_band[1])),
+                        )
+                        fooof_cf = float(upstream_fooof["cf"])
+                        mode_s = str(td_foi_mode or "programmed").lower()
+                        if "fooof" in mode_s:
+                            foi_src_mode = "fooof_peak"
+                            c_hz = min(max(2.0, fooof_cf), fs_use * 0.45)
+                            foi_lo = max(1.0, c_hz - float(foi_half_bw_hz))
+                            foi_hi = min(
+                                fs_use * 0.48, c_hz + float(foi_half_bw_hz)
+                            )
+                            foi_lbl = (
+                                f"FOOOF {c_hz:.2f} Hz "
+                                f"({foi_lo:.1f}–{foi_hi:.1f} Hz · "
+                                f"{fft_size}-pt FFT)"
+                            )
+                            td_250hz = _eval_td_band(
+                                foi_lo, foi_hi, foi_lbl, b_center=c_hz
+                            )
+                        elif "custom" in mode_s:
+                            foi_src_mode = "custom"
+                            raw_c = (
+                                td_custom_foi_hz
+                                if td_custom_foi_hz is not None
+                                else (
+                                    freq_hz if freq_hz is not None else fooof_cf
+                                )
+                            )
+                            c_hz = min(max(2.0, float(raw_c)), fs_use * 0.45)
+                            foi_lo = max(1.0, c_hz - float(foi_half_bw_hz))
+                            foi_hi = min(
+                                fs_use * 0.48, c_hz + float(foi_half_bw_hz)
+                            )
+                            foi_lbl = (
+                                f"Custom FOI {c_hz:.2f} Hz "
+                                f"({foi_lo:.1f}–{foi_hi:.1f} Hz · "
+                                f"{fft_size}-pt FFT)"
+                            )
+                            td_250hz = _eval_td_band(
+                                foi_lo, foi_hi, foi_lbl, b_center=c_hz
+                            )
+                        elif freq_hz is not None and 2.0 <= float(freq_hz) <= (
                             fs_use * 0.45
                         ):
+                            foi_src_mode = "programmed"
                             foi_lo = max(
                                 1.0, float(freq_hz) - float(foi_half_bw_hz)
                             )
@@ -5445,6 +6104,7 @@ class StreamingProcessor(SignalPrimitivesMixin):
                                 b_center=float(freq_hz),
                             )
                         else:
+                            foi_src_mode = "programmed"
                             b_lo = float(eff_band[0])
                             b_hi = float(eff_band[1])
                             b_name = classify_oscillation_band(
@@ -5464,6 +6124,20 @@ class StreamingProcessor(SignalPrimitivesMixin):
                                 b_lbl,
                                 b_center=None,
                             )
+                        if isinstance(td_250hz, dict):
+                            td_250hz["foi_source_mode"] = foi_src_mode
+                            td_250hz["programmed_foi_hz"] = (
+                                round(float(freq_hz), 2)
+                                if freq_hz is not None
+                                else None
+                            )
+                            td_250hz["fooof_peak_hz"] = round(fooof_cf, 2)
+                            td_250hz["fooof_peak_pw_db"] = float(
+                                upstream_fooof.get("pw_db", 0.0)
+                            )
+                            td_250hz["fooof_peak_detected"] = bool(
+                                upstream_fooof.get("detected", False)
+                            )
             except (
                 ValueError,
                 TypeError,
@@ -5477,11 +6151,15 @@ class StreamingProcessor(SignalPrimitivesMixin):
             "has_titration": True,
             "titration_direction": titration_direction,
             "steps": steps,
+            "context_blocks": context_blocks,
             "baseline_ma": base_ma,
             "baseline_lfp": base_lfp,
             "max_tested_ma": max_tested_ma,
             "max_suppression_pct": float(max_supp),
             "peak_suppression_ma": peak_supp_ma,
+            "has_rebound": has_rebound,
+            "rebound_from_ma": rebound_from_ma,
+            "cliff_mode": cliff_mode,
             "i_min_ma": i_min_ma,
             "i_max_ma": i_max_ma,
             "i_min_suppression_pct": i_min_supp_pct,
@@ -5497,6 +6175,10 @@ class StreamingProcessor(SignalPrimitivesMixin):
             "foi_half_bw_hz": float(foi_half_bw_hz),
             "threshold_mode_label": threshold_mode_label,
             "avg_duration_ms": avg_duration_ms,
+            "avg_block_sec": round(float(hw_block_samples * dt_med), 1),
+            "min_guaranteed_hold_sec": round(
+                float(2.0 * hw_block_samples * dt_med), 1
+            ),
             "clinical_summary": clin_sum,
             "td_250hz": td_250hz,
         }

@@ -10,7 +10,7 @@
 
 - **断层感知纵向绘图与多日空白折叠：** 跨随访读取间隔（默认会话间隔阈值 `> 4.0 h`）通过显式 `NaN` / `None` 间断标记自然断开，避免产生误导性的跨月直线连接；开启 **图层与平滑 -> `折叠多日无记录间隔 (>48h)`** 可将两次随访间长达数月的停录空白紧凑压缩在同一横轴上。
 - **固件屏蔽数值剔除与异常值保护：** 自动剔除刺激消隐、放大器饱和、充电或单侧感知期间由固件写入的屏蔽或超量程采样点（`< 0`、`4,294,967,295` 或 `71,582,788`；Medtronic plc, `UC202012929dEN`, 第 22 页）；同时 **`数据过滤`** 支持按日期范围裁剪及可选的 **`1.5× IQR` 异常值围栏**，在抑制瞬态体动伪迹尖峰的同时完整保留真实的剂末期（Wearing-Off）功率攀升。
-- **滚动趋势线与图层开关：** 在 **`图层与平滑`** 中可直接开关 **`24h` 滚动趋势线**、**`上 / 下 LFP 阈值`**（*Upper / Lower LFP Thresholds*）、刺激幅值子图以及底部的交互式 **`底部时间轴缩略滑块（Timeline scrubber）`**。
+- **滚动趋势线与图层开关：** 在 **`图层与平滑`** 中可直接开关 **`24h` 滚动趋势线**、**`上 / 下 LFP 阈值`**（*Upper / Lower LFP Thresholds*）、**`显示自适应刺激幅值上下限（Imin / Imax）`**（按需在闭环 `aDBS` 激活区间于刺激幅值子图及分期对比中叠加随程控变更阶梯跳变的 `I_max(t)` 上限与 `I_min(t)` 下限参考线）、刺激幅值子图以及底部的交互式 **`底部时间轴缩略滑块（Timeline scrubber）`**。
 
 ### 开环 `cDBS` 与 `双阈值 aDBS` 疗程自动识别
 
@@ -25,7 +25,7 @@
 
 <figure class="cs-figure">
   <div class="cs-figure__canvas">
-    <img src="../../assets/figures/chronic_adbs_timeline.svg" alt="LFP Timeline 与双阈值自适应脑深部电刺激">
+    <img src="../../../assets/figures/chronic_adbs_timeline.svg" alt="LFP Timeline 与双阈值自适应脑深部电刺激">
   </div>
   <figcaption>
     <strong>图 1 · 跨随访 10 分钟 LFP 趋势与闭环自适应刺激时间轴。</strong>
@@ -35,36 +35,38 @@
 
 ---
 
-## 2. 自适应 DBS 阈值区间驻留率与阈值模拟器
+## 2. 底部停靠分析透镜栏与双阈值区间驻留率
 
-该面板紧邻慢性时间轴正下方，用于定量评估闭环控制器的运行状态，并辅助校准 Percept™ **双阈值（Dual-Threshold）** 或 **单阈值（Single-Threshold）** 上下边界：
+紧邻慢性时间轴正下方为**底部停靠分析透镜栏（Flush Docked Lens Bar）**（`阈值驻留与电流输出` | `事件前后响应` | `昼夜节律热图` | `事件快照频谱` + `收起面板`），默认保持时间轴主画布清爽，一键切换任一深度分析视图：
 
-- **Percept™ JSON 字段映射（`上 / 下 LFP 阈值`）：** 界面中的 **上 / 下 LFP 阈值**（*Upper / Lower LFP Thresholds*，即 `P_high` 与 `P_low`，单位为 `Percept LFP a.u.`）直接对应 Percept™ `.json` 导出文件 `Groups` / `SensingConfig` 双阈值自适应 DBS 配置中的 **`UpperLfpThreshold`** 与 **`LowerLfpThreshold`** 字段。当会话 `.json` 中尚未配置 `UpperLfpThreshold` 与 `LowerLfpThreshold`（例如处于纯开环 `cDBS` 基线感知导入期）时，CommonSense 会自动回退采用 **日间清醒时段（`08:00–22:00`）经验分位数 `P75`（上阈值）与 `P25`（下阈值）** 作为参考边界，避免夜间睡眠期生理性 Beta 功率回落拉偏日间阈值校准。
+- **两步渐进式 `分析时间窗（Analysis Time Window）`：** 支持切换 **`跟随时间轴（Match Timeline）`**（同步当前时间轴缩放/日期范围并自动隔离最近一段激活 `aDBS` 时期）、**`单段记录（Episode）`**、**`aDBS 闭环片段（aDBS Bouts 1..N）`** 或 **`自定义区间（Custom Start → End）`**。
+- **实时响应 `阈值来源（Threshold Source）` 切换器与开环 `cDBS` 基线卡：** 可在 **`硬件程控（Hardware IPG）`**（`UpperLfpThreshold` / `LowerLfpThreshold`）、**`患者 aDBS 程控组（Patient aDBS Group）`**（复用其他阶段的硬件阈值作参考）与 **`自定义参考线（Custom Reference）`**（手动静态参考界线）间切换。对于未配置自适应阈值的纯开环 `cDBS` 会话，系统默认停留在 **`未配置（Not Configured）`** 并展示 **`开环刺激 — 尚未配置自适应阈值`** 基线卡片，仅汇报描述性 **日间清醒期 `清醒期 P25` / `清醒期中位数 (P50)`（`IQR`） / `清醒期 P75`** 与 **夜间睡眠中位数变化 `%`**，彻底避免用分位数反向模拟驻留率产生的同义反复。所有非硬件参考叠加（`自定义参考线` 或跨阶段参考）均明确标注为 **历史 LFP 区间分布（仅静态参考叠加，无闭环反馈模型）**，提示调整阈值会改变刺激电流与闭环脑电反馈，不能预测调参后的闭环驻留率。
 
-### 阈值区间驻留率（`全天 24h` vs. `日间清醒时段 08:00–22:00`）
+### 区间驻留率、等高昼夜对比条、可编辑作息与逐点闭环 `mA` 输出耦合
 
-CommonSense 分别针对 **全天 24 小时** 与 **日间清醒时段（默认 `08:00–22:00`）** 独立统计有效 10 分钟采样点在各个阈值区间的占比：
+CommonSense 会自动读取 Percept™ JSON 中的 `ProgrammerUtcOffset`，将原始 UTC（`...Z`）时间戳换算为患者当地时钟时间（脱敏或缺失时安全回退为 `UTC`，同时在左侧栏提供带城市名称的 **显示时区** 手动覆盖开关，跨所有模态统一显示日期时间且绝不修改原始 UTC 数据或快照）。在此基础上，系统分别针对 **全天 24 小时**、**日间清醒时段**（默认 `08:00–22:00`）与 **夜间睡眠时段（`22:00–08:00`）** 统计各阈值区间占比，并以 **等高（`11 px`）像素对齐的紧凑双行昼夜堆叠条** 及 **三张区间 KPI 卡片内嵌的 `夜间 XX.X%`** 并列呈现：
 
-1. **高于上阈值（`> P_high`）：** 测得的 LFP 功率高于当前设定的上阈值。
-2. **位于两阈值之间（`P_low` 至 `P_high`）：** 测得的 LFP 功率处于设定的上下阈值区间之内。
-3. **低于下阈值（`< P_low`）：** 测得的 LFP 功率低于当前设定的下阈值。
+1. **高于上阈值（`> P_high`）：** 测得的 LFP 功率高于上阈值（直接型双阈值模式下驱动电流趋向 I<sub>max</sub>）。
+2. **位于两阈值之间（`P_low` 至 `P_high`）：** 测得的 LFP 功率处于目标保持区间内（实时双阈值 IPG 控制器保持当前电流恒定 `ΔmA = 0`；Velisar et al., 2019; Stanslaski et al., 2024）。
+3. **低于下阈值（`< P_low`）：** 测得的 LFP 功率低于下阈值（驱动电流趋向 I<sub>min</sub>）。
 
-上述百分比描述的是采样记录到的 LFP 功率分布，并不直接等同于临床观察到的药物开/关期状态或生理睡眠。在直接响应型双阈值控制器中，高于上阈值或低于下阈值的功率会分别驱动刺激电流趋向 I<sub>max</sub> 或 I<sub>min</sub>；请结合设备实际激活的程控模式综合判读。
+- **可编辑作息时间与受控昼夜 LFP 低谷拟合（`作息时间`）：** 点击工具栏中的 **`作息时间`** 即可手动调整 **`起床时刻`** 与 **`入睡时刻`**（完整支持跨午夜倒班作息），或一键点击 **`从 LFP 曲线估计`** 运行受控循环两态低谷拟合（约束在 **`6–8 小时` 核心睡眠时长** 并报告非参数 `L5` 低谷时刻；`estimate_circadian_sleep_window`，仅在同时满足 `≥ 3` 天、`≥ 18/24` 时钟小时覆盖、`R² ≥ 0.25` 且原始日夜降幅 `≥ 15%` 时采纳，否则保持当前作息不变）。
+- **逐点闭环 `mA` 输出耦合与多阶段 `I_max(t)` / `I_min(t)` 溯源（`amp_coupling`）：** 针对每一个 10 分钟采样点严格按其当时生效的硬件上下限 `[I_min(t), I_max(t)]` 逐点核算 **`I_min` 下限钳位占比 `%`**、**`动态调节占比 `%`** 与 **`I_max` 上限钳位占比 `%`**，对比 **日间平均电流** 与 **夜间睡眠电流**（`夜间睡眠 mA 降幅 %`），并客观记录 **输出耦合特征**（`ceiling_latch`、`floor_latch` 或 `mixed_modulation`）。当时间窗跨越临床医生中途下调或上调上下限（如 `I_max: 3.30 → 2.80 mA`）时，徽章显示方向性变更轨迹（`I_min · I_max 3.30 → 2.80 mA`）并附带一行 **分阶段钳位对比（`上下限程控变更：`）**；若真实医院导出 JSON 缺失历史 `GroupHistory` 导致实测电流高于记录上限，系统绝不篡改硬件 `I_max`，而是自动展示 **`上下限溯源提示：`** 安全说明。
+- **仅异常触发的中性客观信号特征（`维持区间 ≥ 85%`）与患者感受与临床情境记录：** 横幅提示（**`信号模式：`** 与 **`输出耦合模式：`**）仅陈述客观电生理与硬件输出特征、**不包含任何指令性调参动词**，且不重复堆叠条与 KPI 卡片中已显示的占比数字。**`信号模式：`** 仅在存在非直观异常时显示——纯夜间时间窗（`n_awake = 0`）、实测 `closed_loop_adbs` 且日间维持区间 `≥ 85%`（区分 **死区偏宽 / 调节幅度极小** 与 **10 分钟均值维持区间偏高但存在活跃亚分钟级 `mA` 调节**），或 `< 40 min` 小样本提示。在驻留卡片正下方可展开 **`患者感受与临床情境记录`**，勾选症状标签并填写自由文本备注（随会话快照持久化、导出至 HTML 报告与病历摘要、切换患者自动清空，且严格屏蔽于零隐私错误报告之外）。
+- **混合 `cDBS + aDBS` 时间窗分层：** 当所选单段记录或自定义窗口同时跨越开环 `cDBS` 与闭环 `aDBS` 时段（`operating_regime = "mixed_cdbs_adbs"`）时，系统自动汇报 **占空比拆分**（`adbs_duty_cycle_pct`：`Adaptive ON %` vs. `Open-Loop cDBS %`）、纯闭环日间清醒驻留率（`contemporaneous_awake`）以及分层平均电流（**`adbs_awake_mean_ma`** vs. **`cdbs_awake_mean_ma`**），防止恒流 `cDBS` 采样点稀释闭环耦合指标或掩盖 `aDBS` 片段锁死。
 
-!!! tip "日间时钟过滤（`08:00–22:00`）"
-    默认的 `08:00–22:00` 过滤条件仅按当地时钟小时筛选样本，并不会直接检测生理清醒或睡眠状态。日间与全天 24 小时的功率分布可能存在差异；请同时对比两者，并结合患者记录的睡眠作息与服药时间表综合判读。该计算器提供的是经验百分位数参考，而非经验证的患者个体化治疗阈值。
-
-### 交互式分位数模拟器（`P25` / `P75`）
-拖动 **下阈值百分位数**（默认 `P25`）与 **上阈值百分位数**（默认 `P75`）滑块，即可在患者日间经验 LFP 分布上实时预览拟设定的 Percept™ `a.u.` 阈值位置，确认后再录入医生程控平板。
+!!! tip "时钟昼夜窗口与显示时区"
+    默认 `08:00–22:00` 日间窗口（或手动编辑 / LFP 拟合的作息时段）按解析后的本地显示时区（`自动` 读取 `ProgrammerUtcOffset`，或在侧边栏手动选择城市时区）筛选采样点，并不直接等同于多导睡眠监测。请结合患者的睡眠作息、服药时间及临床背景备注综合判读；基线分位数与静态参考叠加仅作描述统计，不构成经验证阈值或闭环预测。
 
 ---
 
 ## 3. 24 小时昼夜 LFP 热图
 
-在 **`LFP Timeline`** 内的 **展开进阶电生理分析面板** 下开启 **`昼夜 LFP 热图`**，即可将跨多日的 `LFPTrendLogs` 折叠映射至 `日期 × 每日时刻（00:00–23:50）` 二维矩阵：
+在 **`LFP Timeline`** 下方的底部停靠分析透镜栏点击 **`昼夜节律热图`**，即可将跨多日的 `LFPTrendLogs` 折叠映射至 `日期 × 每日时刻（00:00–23:50）` 二维矩阵：
 
 - **排列布局、分箱分辨率与服药时间表控件：** 支持在 **`紧凑模式 — 折叠空白间隔`** 与 **`连续日历网格`** 之间切换，调节时间分辨率（`10`、`15`、`30` 或 `60 min` 时间箱），开关 **`24 小时平均 LFP 与刺激日节律曲线`**，并通过 **`每日服药时刻叠加线 (HH:MM)`** 叠加规律服药时刻标线。
 - **昼夜调制指数（`prepare_circadian_actigraphy_heatmap`）：** 在所有有效时间箱上自动计算 **`日间中位数 day_median`（`08:00–20:00`）**、**`夜间中位数 night_median`（`00:00–06:00`）** 以及 **`昼夜相对变化率（% Day–Night Delta）`**（`100 × [Day − Night] / |Night|`；van Rheede et al., *npj Parkinson's Dis.* 2022）。
+- **昼夜节律与跨随访阶段 LFP / 刺激电流分布偏移（`compute_circadian_distribution_shifts`）：** 将 `P10–P90` LFP 分位数（`a.u.`）与配对刺激电流分位数（`mA`）跨连续 **随访阶段（`> 24 h` 间隔，日间清醒 `08:00–22:00`）** 及 **5 个可自定义 24 小时昼夜时段（`上午 06–12`、`下午 12–18`、`晚间 18–22`、`夜间 22–06`、`日间清醒 06–22`）** 同轴对比，并自动校核跨阶段感知触点对、`FOI Hz` 及 `64 点` vs. `256 点` FFT 标度兼容性（`scale_compatible`），以区分闭环电流抑制、基线阈值漂移与下午剂末上尾波动。
 - **临床判读要点：**
     - 正向的昼夜相对变化率反映了相对于夜间睡眠期抑制的日间生理性 Beta 功率升高（van Rheede et al., 2022），但单纯存在时间节律变化并不足以单独证明患者适合开启 `aDBS`。
     - 平坦或倒置的昼夜分布提示需进一步复核记录信号质量（例如未掩蔽的心电 ECG 伪迹拾取）、电刺激参数、服药时间及睡眠记录；仅凭热图本身无法确定其具体成因。
@@ -76,7 +78,7 @@ CommonSense 分别针对 **全天 24 小时** 与 **日间清醒时段（默认 
 当患者在手持程控器上记录临床事件（例如 **`Medication` / *Medikament*（服药）**、**`Wearing-Off`（剂末现象）**、**`Dyskinesia`（异动症）** 或 **`Tremor`（震颤）**）时：
 
 - CommonSense 会将所有匹配事件的慢性 LFP 轨迹对齐至事件发生时刻（`t = 0 min`），支持自定义观察时间窗（默认 **`-30 至 +90 min`**，另可选 **`-30 至 +60`**、**`-40 至 +120`**、**`-60 至 +180`** 以及完整覆盖 4 小时左旋多巴药效周期的 **`-60 至 +240 min`**）。
-- 定量对比 **事件前基线窗（`-10..0 min`）** 与 **事件后观察窗（`+30..+70 min`）** 内的 LFP 功率（Kühn et al., *Eur. J. Neurosci.* 2006; Feldmann et al., *Eur. J. Neurol.* 2021）。稳健默认视图绘制跨事件中位数曲线配 **`P25–P75` 四分位阴影区间**，而 `均值 ± 1 SEM` 则展示围绕均值曲线的参数化标准误不确定性（`SD / √N`）。仅凭事件前后的相关数值变化并不能单独确立因果性的药物效应。
+- 定量对比 **事件前基线窗（`-10..0 min`）** 与 **事件后观察窗（`+30..+70 min`）** 内的 LFP 功率（Kühn et al., *Eur. J. Neurosci.* 2006; Feldmann et al., *Eur. J. Neurol.* 2021），并提供独立的 **治疗模式分层过滤**（`全部模式`、`仅开环 cDBS` 或 `仅闭环 aDBS`，对应 `regime_filter`）及跨边界全缓冲前后回溯。稳健默认视图绘制跨事件中位数曲线配 **`P25–P75` 四分位阴影区间**，而 `均值 ± 1 SEM` 则展示围绕均值曲线的参数化标准误不确定性（`SD / √N`）。仅凭事件前后的相关数值变化并不能单独确立因果性的药物效应。
 
 ---
 
@@ -86,6 +88,22 @@ CommonSense 分别针对 **全天 24 小时** 与 **日间清醒时段（默认 
 
 - **按治疗模式自适应兼容的硬件 FFT 分箱：** 在 Percept™ PC（`B35200`）与 Percept™ RC（`B35300`）两代设备上，系统均会自动识别并精准渲染在 **纯感知（Sensing Only）**、**双阈值 `aDBS`** 及 **单阈值反向** 模式下采集的 **`256 点`（`0.98 Hz/bin`，共 `99` 个频点）** 频谱快照，以及在高速 **单阈值 `aDBS`** 模式下采集的 **`64 点`（`3.91 Hz/bin`，共 `25` 个频点）** 频谱快照（Medtronic plc, `UC202012929dEN`, Table 1; Busch et al., *Brain Stimul.* 2024）。
 - **多临床状态叠加对比：** 可将多种事件类型（例如 **`Wearing-Off`**、**`Good Motor State`** 与 **`Dyskinesia`**）同图叠加，直观验证当前程控的 `±2.5 Hz` `aDBS` 监测频带（`FOI`）是否准确覆盖状态反应性谱峰，同时避开 `96.68 Hz` 以上的前端抗混叠滚降区。
+
+---
+
+## 6. 慢性时间轴核心参数参考表（`dsp/timeline.py` 与 `PerceptSession`）
+
+| 参数名称 | 默认值 | 单位 / 可选项 | 临床与算法作用 |
+|---|---|---|---|
+| `gap_threshold_hours` | `0.5`（`4.0 h` 片段切分） | `小时` | 在遥测中断间隔处插入 `NaN` 断点，避免跨缺失数据点绘制虚假直线。 |
+| `outlier_threshold` | `None`（开启时为 `1.5`） | `× IQR` | 可选 Tukey `1.5× IQR` 异常值围栏，抑制孤立运动尖峰并保留真实剂末升高。 |
+| `awake_hours` | `(8, 22)` | `24 小时制时钟` | 划分日间清醒期（`08:00–22:00`）与互补夜间睡眠期（`22:00–08:00`）驻留率及电流指标。 |
+| `lower_pct` / `upper_pct` | `25.0` / `75.0` | `百分位数 (%)` | `propose_adbs_thresholds` 中的描述性基线 LFP 分位点（`P_low` / `P_high`，`Percept LFP a.u.`，非因果）。 |
+| `explicit_window` | `False` | `bool` | `False`（`跟随时间轴`）自动隔离最近激活的 `aDBS` 时期；`True`（单段/自定义窗口）启用混合 `cDBS + aDBS` 分层统计。 |
+| `bin_minutes` | `10` | `10, 15, 30, 60 min` | `prepare_circadian_actigraphy_heatmap` 的时刻分箱分辨率。 |
+| `window_hours` | `06–12, 12–18, 18–22, 22–06, 06–22` | `dict[str, (int, int)]` | `compute_circadian_distribution_shifts` 与面板 `时间窗口` 过滤器中的自定义 24 小时时段边界（`morning`、`afternoon`、`evening`、支持跨午夜的 `night` 及汇总 `awake`）。 |
+| `window_min` / `pre_window_min` / `post_window_min` | `(-30, 90)` / `(-10, 0)` / `(30, 70)` | `分钟` | `compute_event_triggered_lfp_response` 的对齐时间窗、基线窗与事件后评估窗。 |
+| `regime_filter` | `"all"` | `"all"`, `"cdbs"`, `"adbs"` | 按开环 `cDBS` 与闭环 `aDBS` 状态分层评估事件前后 LFP 响应。 |
 
 ---
 
@@ -99,3 +117,4 @@ CommonSense 分别针对 **全天 24 小时** 与 **日间清醒时段（默认 
 6. **Busch JL, Kaplan J, Habets JGV, et al.** (2024). *Single threshold adaptive deep brain stimulation in Parkinson's disease depends on parameter selection, movement state and controllability of subthalamic beta activity.* **Brain Stimulation**, 17(1), 125–133. DOI: [10.1016/j.brs.2024.01.007](https://doi.org/10.1016/j.brs.2024.01.007).
 7. **Kühn AA, Kupsch A, Schneider GH, Brown P.** (2006). *Reduction in subthalamic 8–35 Hz oscillatory activity correlates with clinical improvement in Parkinson's disease.* **European Journal of Neuroscience**, 23(7), 1956–1960. DOI: [10.1111/j.1460-9568.2006.04717.x](https://doi.org/10.1111/j.1460-9568.2006.04717.x).
 8. **Feldmann LK, Neumann WJ, Krause P, et al.** (2021). *Subthalamic beta band suppression reflects effective neuromodulation in chronic recordings.* **European Journal of Neurology**, 28(7), 2372–2377. DOI: [10.1111/ene.14801](https://doi.org/10.1111/ene.14801).
+9. **Velisar A, Syrkin-Nikolau J, Blumenfeld Z, et al.** (2019). *Dual threshold neural closed loop deep brain stimulation in Parkinson disease patients.* **Brain Stimulation**, 12(4), 868–876. DOI: [10.1016/j.brs.2019.02.020](https://doi.org/10.1016/j.brs.2019.02.020).

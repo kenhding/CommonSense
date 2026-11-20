@@ -2081,6 +2081,30 @@ class TestControllerBranchSaturation(unittest.TestCase):
             ):
                 ctrl.run()
 
+    def test_transient_bug_report_recovery_banner_branches(self) -> None:
+        """Cover transient recovery feedback banner in panel boundary."""
+        model = DataModel()
+        view = MagicMock()
+        ctrl = DataController(model, view, isolate_errors=True)
+        slot_stub = MagicMock()
+        for ok_flag in (True, False):
+            state_rec: dict[str, Any] = {
+                "_pending_bug_report_feedback": {
+                    "report_id": "ERR-112233",
+                    "ok": ok_flag,
+                    "message": "Delivered status",
+                }
+            }
+            with (
+                patch.object(st, "session_state", state_rec),
+                patch.object(st, "empty", return_value=slot_stub),
+            ):
+                with ctrl._isolated_panel_boundary("BrainSense Streaming"):
+                    pass
+            self.assertNotIn("_pending_bug_report_feedback", state_rec)
+        slot_stub.success.assert_called_once()
+        slot_stub.warning.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

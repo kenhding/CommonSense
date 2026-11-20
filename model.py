@@ -1,6 +1,7 @@
 """Domain data model, longitudinal JSON merger, and caching layer."""
 
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
+from collections.abc import Mapping
 import concurrent.futures
 import copy
 from datetime import datetime, timezone
@@ -8,16 +9,92 @@ import hashlib
 import json
 import os
 import re
+import sys
+import threading
 from typing import Any
 
 import numpy as np
 import pandas as pd
-import streamlit as st
 
-from core.config import format_dbs_target, resolve_lead_spec
-from core.report_exporter import ClinicalReportExporter
+from core.config import (
+    MCR_ALGORITHM_VERSION,
+    MCR_SCHEMA_VERSION,
+    clean_enum_token,
+    extract_lead_configuration_items,
+    format_dbs_target,
+    parse_utc_offset_minutes,
+    resolve_display_timezone,
+    resolve_lead_spec,
+    safe_dict_list,
+    sanitize_utc_offset_minutes,
+    shift_datetime_obj,
+)
 from core.session_store import compact_json_timedomain_buffers
 from processor import DataProcessor
+
+
+def _get_report_exporter() -> Any:
+    """Lazy-load ClinicalReportExporter when report/snapshot export runs."""
+    # pylint: disable=import-outside-toplevel
+    bundled_cls = globals().get("ClinicalReportExporter")
+    if bundled_cls is not None:
+        return bundled_cls
+    from core.report_exporter import ClinicalReportExporter
+
+    return ClinicalReportExporter
+
+
+def _update_cache_hash(hasher: Any, obj: Any) -> None:
+    """Deterministically feed bytes, arrays, dicts, sequences, or scalars."""
+    if isinstance(obj, (bytes, bytearray)):
+        hasher.update(b"B:")
+        hasher.update(bytes(obj))
+    elif isinstance(obj, np.ndarray):
+        arr = np.ascontiguousarray(obj)
+        hasher.update(f"A:{arr.dtype.str}:{arr.shape}:".encode("utf-8"))
+        hasher.update(arr.tobytes())
+    elif isinstance(obj, dict):
+        hasher.update(b"D:")
+        for k_item in sorted(obj.keys(), key=str):
+            hasher.update(repr(k_item).encode("utf-8"))
+            _update_cache_hash(hasher, obj[k_item])
+    elif isinstance(obj, (list, tuple)):
+        hasher.update(b"L:")
+        for item in obj:
+            _update_cache_hash(hasher, item)
+    else:
+        hasher.update(repr(obj).encode("utf-8"))
+
+
+class _BoundedCallableCache:
+    """Thread-safe bounded LRU cache with `.clear()` and deep-copy isolation."""
+
+    def __init__(self, compute_fn: Any, max_entries: int) -> None:
+        self._compute_fn = compute_fn
+        self._max_entries = int(max_entries)
+        self._store: OrderedDict[str, Any] = OrderedDict()
+        self._lock = threading.RLock()
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        hasher = hashlib.sha256(usedforsecurity=False)
+        _update_cache_hash(hasher, (args, kwargs))
+        key = hasher.hexdigest()
+        with self._lock:
+            if key in self._store:
+                self._store.move_to_end(key)
+                return copy.deepcopy(self._store[key])
+        result = self._compute_fn(*args, **kwargs)
+        with self._lock:
+            self._store[key] = copy.deepcopy(result)
+            self._store.move_to_end(key)
+            while len(self._store) > self._max_entries:
+                self._store.popitem(last=False)
+        return result
+
+    def clear(self) -> None:
+        """Clear all cached entries."""
+        with self._lock:
+            self._store.clear()
 
 
 def _cached_compute_2d_pac(
@@ -81,8 +158,7 @@ def _cached_compute_scalogram(  # pylint: disable=invalid-name
     )
 
 
-@st.cache_data(show_spinner=False, max_entries=64)
-def _cached_compute_cfc(
+def _compute_cfc_uncached(
     brainsense_td_data,
     low_freq,
     high_freq,
@@ -106,6 +182,9 @@ def _cached_compute_cfc(
     )
 
 
+_cached_compute_cfc = _BoundedCallableCache(
+    _compute_cfc_uncached, max_entries=64
+)
 DataProcessor.register_cache_clear_hook(_cached_compute_cfc.clear)
 
 
@@ -113,24 +192,27 @@ def _parse_json_bytes(uploaded_file_content: bytes | bytearray) -> dict:
     """Parse raw JSON bytes and compact streaming TimeDomainData buffers."""
     try:
         parsed = json.loads(uploaded_file_content.decode("utf-8"))
-        if isinstance(parsed, dict) and "_dbs_app_snapshot_meta" not in parsed:
+        if not isinstance(parsed, dict):
+            return {}
+        if "_dbs_app_snapshot_meta" not in parsed:
             compact_json_timedomain_buffers(parsed)
         return parsed
     except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
         return {}
 
 
-@st.cache_data(show_spinner="Loading and processing data...", max_entries=6)
-def _cached_parse_json_bytes(uploaded_file_content: bytes) -> dict:
-    """Parse and compact uploaded JSON bytes inside pure Streamlit cache."""
-    return _parse_json_bytes(uploaded_file_content)
+_cached_parse_json_bytes = _BoundedCallableCache(
+    _parse_json_bytes, max_entries=6
+)
 
 
 def _cached_load_and_process_data(uploaded_file_content: bytes) -> dict:
-    """Load data from an uploaded JSON file using Streamlit cache."""
+    """Load data from an uploaded JSON file using bounded LRU cache."""
     data = _cached_parse_json_bytes(uploaded_file_content)
     if not data:
-        st.error("Invalid JSON file. Please upload a valid JSON.")
+        st_mod = sys.modules.get("streamlit")
+        if st_mod is not None:
+            st_mod.error("Invalid JSON file. Please upload a valid JSON.")
     return data
 
 
@@ -212,11 +294,21 @@ class DataModel:
         self._snapshot_aggrid_rows = dict()
         self._snapshot_precomputed = dict()
         self._mcr_ranking_cache = dict()
+        self._dataset_fingerprint: Any = None
 
     @property
     def clinical_sidebar_summary(self) -> dict:
         """Return structured sidebar clinical summary metadata."""
         return self._clinical_sidebar_summary
+
+    @property
+    def dataset_fingerprint(self) -> Any:
+        """Return active dataset fingerprint stamped by the controller."""
+        return self._dataset_fingerprint
+
+    @dataset_fingerprint.setter
+    def dataset_fingerprint(self, value: Any) -> None:
+        self._dataset_fingerprint = value
 
     @property
     def is_snapshot_mode(self) -> bool:
@@ -317,82 +409,79 @@ class DataModel:
         """Tag records across modalities in a parsed JSON dict with filename."""
         if not isinstance(data, dict) or not fname:
             return
-        try:
-            sess_dt = str(data.get("SessionDate") or "") or str(
-                (data.get("DeviceInformation", {}).get("Final", {}) or {}).get(
-                    "DeviceDateTime"
-                )
-                or ""
-            )
-            preserve_existing = bool(
-                isinstance(data.get("_session_therapy_by_id"), dict)
-                and data.get("_session_therapy_by_id")
-            )
-            diag = data.get("DiagnosticData", {})
-            if isinstance(diag, dict):
-                lfp_logs = diag.get("LFPTrendLogs", {})
-                if isinstance(lfp_logs, dict):
-                    for date_dict in lfp_logs.values():
-                        if isinstance(date_dict, dict):
-                            for entries in date_dict.values():
-                                if isinstance(entries, list):
-                                    for rec in entries:
-                                        if isinstance(rec, dict) and not (
-                                            preserve_existing
-                                            and rec.get("_source_files")
-                                        ):
-                                            rec["_source_files"] = [fname]
-                for dkey in ("LfpFrequencySnapshotEvents", "EventLogs"):
-                    dlist = diag.get(dkey, [])
-                    if isinstance(dlist, list):
-                        for rec in dlist:
-                            if isinstance(rec, dict) and not (
-                                preserve_existing and rec.get("_source_files")
-                            ):
-                                rec["_source_files"] = [fname]
-            for key in cls._APPENDABLE_LIST_KEYS:
-                klist = data.get(key, [])
-                if isinstance(klist, list):
-                    for rec in klist:
-                        if isinstance(rec, dict):
-                            if not (
-                                preserve_existing and rec.get("_source_files")
-                            ):
-                                rec["_source_files"] = [fname]
-                            if (
-                                key == "Impedance"
-                                and sess_dt
-                                and "_session_date" not in rec
-                            ):
-                                rec["_session_date"] = sess_dt
+        dev_blk_t = data.get("DeviceInformation")
+        dev_fin_t = (
+            dev_blk_t.get("Final") if isinstance(dev_blk_t, dict) else None
+        )
+        sess_dt = cls._clean_text_field(data.get("SessionDate"), "") or (
+            cls._clean_text_field(dev_fin_t.get("DeviceDateTime"), "")
+            if isinstance(dev_fin_t, dict)
+            else ""
+        )
+        preserve_existing = bool(
+            isinstance(data.get("_session_therapy_by_id"), dict)
+            and data.get("_session_therapy_by_id")
+        )
+        diag = data.get("DiagnosticData", {})
+        if isinstance(diag, dict):
+            lfp_logs = diag.get("LFPTrendLogs", {})
+            if isinstance(lfp_logs, dict):
+                for date_dict in lfp_logs.values():
+                    if isinstance(date_dict, dict):
+                        for entries in date_dict.values():
+                            if isinstance(entries, list):
+                                for rec in entries:
+                                    if isinstance(rec, dict) and not (
+                                        preserve_existing
+                                        and rec.get("_source_files")
+                                    ):
+                                        rec["_source_files"] = [fname]
+            for dkey in ("LfpFrequencySnapshotEvents", "EventLogs"):
+                dlist = diag.get(dkey, [])
+                if isinstance(dlist, list):
+                    for rec in dlist:
+                        if isinstance(rec, dict) and not (
+                            preserve_existing and rec.get("_source_files")
+                        ):
+                            rec["_source_files"] = [fname]
+        for key in cls._APPENDABLE_LIST_KEYS:
+            klist = data.get(key, [])
+            if isinstance(klist, list):
+                for rec in klist:
+                    if isinstance(rec, dict):
+                        if not (preserve_existing and rec.get("_source_files")):
+                            rec["_source_files"] = [fname]
+                        if (
+                            key == "Impedance"
+                            and sess_dt
+                            and "_session_date" not in rec
+                        ):
+                            rec["_session_date"] = sess_dt
 
-            # Ensure each session file's active Groups.Final is represented in
-            # GroupHistory across multi-visit uploads.
-            final_groups = (data.get("Groups", {}) or {}).get("Final", [])
-            if (
-                sess_dt
-                and isinstance(final_groups, list)
-                and len(final_groups) > 0
-            ):
-                gh_list = data.get("GroupHistory")
-                if not isinstance(gh_list, list):
-                    gh_list = []
-                existing_gh_dates = {
-                    str(item.get("SessionDate") or item.get("DateTime") or "")
-                    for item in gh_list
-                    if isinstance(item, dict)
-                }
-                if sess_dt not in existing_gh_dates:
-                    gh_list.append(
-                        {
-                            "SessionDate": sess_dt,
-                            "Groups": final_groups,
-                            "_source_files": [fname],
-                        }
-                    )
-                    data["GroupHistory"] = gh_list
-        except (AttributeError, KeyError, TypeError, ValueError):
-            pass
+        # Ensure each session file's active Groups.Final is represented in
+        # GroupHistory across multi-visit uploads.
+        raw_groups = data.get("Groups")
+        final_groups = (
+            raw_groups.get("Final", []) if isinstance(raw_groups, dict) else []
+        )
+        if sess_dt and isinstance(final_groups, list) and len(final_groups) > 0:
+            gh_list = data.get("GroupHistory")
+            if not isinstance(gh_list, list):
+                gh_list = []
+            existing_gh_dates = {
+                str(item.get("SessionDate") or item.get("DateTime") or "")
+                for item in gh_list
+                if isinstance(item, dict)
+            }
+            if sess_dt not in existing_gh_dates:
+                gh_list.append(
+                    {
+                        "SessionDate": sess_dt,
+                        "Groups": final_groups,
+                        "_source_files": [fname],
+                    }
+                )
+                data["GroupHistory"] = gh_list
 
     def _load_from_snapshot_dict(
         self, snapshot_dict: dict, file_name: str = None
@@ -450,29 +539,61 @@ class DataModel:
         """Recompute legacy snapshot MCR payloads or flag for rerun."""
         if not isinstance(self._snapshot_precomputed, dict):
             return
+        archived_map: dict[str, dict[str, Any]] = {}
+
+        def _is_exp_payload(m_obj: dict[str, Any]) -> bool:
+            m_params = m_obj.get("params") or {}
+            return (
+                bool(m_obj.get("archived_experimental_result"))
+                or m_params.get("method") == "behnke_ring_normalized"
+                or any(
+                    isinstance(h_v, dict)
+                    and (
+                        h_v.get("archived_experimental_result")
+                        or h_v.get("is_experimental_extension")
+                        or h_v.get("active_single_method")
+                        == "behnke_ring_normalized"
+                        or h_v.get("method") == "behnke_ring_normalized"
+                    )
+                    for h_v in (m_obj.get("hemispheres") or {}).values()
+                )
+            )
+
+        def _sanitize_archived_exp(m_obj: dict[str, Any]) -> dict[str, Any]:
+            archived = copy.deepcopy(m_obj)
+            archived.pop("archived_mcr_data", None)
+            archived.pop("archived_mcr", None)
+            archived["archived_experimental_result"] = True
+            archived["requires_experimental_opt_in"] = True
+            if isinstance(archived.get("params"), dict):
+                archived["params"]["experimental_extensions_enabled"] = False
+                archived["params"]["archived_experimental_result"] = True
+            for h_v in (archived.get("hemispheres") or {}).values():
+                if isinstance(h_v, dict):
+                    h_v["archived_experimental_result"] = True
+                    h_v["requires_experimental_opt_in"] = True
+            return archived
+
+        raw_arch_map = self._snapshot_precomputed.get("archived_mcr")
+        if isinstance(raw_arch_map, dict):
+            for sub_k, sub_v in list(raw_arch_map.items()):
+                if isinstance(sub_v, dict) and "hemispheres" in sub_v:
+                    archived_map[str(sub_k)] = _sanitize_archived_exp(sub_v)
 
         def _handle_one_payload(
             mod_name: str, m_obj: dict[str, Any]
         ) -> dict[str, Any]:
-            if m_obj.get("schema_version") == "2.0":
+            if _is_exp_payload(m_obj):
+                if mod_name not in archived_map:
+                    archived_map[mod_name] = _sanitize_archived_exp(m_obj)
+                return copy.deepcopy(archived_map[mod_name])
+            m_params = m_obj.get("params") or {}
+            if m_obj.get("schema_version") == MCR_SCHEMA_VERSION:
                 return m_obj
-            raw_recs: list[Any] = []
-            for cand_mod in (
-                mod_name,
-                "BrainSense Survey",
-                "LFP Montage Time Domain",
-                "Indefinite Streaming",
-            ):
-                try:
-                    r_list = self.get_data(cand_mod)
-                    if isinstance(r_list, list) and r_list:
-                        raw_recs = r_list
-                        break
-                except (AttributeError, KeyError, TypeError, ValueError):
-                    pass
+            raw_recs = self.extract_unfiltered_mcr_timedomain_records(mod_name)
             if raw_recs:
                 return self.get_brainsense_monopolar_review_data(
-                    raw_recs, params=m_obj.get("params") or {}
+                    raw_recs, params=m_params
                 )
             flagged = copy.deepcopy(m_obj)
             flagged["legacy_mcr_snapshot"] = True
@@ -482,17 +603,88 @@ class DataModel:
             return flagged
 
         for mod_k, mod_v in list(self._snapshot_precomputed.items()):
-            if not isinstance(mod_v, dict):
+            if not isinstance(mod_v, dict) or mod_k == "archived_mcr":
                 continue
             if mod_k == "mcr":
                 for sub_k, sub_v in list(mod_v.items()):
                     if isinstance(sub_v, dict) and "hemispheres" in sub_v:
                         mod_v[sub_k] = _handle_one_payload(sub_k, sub_v)
                 continue
+            arch_sub = mod_v.get("archived_mcr_data")
+            if isinstance(arch_sub, dict) and "hemispheres" in arch_sub:
+                s_arch = _sanitize_archived_exp(arch_sub)
+                mod_v["archived_mcr_data"] = s_arch
+                archived_map.setdefault(str(mod_k), copy.deepcopy(s_arch))
             for m_field in ("mcr_data", "mcr_ranking"):
                 sub_m = mod_v.get(m_field)
                 if isinstance(sub_m, dict) and "hemispheres" in sub_m:
                     mod_v[m_field] = _handle_one_payload(mod_k, sub_m)
+
+        if archived_map:
+            self._snapshot_precomputed["archived_mcr"] = copy.deepcopy(
+                archived_map
+            )
+            for arch_k, arch_v in archived_map.items():
+                mod_slot = self._snapshot_precomputed.get(arch_k)
+                if isinstance(mod_slot, dict):
+                    mod_slot["archived_mcr_data"] = copy.deepcopy(arch_v)
+
+    def extract_unfiltered_mcr_timedomain_records(
+        self, preferred_mod: str = ""
+    ) -> list[Any]:
+        """Extract unfiltered time-domain records for MCR upgrade and EMR."""
+        cand_mods: list[str] = []
+        for cand in (
+            preferred_mod,
+            "BrainSense Survey",
+            "Indefinite Streaming",
+            "BrainSense Streaming",
+        ):
+            if cand and cand not in cand_mods:
+                cand_mods.append(cand)
+        j_data = getattr(self, "_json_data", None)
+        for cand_mod in cand_mods:
+            json_key = self.FIELDS_TO_CHECK.get(cand_mod)
+            raw_td = (
+                j_data.get(json_key)
+                if isinstance(j_data, dict) and json_key
+                else None
+            )
+            if isinstance(raw_td, list) and raw_td:
+                seen_dts = [
+                    dt_s
+                    for dt_s in dict.fromkeys(
+                        str(item.get("FirstPacketDateTime") or "")
+                        for item in raw_td
+                        if isinstance(item, dict)
+                    )
+                    if dt_s
+                ]
+                if seen_dts:
+                    sel_df = pd.DataFrame(
+                        [
+                            {"Recording": idx + 1, "Date Time": dt_s}
+                            for idx, dt_s in enumerate(seen_dts)
+                        ]
+                    )
+                    try:
+                        r_list = self.get_data(
+                            cand_mod,
+                            selected_records=sel_df,
+                            outlier_threshold=None,
+                            bandpass_filter={},
+                        )
+                        if isinstance(r_list, list) and r_list:
+                            return r_list
+                    except (AttributeError, KeyError, TypeError, ValueError):
+                        pass
+            try:
+                r_list_1arg = self.get_data(cand_mod)
+                if isinstance(r_list_1arg, list) and r_list_1arg:
+                    return r_list_1arg
+            except (AttributeError, KeyError, TypeError, ValueError):
+                pass
+        return []
 
     def load_and_process_data(
         self, uploaded_file_content: bytes, file_name: str = None
@@ -506,6 +698,16 @@ class DataModel:
         cached_data = _cached_load_and_process_data(uploaded_file_content)
         if not cached_data:
             raise ValueError("No data loaded. Please check the uploaded file.")
+        fname = file_name or "session.json"
+        self._dataset_fingerprint = (
+            (
+                fname,
+                len(uploaded_file_content),
+                hashlib.blake2b(
+                    uploaded_file_content, digest_size=8
+                ).hexdigest(),
+            ),
+        )
         if self.is_app_snapshot(cached_data):
             self._load_from_snapshot_dict(cached_data, file_name=file_name)
             return
@@ -515,7 +717,6 @@ class DataModel:
         self._snapshot_aggrid_rows = {}
         self._snapshot_precomputed = {}
         self._json_data = dict(cached_data)
-        fname = file_name or "session.json"
         self._loaded_file_names = [fname]
         if file_name:
             self._tag_json_source_file(self._json_data, file_name)
@@ -584,6 +785,7 @@ class DataModel:
             "snapshot_ui_state": self._snapshot_ui_state,
             "snapshot_aggrid_rows": self._snapshot_aggrid_rows,
             "snapshot_precomputed": self._snapshot_precomputed,
+            "dataset_fingerprint": self._dataset_fingerprint,
             "patient_names": list(patient_names or []),
         }
 
@@ -604,7 +806,20 @@ class DataModel:
         self._snapshot_ui_state = state["snapshot_ui_state"]
         self._snapshot_aggrid_rows = state["snapshot_aggrid_rows"]
         self._snapshot_precomputed = state["snapshot_precomputed"]
+        self._dataset_fingerprint = state.get("dataset_fingerprint")
         return list(state.get("patient_names", []))
+
+    def clone_detached_for_export(self) -> "DataModel":
+        """Create a detached DataModel copy safe for deferred export."""
+        cloned = self.__class__.__new__(self.__class__)
+        for attr_k, attr_v in self.__dict__.items():
+            if attr_k == "_mcr_ranking_cache":
+                cloned.__dict__[attr_k] = {}
+            else:
+                cloned.__dict__[attr_k] = (
+                    _get_report_exporter().detach_export_value(attr_v)
+                )
+        return cloned
 
     def load_and_process_multi(
         self,
@@ -637,6 +852,15 @@ class DataModel:
             parsed_s = _parse_json_bytes(file_contents[0])
             if self.is_app_snapshot(parsed_s):
                 fname_s = file_names[0] if file_names else "snapshot.json"
+                self._dataset_fingerprint = (
+                    (
+                        fname_s,
+                        len(file_contents[0]),
+                        hashlib.blake2b(
+                            file_contents[0], digest_size=8
+                        ).hexdigest(),
+                    ),
+                )
                 self._load_from_snapshot_dict(parsed_s, file_name=fname_s)
                 p_first = str(
                     self._patient_info.get("First Name", "") or ""
@@ -657,11 +881,15 @@ class DataModel:
             data = _parse_json_bytes(content)
             if not data:
                 return None
-            pat = data.get("PatientInformation", {}).get("Final", {})
+            pat_root = data.get("PatientInformation")
+            pat = pat_root.get("Final") if isinstance(pat_root, dict) else None
             if not isinstance(pat, dict) or not pat:
-                pat = (
-                    data.get("PatientInformation", {}).get("Initial", {}) or {}
+                pat_init = (
+                    pat_root.get("Initial")
+                    if isinstance(pat_root, dict)
+                    else None
                 )
+                pat = pat_init if isinstance(pat_init, dict) else {}
             first = str(pat.get("PatientFirstName", "") or "").strip()
             last = str(pat.get("PatientLastName", "") or "").strip()
             pname = f"{first} {last}".strip()
@@ -690,6 +918,10 @@ class DataModel:
         valid_results = [r for r in results if r is not None]
         if not valid_results:
             raise ValueError("No valid JSON data found in uploaded files.")
+        self._dataset_fingerprint = tuple(
+            (fn, len(fc), hashlib.blake2b(fc, digest_size=8).hexdigest())
+            for _, fc, fn in items
+        )
 
         # Sort chronologically by SessionDate (fallback to DeviceDateTime, then
         # upload index)
@@ -742,19 +974,21 @@ class DataModel:
         """
         if not isinstance(data, dict):
             return ""
-        sd = str(data.get("SessionDate") or "").strip()
-        ddt = str(
-            ((data.get("DeviceInformation") or {}).get("Final") or {}).get(
-                "DeviceDateTime"
-            )
-            or ""
-        ).strip()
-        dob = str(
-            ((data.get("PatientInformation") or {}).get("Final") or {}).get(
-                "PatientDateOfBirth"
-            )
-            or ""
-        ).strip()
+        sd = DataModel._clean_text_field(data.get("SessionDate"), "")
+        dev_blk = data.get("DeviceInformation")
+        dev_fin = dev_blk.get("Final") if isinstance(dev_blk, dict) else None
+        ddt = (
+            DataModel._clean_text_field(dev_fin.get("DeviceDateTime"), "")
+            if isinstance(dev_fin, dict)
+            else ""
+        )
+        pat_blk = data.get("PatientInformation")
+        pat_fin = pat_blk.get("Final") if isinstance(pat_blk, dict) else None
+        dob = (
+            DataModel._clean_text_field(pat_fin.get("PatientDateOfBirth"), "")
+            if isinstance(pat_fin, dict)
+            else ""
+        )
         sd_invalid = (
             not sd
             or (len(sd) >= 4 and sd[:4].isdigit() and int(sd[:4]) < 2005)
@@ -781,14 +1015,10 @@ class DataModel:
             "SenseChannelTests",
         ):
             fp = item.get("FirstPacketDateTime")
-            ch = item.get("Channel")
-            td = item.get("TimeDomainData")
             if fp:
                 return (
                     "td",
-                    str(fp),
-                    str(ch),
-                    len(td) if isinstance(td, (list, np.ndarray)) else 0,
+                    DataProcessor.compute_timedomain_record_id(item),
                 )
             return None
         if modality_key == "BrainSenseLfp":
@@ -977,7 +1207,11 @@ class DataModel:
             base["DiagnosticData"] = dict(base["DiagnosticData"])
         if isinstance(base["DiagnosticData"].get("LFPTrendLogs"), dict):
             base["DiagnosticData"]["LFPTrendLogs"] = {
-                h: {d: list(entries) for d, entries in dates.items()}
+                h: {
+                    d: list(entries)
+                    for d, entries in dates.items()
+                    if isinstance(entries, list)
+                }
                 for h, dates in base["DiagnosticData"]["LFPTrendLogs"].items()
                 if isinstance(dates, dict)
             }
@@ -1056,7 +1290,11 @@ class DataModel:
                 )
                 loc_v = (
                     self.safe_split(
-                        str(dev_f.get("NeurostimulatorLocation") or ""), ".", -1
+                        self._clean_text_field(
+                            dev_f.get("NeurostimulatorLocation"), ""
+                        ),
+                        ".",
+                        -1,
                     )
                     .replace("_", " ")
                     .title()
@@ -1115,30 +1353,34 @@ class DataModel:
                         entry["implant_date"] = imp_v
                     if loc_v and loc_v.lower() != "unknown":
                         entry["ipg_location"] = loc_v
-                    try:
-                        od_v = dev_f.get("OverdischargeCount")
-                        if od_v not in (None, "", "Unknown"):
-                            entry["overdischarge_count"] = int(float(od_v))
-                    except (TypeError, ValueError):
-                        pass
+                    od_f = self._finite_float(dev_f.get("OverdischargeCount"))
+                    if od_f is not None:
+                        entry["overdischarge_count"] = int(od_f)
                     if isinstance(bat_f, dict) and bat_f:
-                        bp_v = bat_f.get("BatteryPercentage")
-                        if isinstance(bp_v, (int, float)):
-                            entry["battery_pct"] = float(bp_v)
-                        bm_v = bat_f.get("EstimatedBatteryLifeMonths")
-                        if isinstance(bm_v, (int, float)):
-                            entry["battery_months"] = int(round(bm_v))
-                        bv_v = bat_f.get("BatteryVoltage")
-                        if isinstance(bv_v, (int, float)):
-                            entry["battery_voltage"] = float(bv_v)
+                        bp_f = self._finite_float(
+                            bat_f.get("BatteryPercentage")
+                        )
+                        if bp_f is not None:
+                            entry["battery_pct"] = bp_f
+                        bm_f = self._finite_float(
+                            bat_f.get("EstimatedBatteryLifeMonths")
+                        )
+                        if bm_f is not None:
+                            entry["battery_months"] = int(round(bm_f))
+                        bv_f = self._finite_float(bat_f.get("BatteryVoltage"))
+                        if bv_f is not None:
+                            entry["battery_voltage"] = bv_f
                         eri_v = self._format_clean_date(
                             bat_f.get("ERIDate"), include_time=False
                         )
                         if eri_v:
                             entry["eri_date"] = eri_v
-                        bst_v = self.safe_split(
-                            str(bat_f.get("BatteryStatus") or ""), ".", -1
-                        ).upper()
+                        raw_bst_f = bat_f.get("BatteryStatus")
+                        bst_v = (
+                            self.safe_split(raw_bst_f, ".", -1).upper()
+                            if isinstance(raw_bst_f, str) and raw_bst_f.strip()
+                            else ""
+                        )
                         if bst_v and bst_v != "UNKNOWN":
                             entry["battery_status"] = bst_v
                         entry["_latest_bat"] = dict(bat_f)
@@ -1210,8 +1452,6 @@ class DataModel:
             eff_other_dt = self._extract_effective_session_dt(other)
             if eff_other_dt:
                 base["SessionDate"] = eff_other_dt
-            elif other.get("SessionDate"):
-                base["SessionDate"] = other["SessionDate"]
             if other.get("SessionEndDate"):
                 base["SessionEndDate"] = other["SessionEndDate"]
             if (
@@ -1239,8 +1479,6 @@ class DataModel:
             # --- Merge Metadata (PatientInformation, DeviceInformation,
             # BatteryInformation, LeadConfiguration, Groups) ---
             for top_scalar in (
-                "ProgrammerTimezone",
-                "ProgrammerUtcOffset",
                 "ProgrammerLocale",
                 "ProgrammerVersion",
                 "DeviceName",
@@ -1248,6 +1486,17 @@ class DataModel:
             ):
                 if other.get(top_scalar) and not base.get(top_scalar):
                     base[top_scalar] = other[top_scalar]
+            other_off = other.get("ProgrammerUtcOffset")
+            if parse_utc_offset_minutes(other_off) is not None:
+                base["ProgrammerUtcOffset"] = other_off
+                if other.get("ProgrammerTimezone"):
+                    base["ProgrammerTimezone"] = other["ProgrammerTimezone"]
+            elif other_off and not base.get("ProgrammerUtcOffset"):
+                base["ProgrammerUtcOffset"] = other_off
+            if other.get("ProgrammerTimezone") and not base.get(
+                "ProgrammerTimezone"
+            ):
+                base["ProgrammerTimezone"] = other["ProgrammerTimezone"]
 
             other_pat = (
                 (other.get("PatientInformation") or {}).get("Final")
@@ -1290,7 +1539,9 @@ class DataModel:
                     else {}
                 )
                 base_sn = str(
-                    (base_dev or {}).get("NeurostimulatorSerialNumber") or ""
+                    base_dev.get("NeurostimulatorSerialNumber") or ""
+                    if isinstance(base_dev, dict)
+                    else ""
                 ).strip()
                 other_sn = str(
                     other_dev.get("NeurostimulatorSerialNumber") or ""
@@ -1300,8 +1551,11 @@ class DataModel:
                         other.get("DeviceInformation", {})
                     )
                     base["DeviceInformation"]["Final"] = dict(other_dev)
-                    base["BatteryInformation"] = dict(
-                        other.get("BatteryInformation") or {}
+                    other_bat_r = other.get("BatteryInformation")
+                    base["BatteryInformation"] = (
+                        dict(other_bat_r)
+                        if isinstance(other_bat_r, dict)
+                        else {}
                     )
                 else:
                     merged_dev = (
@@ -1318,13 +1572,9 @@ class DataModel:
                     if isinstance(other_bat, dict) and other_bat:
                         base["BatteryInformation"] = dict(other_bat)
 
-            other_lead = (
-                (other.get("LeadConfiguration") or {}).get("Final")
-                if isinstance(other.get("LeadConfiguration"), dict)
-                else None
-            )
-            if isinstance(other_lead, (list, dict)) and other_lead:
-                base["LeadConfiguration"] = dict(other["LeadConfiguration"])
+            other_leads = extract_lead_configuration_items(other)
+            if other_leads:
+                base["LeadConfiguration"] = {"Final": list(other_leads)}
 
             other_groups = (
                 (other.get("Groups") or {}).get("Final")
@@ -1664,12 +1914,15 @@ class DataModel:
 
     def get_patient_info(self):
         """Extract patient demographic metadata from Final JSON node."""
-        pat_info = (
-            self._json_data.get("PatientInformation", {}).get("Final", {})
+        raw_pi = (
+            self._json_data.get("PatientInformation")
             if isinstance(self._json_data, dict)
-            else {}
+            else None
         )
-        if not pat_info:
+        pat_info = (
+            raw_pi.get("Final") if isinstance(raw_pi, dict) else None
+        ) or {}
+        if not isinstance(pat_info, dict) or not pat_info:
             self._patient_info = {
                 "First Name": "Unknown",
                 "Last Name": "Unknown",
@@ -1680,136 +1933,164 @@ class DataModel:
                 "Clinician Notes": "Unknown",
             }
             return
+        raw_diag = pat_info.get("Diagnosis")
+        diag_str = self._clean_text_field(raw_diag)
         self._patient_info = {
-            "First Name": pat_info.get("PatientFirstName", "Unknown"),
-            "Last Name": pat_info.get("PatientLastName", "Unknown"),
-            "Gender": self.safe_split(
-                pat_info.get("PatientGender", "Unknown"), ".", -1
+            "First Name": self._clean_text_field(
+                pat_info.get("PatientFirstName")
             ),
-            "Birthday": pat_info.get("PatientDateOfBirth", "Unknown"),
-            "Diagnosis": self.safe_split(
-                pat_info.get("Diagnosis", "Unknown"), ".", 1
-            )
-            if "." in pat_info.get("Diagnosis", "Unknown")
-            else pat_info.get("Diagnosis", "Unknown"),
-            "Patient ID": pat_info.get("PatientId", "Unknown")
-            if pat_info.get("PatientId", "Unknown") != ""
-            else "undefined",
-            "Clinician Notes": pat_info.get("ClinicianNotes", "Unknown")
-            if pat_info.get("ClinicianNotes", "Unknown") != ""
-            else "undefined",
+            "Last Name": self._clean_text_field(
+                pat_info.get("PatientLastName")
+            ),
+            "Gender": self.safe_split(
+                self._clean_text_field(pat_info.get("PatientGender")), ".", -1
+            ),
+            "Birthday": self._clean_text_field(
+                pat_info.get("PatientDateOfBirth")
+            ),
+            "Diagnosis": self.safe_split(diag_str, ".", 1)
+            if "." in diag_str
+            else diag_str,
+            "Patient ID": self._clean_text_field(
+                pat_info.get("PatientId"), empty_str="undefined"
+            ),
+            "Clinician Notes": self._clean_text_field(
+                pat_info.get("ClinicianNotes"), empty_str="undefined"
+            ),
         }
 
     def get_device_info(self):
         """Extract programmer and IPG device metadata from JSON."""
-        self._dev_info["Programmer Time Zone"] = self._json_data.get(
-            "ProgrammerTimezone", "Unknown"
+        self._dev_info["Programmer Time Zone"] = self._clean_text_field(
+            self._json_data.get("ProgrammerTimezone")
         )
-        self._dev_info["Programmer UTC Offset"] = self._json_data.get(
-            "ProgrammerUtcOffset", "Unknown"
+        self._dev_info["Programmer UTC Offset"] = self._clean_text_field(
+            self._json_data.get("ProgrammerUtcOffset")
         )
-        self._dev_info["Programmer Locale"] = (
-            self._json_data.get("ProgrammerLocale")
-            or self._json_data.get("DeviceName")
-            or "Unknown"
-        )
-        self._dev_info["Programmer Version"] = (
-            self._json_data.get("ProgrammerVersion")
-            or self._json_data.get("ProgrammerName")
-            or "Unknown"
-        )
+        self._dev_info["Programmer Locale"] = self._clean_text_field(
+            self._json_data.get("ProgrammerLocale"), ""
+        ) or self._clean_text_field(self._json_data.get("DeviceName"))
+        self._dev_info["Programmer Version"] = self._clean_text_field(
+            self._json_data.get("ProgrammerVersion"), ""
+        ) or self._clean_text_field(self._json_data.get("ProgrammerName"))
 
-        tmp_dev_info = self._json_data.get("DeviceInformation", {}).get(
-            "Final", {}
+        raw_dev_info = self._json_data.get("DeviceInformation")
+        tmp_dev_info = (
+            raw_dev_info.get("Final")
+            if isinstance(raw_dev_info, dict)
+            else None
         )
-        self._dev_info["Neurostimulator"] = tmp_dev_info.get(
-            "Neurostimulator", "Unknown"
+        if not isinstance(tmp_dev_info, dict):
+            tmp_dev_info = {}
+        self._dev_info["Neurostimulator"] = self._clean_text_field(
+            tmp_dev_info.get("Neurostimulator")
         )
-        self._dev_info["Neurostimulator Model"] = tmp_dev_info.get(
-            "NeurostimulatorModel", "Unknown"
+        self._dev_info["Neurostimulator Model"] = self._clean_text_field(
+            tmp_dev_info.get("NeurostimulatorModel")
         )
-        self._dev_info["Neurostimulator Serial Number"] = tmp_dev_info.get(
-            "NeurostimulatorSerialNumber", "Unknown"
+        self._dev_info["Neurostimulator Serial Number"] = (
+            self._clean_text_field(
+                tmp_dev_info.get("NeurostimulatorSerialNumber")
+            )
         )
-        self._dev_info["Neurostimulator Location"] = self.safe_split(
-            tmp_dev_info.get("NeurostimulatorLocation", "Unknown"), ".", -1
+        self._dev_info["Neurostimulator Location"] = str(
+            self.safe_split(
+                self._clean_text_field(
+                    tmp_dev_info.get("NeurostimulatorLocation")
+                ),
+                ".",
+                -1,
+            )
         ).replace("_", " ")
-        self._dev_info["Implant Date"] = tmp_dev_info.get(
-            "ImplantDate", "Unknown"
+        self._dev_info["Implant Date"] = self._clean_text_field(
+            tmp_dev_info.get("ImplantDate")
         )
-        self._dev_info["Device Date Time"] = tmp_dev_info.get(
-            "DeviceDateTime", "Unknown"
-        )
-        self._dev_info["Overdischarge Count"] = tmp_dev_info.get(
-            "OverdischargeCount", "Unknown"
-        )
-        self._dev_info["Device Name"] = (
-            tmp_dev_info.get("DeviceName", "Unknown")
-            if tmp_dev_info.get("DeviceName", "Unknown") != ""
-            else "undefined"
+        self._dev_info["Device Date Time"] = self._clean_text_field(
+            tmp_dev_info.get("DeviceDateTime")
         )
 
-        tmp_battery_info = self._json_data.get("BatteryInformation", {})
-        self._akku_info["Battery Percentage"] = tmp_battery_info.get(
-            "BatteryPercentage", "Unknown"
+        def _clean_meta_num(val: Any) -> int | float | str:
+            f_val = self._finite_float(val)
+            if f_val is None:
+                return "Unknown"
+            return int(val) if isinstance(val, int) else f_val
+
+        self._dev_info["Overdischarge Count"] = _clean_meta_num(
+            tmp_dev_info.get("OverdischargeCount")
         )
-        self._akku_info["Estimated Battery Life Months"] = tmp_battery_info.get(
-            "EstimatedBatteryLifeMonths", "Unknown"
-        )
-        self._akku_info["Battery Voltage"] = tmp_battery_info.get(
-            "BatteryVoltage", "Unknown"
-        )
-        self._akku_info["ERI Date"] = tmp_battery_info.get("ERIDate", "Unknown")
-        self._akku_info["Battery Status"] = self.safe_split(
-            tmp_battery_info.get("BatteryStatus", "Unknown"), ".", -1
+        self._dev_info["Device Name"] = self._clean_text_field(
+            tmp_dev_info.get("DeviceName"), empty_str="undefined"
         )
 
-        # Robustly handle LeadConfiguration as a list of dicts (for left/right
-        # hemispheres)
-        tmp_lead_info = self._json_data.get("LeadConfiguration", {}).get(
-            "Final", []
+        raw_batt = self._json_data.get("BatteryInformation")
+        tmp_battery_info = raw_batt if isinstance(raw_batt, dict) else {}
+        self._akku_info["Battery Percentage"] = _clean_meta_num(
+            tmp_battery_info.get("BatteryPercentage")
         )
+        self._akku_info["Estimated Battery Life Months"] = _clean_meta_num(
+            tmp_battery_info.get("EstimatedBatteryLifeMonths")
+        )
+        self._akku_info["Battery Voltage"] = _clean_meta_num(
+            tmp_battery_info.get("BatteryVoltage")
+        )
+        self._akku_info["ERI Date"] = self._clean_text_field(
+            tmp_battery_info.get("ERIDate")
+        )
+        raw_bst = tmp_battery_info.get("BatteryStatus")
+        self._akku_info["Battery Status"] = (
+            self.safe_split(raw_bst, ".", -1)
+            if isinstance(raw_bst, str) and raw_bst.strip()
+            else "Unknown"
+        )
+
+        # Robustly handle LeadConfiguration (Final / Initial / top-level list)
         self._lead_config_info = {}
-
-        if isinstance(tmp_lead_info, dict):
-            # If it's a single dict, wrap in a list for uniformity
-            tmp_lead_info = [tmp_lead_info]
-
-        for lead in tmp_lead_info:
-            hemi = self.safe_split(lead.get("Hemisphere", "Unknown"), ".", -1)
-            hemi_key = None
-            if hemi.lower() == "left":
+        for lead in extract_lead_configuration_items(self._json_data):
+            hemi = str(
+                self.safe_split(
+                    self._clean_text_field(lead.get("Hemisphere")), ".", -1
+                )
+            )
+            hemi_u = hemi.upper()
+            if "LEFT" in hemi_u:
                 hemi_key = "Left hemisphere"
-            elif hemi.lower() == "right":
+            elif "RIGHT" in hemi_u:
                 hemi_key = "Right hemisphere"
             else:
                 hemi_key = hemi.capitalize()
 
             lead_info = {
-                "Model": self.safe_split(lead.get("Model", "Unknown"), ".", -1)
+                "Model": self.safe_split(
+                    self._clean_text_field(lead.get("Model")), ".", -1
+                )
                 or "Unknown",
                 "Lead Location": (
                     self.safe_split(
-                        lead.get("LeadLocation", "Unknown"), ".", -1
+                        self._clean_text_field(lead.get("LeadLocation")),
+                        ".",
+                        -1,
                     )
                     or "Unknown"
                 ).upper(),
                 "Electrode Number": DataProcessor.transform_channel(
                     self.safe_split(
-                        lead.get("ElectrodeNumber", "Unknown"), ".", -1
+                        self._clean_text_field(lead.get("ElectrodeNumber")),
+                        ".",
+                        -1,
                     )
                     or "Unknown"
                 )
                 or "Unknown",
                 "Tip Offset": DataProcessor.transform_channel(
-                    self.safe_split(lead.get("TipOffset", "Unknown"), ".", -1)
+                    self.safe_split(
+                        self._clean_text_field(lead.get("TipOffset")), ".", -1
+                    )
                     or "Unknown"
                 )
                 or "Unknown",
-                "Orientation In Degrees": lead.get(
-                    "OrientationInDegrees", "Unknown"
-                )
-                or "Unknown",
+                "Orientation In Degrees": _clean_meta_num(
+                    lead.get("OrientationInDegrees")
+                ),
             }
 
             self._lead_config_info[hemi_key] = lead_info
@@ -1817,9 +2098,38 @@ class DataModel:
         self.get_clinical_sidebar_summary()
 
     @staticmethod
+    def _clean_text_field(
+        val: Any, default: str = "Unknown", empty_str: str | None = None
+    ) -> str:
+        """Return non-empty string field or default (rejecting bool/numbers)."""
+        if not isinstance(val, str):
+            return default
+        s = val.strip()
+        if not s:
+            return empty_str if empty_str is not None else default
+        return s
+
+    @staticmethod
+    def _clean_num_val(
+        val: Any, min_val: float | None = None
+    ) -> int | float | None:
+        """Return finite int/float >= min_val (int-preserving), else None."""
+        f_val = DataModel._finite_float(val)
+        if f_val is None or (min_val is not None and f_val < min_val):
+            return None
+        return int(val) if isinstance(val, int) else f_val
+
+    @staticmethod
     def _clean_clinical_value(val) -> str:
-        """Return empty string if val is None, empty, or 'Unknown'."""
-        if val is None:
+        """Return empty string if None, bool, non-finite, or 'Unknown'."""
+        if val is None or isinstance(
+            val, (bool, np.bool_, dict, list, tuple, set)
+        ):
+            return ""
+        if (
+            isinstance(val, (int, float, np.integer, np.floating))
+            and DataModel._finite_float(val) is None
+        ):
             return ""
         s = str(val).strip()
         if s.lower() in ("", "unknown", "undefined", "none", "null", "n/a"):
@@ -1850,10 +2160,22 @@ class DataModel:
         return re.sub(r"(?<=[a-z])(?=[A-Z])", " ", s).replace("_", " ").strip()
 
     @classmethod
-    def _format_clean_date(cls, raw_dt, include_time: bool = False) -> str:
+    def _format_clean_date(
+        cls,
+        raw_dt,
+        include_time: bool = False,
+        utc_offset_minutes: int = 0,
+    ) -> str:
         s = cls._clean_clinical_value(raw_dt)
         if not s:
             return ""
+        mins = sanitize_utc_offset_minutes(utc_offset_minutes)
+        if "T" in s and (mins != 0 or "+" in s[10:] or "-" in s[10:]):
+            dt_sh = shift_datetime_obj(s, offset_minutes=mins)
+            if dt_sh is not None:
+                if include_time:
+                    return dt_sh.strftime("%Y-%m-%d %H:%M")
+                return dt_sh.strftime("%Y-%m-%d")
         s_clean = s.replace(".000Z", "").replace("Z", "").strip()
         if "T" in s_clean:
             d_part, t_part = s_clean.split("T", 1)
@@ -1861,6 +2183,24 @@ class DataModel:
                 return f"{d_part} {t_part[:5]}"
             return d_part
         return s_clean[:16] if include_time else s_clean[:10]
+
+    @property
+    def device_utc_offset_raw(self) -> str:
+        """Return raw `ProgrammerUtcOffset` from JSON or Device Info."""
+        raw_val = (
+            self._json_data.get("ProgrammerUtcOffset")
+            if isinstance(self._json_data, dict)
+            else None
+        )
+        if not raw_val and isinstance(self._dev_info, dict):
+            raw_val = self._dev_info.get("Programmer UTC Offset")
+        return str(raw_val or "").strip()
+
+    def resolve_display_timezone(
+        self, mode: object = "auto"
+    ) -> tuple[int, str, str]:
+        """Resolve `(offset_minutes, badge_label, source)` for this session."""
+        return resolve_display_timezone(mode, self.device_utc_offset_raw)
 
     @staticmethod
     def _format_electrode_circuit_clean(elec_list) -> str:
@@ -1906,6 +2246,69 @@ class DataModel:
         )
         return f"{'·'.join(caths)}⁻ → {ret_s}⁺"
 
+    @staticmethod
+    def _select_latest_impedance_visit(imp_list: list) -> dict:
+        """Select latest impedance visit with measurements or firmware alert."""
+        fallback: dict = {}
+        for item in reversed(imp_list):
+            if not isinstance(item, dict):
+                continue
+            if not fallback:
+                fallback = item
+            raw_st = clean_enum_token(item.get("ImpedanceStatus"), "")
+            if raw_st not in ("", "OK", "NORMAL", "NOMINAL"):
+                return item
+            raw_hemis = item.get("Hemisphere")
+            for h_e in raw_hemis if isinstance(raw_hemis, list) else ():
+                if not isinstance(h_e, dict):
+                    continue
+                s_i = h_e.get("SessionImpedance")
+                if isinstance(s_i, dict):
+                    for mk in ("Monopolar", "Bipolar"):
+                        m_list = s_i.get(mk)
+                        if isinstance(m_list, list) and any(
+                            isinstance(m_e, dict) for m_e in m_list
+                        ):
+                            return item
+        return fallback
+
+    @staticmethod
+    def _finite_float(val: Any) -> float | None:
+        """Coerce numeric value to finite float, excluding bool/non-finite."""
+        if val is None or isinstance(val, (bool, np.bool_)):
+            return None
+        try:
+            f_val = float(val)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return f_val if np.isfinite(f_val) else None
+
+    @staticmethod
+    def _positive_short_thr(val: Any) -> int | None:
+        """Return positive finite integer short threshold, excluding bools."""
+        f_val = DataModel._finite_float(val)
+        if f_val is None or int(f_val) <= 0:
+            return None
+        return int(f_val)
+
+    @staticmethod
+    def _positive_sample_rate(val: Any) -> float | None:
+        """Return positive finite sample rate in Hz, excluding bools."""
+        fs_f = DataModel._finite_float(val)
+        return fs_f if (fs_f is not None and fs_f > 0.0) else None
+
+    @staticmethod
+    def _safe_duration_sec(samples: Any, sample_rate: Any) -> float | None:
+        """Compute recording duration in seconds if samples and fs are valid."""
+        if not isinstance(samples, (list, tuple, np.ndarray)) or (
+            len(samples) == 0
+        ):
+            return None
+        fs_f = DataModel._finite_float(sample_rate)
+        if fs_f is not None and fs_f > 0.0:
+            return len(samples) / fs_f
+        return None
+
     def get_clinical_sidebar_summary(self) -> dict:
         """
         Synthesize clinician-oriented daily clinic summary for the sidebar:
@@ -1943,8 +2346,12 @@ class DataModel:
 
         # Session date & multi-file / export / calendar-day scope
         sess_raw = self._extract_effective_session_dt(raw) or (
-            self._clean_clinical_value(raw.get("SessionDate"))
-            or self._clean_clinical_value(dev.get("Device Date Time"))
+            self._clean_clinical_value(
+                self._clean_text_field(raw.get("SessionDate"), "")
+            )
+            or self._clean_clinical_value(
+                self._clean_text_field(dev.get("Device Date Time"), "")
+            )
         )
         sess_dt_str = self._format_clean_date(sess_raw, include_time=True)
         sess_date_only = self._format_clean_date(sess_raw, include_time=False)
@@ -2092,6 +2499,9 @@ class DataModel:
                 "percept_rc_compatible": lead_spec.percept_rc_compatible
                 if lead_spec is not None
                 else True,
+                "short_ohm_threshold": int(lead_spec.short_ohm_threshold)
+                if lead_spec is not None
+                else 250,
                 "target": loc_disp or "—",
                 "contacts": el_num or "—",
                 "tip_offset": tip_off,
@@ -2118,16 +2528,8 @@ class DataModel:
             if isinstance(raw.get("Stimulation"), dict)
             else {}
         )
-        init_stim = (
-            str(stim_obj.get("InitialStimStatus", ""))
-            .rsplit(".", maxsplit=1)[-1]
-            .upper()
-        )
-        final_stim = (
-            str(stim_obj.get("FinalStimStatus", ""))
-            .rsplit(".", maxsplit=1)[-1]
-            .upper()
-        )
+        init_stim = clean_enum_token(stim_obj.get("InitialStimStatus"))
+        final_stim = clean_enum_token(stim_obj.get("FinalStimStatus"))
         stim_status = final_stim or init_stim or ""
         stim_changed = bool(
             init_stim and final_stim and init_stim != final_stim
@@ -2140,21 +2542,23 @@ class DataModel:
             for g in grp_list:
                 if not isinstance(g, dict):
                     continue
-                gid_raw = str(g.get("GroupId") or "")
                 gid_short = (
-                    gid_raw.rsplit(".", maxsplit=1)[-1]
+                    clean_enum_token(g.get("GroupId"))
                     .replace("GROUP_", "")
                     .strip()
                     or "?"
                 )
                 gname = self._clean_clinical_value(g.get("GroupName"))
+                has_act_flag = "ActiveGroup" in g or "Active" in g
                 is_act = bool(g.get("ActiveGroup") or g.get("Active"))
                 ps = (
                     g.get("ProgramSettings", {})
                     if isinstance(g.get("ProgramSettings"), dict)
                     else {}
                 )
-                grp_rate = ps.get("RateInHertz")
+                grp_rate = self._clean_num_val(
+                    ps.get("RateInHertz"), min_val=1e-9
+                )
                 hemis_data = {}
                 for h_lbl, h_json_k in (
                     ("Left", "LeftHemisphere"),
@@ -2172,33 +2576,41 @@ class DataModel:
                     ):
                         p0 = h_prog_list[0]
                         amp = p0.get("AmplitudeInMilliAmps")
-                        pw = (
-                            p0.get("PulseWidthInMicroSecond")
-                            if p0.get("PulseWidthInMicroSecond") is not None
-                            else p0.get("PulseWidthInMicroSeconds")
+                        pw = self._clean_num_val(
+                            p0.get("PulseWidthInMicroSecond"), min_val=1e-9
+                        ) or self._clean_num_val(
+                            p0.get("PulseWidthInMicroSeconds"), min_val=1e-9
                         )
-                        rt = p0.get("RateInHertz") or grp_rate
+                        rt = (
+                            self._clean_num_val(
+                                p0.get("RateInHertz"), min_val=1e-9
+                            )
+                            or grp_rate
+                        )
                         circ = self._format_electrode_circuit_clean(
                             p0.get("ElectrodeState")
                         )
-                        lo_lim = p0.get("LowerLimitInMilliAmps")
-                        up_lim = p0.get("UpperLimitInMilliAmps")
+                        lo_lim = self._clean_num_val(
+                            p0.get("LowerLimitInMilliAmps"), min_val=0.0
+                        )
+                        up_lim = self._clean_num_val(
+                            p0.get("UpperLimitInMilliAmps"), min_val=0.0
+                        )
                         lim_s = (
                             f"{lo_lim}–{up_lim} mA"
                             if (lo_lim is not None and up_lim is not None)
                             else ""
                         )
                         hemis_data[h_lbl] = {
-                            "amp_ma": float(amp)
-                            if isinstance(amp, (int, float))
-                            else None,
+                            "amp_ma": self._finite_float(amp),
                             "pw_us": pw,
                             "rate_hz": rt,
                             "circuit": circ,
                             "limits": lim_s,
                             "sensing": None,
                         }
-                for sc in ps.get("SensingChannel") or []:
+                raw_sc = ps.get("SensingChannel")
+                for sc in raw_sc if isinstance(raw_sc, list) else ():
                     if not isinstance(sc, dict):
                         continue
                     h_loc = str(sc.get("HemisphereLocation", "")).upper()
@@ -2211,19 +2623,22 @@ class DataModel:
                         continue
                     if h_lbl not in hemis_data:
                         amp = sc.get("SuspendAmplitudeInMilliAmps")
-                        pw = (
-                            sc.get("PulseWidthInMicroSecond")
-                            if sc.get("PulseWidthInMicroSecond") is not None
-                            else sc.get("PulseWidthInMicroSeconds")
+                        pw = self._clean_num_val(
+                            sc.get("PulseWidthInMicroSecond"), min_val=1e-9
+                        ) or self._clean_num_val(
+                            sc.get("PulseWidthInMicroSeconds"), min_val=1e-9
                         )
-                        rt = sc.get("RateInHertz") or grp_rate
+                        rt = (
+                            self._clean_num_val(
+                                sc.get("RateInHertz"), min_val=1e-9
+                            )
+                            or grp_rate
+                        )
                         circ = self._format_electrode_circuit_clean(
                             sc.get("ElectrodeState")
                         )
                         hemis_data[h_lbl] = {
-                            "amp_ma": float(amp)
-                            if isinstance(amp, (int, float))
-                            else None,
+                            "amp_ma": self._finite_float(amp),
                             "pw_us": pw,
                             "rate_hz": rt,
                             "circuit": circ,
@@ -2233,31 +2648,25 @@ class DataModel:
                     ch_s = DataProcessor.transform_channel(
                         str(sc.get("Channel", "")).rsplit(".", maxsplit=1)[-1]
                     ).replace("-and-", "-")
-                    bs_st = (
-                        str(sc.get("BrainSensingStatus", ""))
-                        .rsplit(".", maxsplit=1)[-1]
-                        .upper()
-                    )
-                    ad_st = (
-                        str(sc.get("AdaptiveTherapyStatus", ""))
-                        .rsplit(".", maxsplit=1)[-1]
-                        .upper()
-                    )
+                    bs_st = clean_enum_token(sc.get("BrainSensingStatus"))
+                    ad_st = clean_enum_token(sc.get("AdaptiveTherapyStatus"))
                     ss = (
                         sc.get("SensingSetup", {})
                         if isinstance(sc.get("SensingSetup"), dict)
                         else {}
                     )
                     foi = ss.get("FrequencyInHertz")
-                    lo_th = sc.get("LowerLfpThreshold")
-                    up_th = sc.get("UpperLfpThreshold")
+                    lo_th = self._clean_num_val(
+                        sc.get("LowerLfpThreshold"), min_val=0.0
+                    )
+                    up_th = self._clean_num_val(
+                        sc.get("UpperLfpThreshold"), min_val=0.0
+                    )
                     hemis_data[h_lbl]["sensing"] = {
                         "channel": ch_s,
                         "brain_sensing_status": bs_st,
                         "adaptive_status": ad_st,
-                        "foi_hz": float(foi)
-                        if isinstance(foi, (int, float))
-                        else None,
+                        "foi_hz": self._finite_float(foi),
                         "lower_thr": lo_th,
                         "upper_thr": up_th,
                     }
@@ -2266,6 +2675,7 @@ class DataModel:
                         "group_id": gid_short,
                         "group_name": gname,
                         "active": is_act,
+                        "has_active_flag": has_act_flag,
                         "rate_hz": grp_rate,
                         "hemispheres": hemis_data,
                     }
@@ -2284,13 +2694,15 @@ class DataModel:
             if isinstance(gh, list) and gh and isinstance(gh[-1], dict):
                 final_groups = _parse_group_list(gh[-1].get("Groups") or [])
 
+        has_fin_flag = any(g.get("has_active_flag") for g in final_groups)
         active_final_grp = next(
             (g for g in final_groups if g.get("active")),
-            final_groups[0] if final_groups else None,
+            final_groups[0] if (final_groups and not has_fin_flag) else None,
         )
+        has_init_flag = any(g.get("has_active_flag") for g in init_groups)
         active_init_grp = next(
             (g for g in init_groups if g.get("active")),
-            init_groups[0] if init_groups else None,
+            init_groups[0] if (init_groups and not has_init_flag) else None,
         )
 
         # Attach Initial -> Final amplitude deltas onto active_final_grp
@@ -2369,33 +2781,12 @@ class DataModel:
         except (TypeError, ValueError, OverflowError):
             overdischarge_int = 0
 
-        batt_pct_raw = akku.get("Battery Percentage")
-        try:
-            batt_pct = (
-                float(batt_pct_raw)
-                if batt_pct_raw not in (None, "Unknown", "")
-                else None
-            )
-        except (TypeError, ValueError, OverflowError):
-            batt_pct = None
-        batt_months_raw = akku.get("Estimated Battery Life Months")
-        try:
-            batt_months = (
-                int(float(batt_months_raw))
-                if batt_months_raw not in (None, "Unknown", "")
-                else None
-            )
-        except (TypeError, ValueError, OverflowError):
-            batt_months = None
-        batt_volt_raw = akku.get("Battery Voltage")
-        try:
-            batt_voltage = (
-                float(batt_volt_raw)
-                if batt_volt_raw not in (None, "Unknown", "")
-                else None
-            )
-        except (TypeError, ValueError, OverflowError):
-            batt_voltage = None
+        batt_pct = self._finite_float(akku.get("Battery Percentage"))
+        batt_months_f = self._finite_float(
+            akku.get("Estimated Battery Life Months")
+        )
+        batt_months = int(batt_months_f) if batt_months_f is not None else None
+        batt_voltage = self._finite_float(akku.get("Battery Voltage"))
         eri_date_str = self._format_clean_date(
             akku.get("ERI Date"), include_time=False
         )
@@ -2452,50 +2843,90 @@ class DataModel:
             "n_visits": len(imp_list) if isinstance(imp_list, list) else 0,
         }
         if isinstance(imp_list, list) and imp_list:
-            latest_imp = imp_list[-1] if isinstance(imp_list[-1], dict) else {}
-            imp_st = (
-                str(latest_imp.get("ImpedanceStatus", ""))
-                .rsplit(".", maxsplit=1)[-1]
-                .upper()
-                or "OK"
+            latest_imp = self._select_latest_impedance_visit(imp_list)
+            imp_st = clean_enum_token(latest_imp.get("ImpedanceStatus"), "OK")
+            default_short_thr = max(
+                (
+                    sthr
+                    for lv in clean_leads.values()
+                    if isinstance(lv, Mapping)
+                    for sthr in (
+                        self._positive_short_thr(lv.get("short_ohm_threshold")),
+                    )
+                    if sthr is not None
+                ),
+                default=250,
             )
-            mono_vals = []
-            flagged = []
-            for h_entry in latest_imp.get("Hemisphere") or []:
+            mono_vals: list[float] = []
+            bipolar_vals: list[float] = []
+            flagged: list[str] = []
+
+            def _clean_imp_elec(raw_e: Any) -> str:
+                tok = str(raw_e or "").rsplit(".", maxsplit=1)[-1]
+                return re.sub(
+                    r"^(?:Sensight|SenSight|Electrode|Lead1|Lead2)_",
+                    "",
+                    tok,
+                    flags=re.IGNORECASE,
+                )
+
+            raw_imp_hemis = latest_imp.get("Hemisphere")
+            for h_entry in (
+                raw_imp_hemis if isinstance(raw_imp_hemis, list) else ()
+            ):
                 if not isinstance(h_entry, dict):
                     continue
+                h_raw_s = str(h_entry.get("Hemisphere") or "").upper()
                 h_nm = (
-                    str(h_entry.get("Hemisphere", ""))
-                    .rsplit(".", maxsplit=1)[-1]
-                    .capitalize()
+                    "Left"
+                    if "LEFT" in h_raw_s
+                    else ("Right" if "RIGHT" in h_raw_s else "")
+                )
+                h_pfx = h_nm[0] if h_nm else "?"
+                hemi_lv = clean_leads.get(f"{h_nm} hemisphere")
+                raw_sthr = (
+                    self._positive_short_thr(hemi_lv.get("short_ohm_threshold"))
+                    if isinstance(hemi_lv, Mapping)
+                    else None
+                )
+                short_thr = (
+                    raw_sthr if raw_sthr is not None else default_short_thr
                 )
                 s_imp = (
                     h_entry.get("SessionImpedance", {})
                     if isinstance(h_entry.get("SessionImpedance"), dict)
                     else {}
                 )
-                for m_item in s_imp.get("Monopolar") or []:
+                raw_mono = s_imp.get("Monopolar")
+                for m_item in raw_mono if isinstance(raw_mono, list) else ():
                     if not isinstance(m_item, dict):
                         continue
-                    rv = m_item.get("ResultValue")
-                    if isinstance(rv, (int, float)):
-                        mono_vals.append(float(rv))
-                        if rv > 4000 or rv < 250:
-                            e2_raw = str(m_item.get("Electrode2", "")).rsplit(
-                                ".", maxsplit=1
-                            )[-1]
-                            c_lbl = re.sub(
-                                r"^(?:Sensight|SenSight|Electrode|Lead1|"
-                                r"Lead2)_",
-                                "",
-                                e2_raw,
-                                flags=re.IGNORECASE,
+                    rv_f = self._finite_float(m_item.get("ResultValue"))
+                    if rv_f is not None:
+                        mono_vals.append(rv_f)
+                        if rv_f > 4000 or rv_f < short_thr:
+                            e1_c = _clean_imp_elec(m_item.get("Electrode1"))
+                            e2_c = _clean_imp_elec(m_item.get("Electrode2"))
+                            c_lbl = e1_c if "CASE" in e2_c.upper() else e2_c
+                            flagged.append(f"{h_pfx}:{c_lbl} ({int(rv_f):,} Ω)")
+                raw_bip = s_imp.get("Bipolar")
+                for b_item in raw_bip if isinstance(raw_bip, list) else ():
+                    if not isinstance(b_item, dict):
+                        continue
+                    rv_f = self._finite_float(b_item.get("ResultValue"))
+                    if rv_f is not None:
+                        bipolar_vals.append(rv_f)
+                        if rv_f > 4000 or rv_f < short_thr:
+                            b1_c = _clean_imp_elec(b_item.get("Electrode1"))
+                            b2_c = _clean_imp_elec(b_item.get("Electrode2"))
+                            flagged.append(
+                                f"{h_pfx}:{b1_c}–{b2_c} ({int(rv_f):,} Ω)"
                             )
-                            flagged.append(f"{h_nm[0]}:{c_lbl} ({int(rv):,} Ω)")
-            imp_summary["available"] = True
-            imp_summary["status"] = (
-                "ALERT" if (flagged or imp_st not in ("OK", "")) else "OK"
+            fw_alert = imp_st not in ("OK", "NORMAL", "NOMINAL", "")
+            imp_summary["available"] = bool(
+                mono_vals or bipolar_vals or fw_alert
             )
+            imp_summary["status"] = "ALERT" if (flagged or fw_alert) else "OK"
             imp_summary["raw_status"] = imp_st
             imp_summary["min_mono_ohm"] = (
                 int(min(mono_vals)) if mono_vals else None
@@ -2522,6 +2953,8 @@ class DataModel:
                 "n_unique_days": n_unique_days,
                 "date_range_short": date_range_short,
                 "visit_span": visit_span_str,
+                "session_date_raw": sess_raw,
+                "session_dates_raw": raw_sess_list,
                 "implant_date": implant_date_str,
                 "implant_duration": implant_duration_str,
             },
@@ -2637,9 +3070,10 @@ class DataModel:
         summary = []
         for field_name, field_path in self.FIELDS_TO_CHECK.items():
             value = self.get_nested_field(self._json_data, field_path)
-            status = "Found" if value else "Missing"
+            has_val = isinstance(value, (dict, list)) and bool(value)
+            status = "Found" if has_val else "Missing"
             summary.append({"Field": field_name, "Status": status})
-            if value:
+            if has_val:
                 found_fields.append(field_name)
 
         for hidden_field in ("Groups", "Calibration Tests"):
@@ -2751,6 +3185,8 @@ class DataModel:
                 for ev in event_logs
             )
             for event in event_logs:
+                if not isinstance(event, dict):
+                    continue
                 if (
                     not filter_by_selected_dates
                     or (event.get("DateTime") or "").split("T")[0]
@@ -2763,6 +3199,8 @@ class DataModel:
                     sense_ids = []
                     if isinstance(lfp_snapshot, dict):
                         for hemi_key, hemi_val in lfp_snapshot.items():
+                            if not isinstance(hemi_val, dict):
+                                continue
                             hemi_name = hemi_key.split(".")[
                                 -1
                             ]  # e.g., "Left" or "Right"
@@ -2808,50 +3246,61 @@ class DataModel:
         """
         threshold_records = []
 
+        def _collect_from_groups(grp_list: Any, sess_dt: Any) -> None:
+            if not isinstance(grp_list, list):
+                return
+            for group in grp_list:
+                if not isinstance(group, dict) or not group.get("ActiveGroup"):
+                    continue
+                ps_g = group.get("ProgramSettings")
+                sc_list = (
+                    ps_g.get("SensingChannel")
+                    if isinstance(ps_g, dict)
+                    else None
+                )
+                if not isinstance(sc_list, list):
+                    continue
+                for sc in sc_list:
+                    if not isinstance(sc, dict):
+                        continue
+                    status = (
+                        str(sc.get("AdaptiveTherapyStatus") or "")
+                        .rsplit(".", maxsplit=1)[-1]
+                        .upper()
+                    )
+                    if status in ("NOT_CONFIGURED", "DISABLED", "OFF"):
+                        continue
+                    upper = sc.get("UpperLfpThreshold")
+                    lower = sc.get("LowerLfpThreshold")
+                    if upper is not None or lower is not None:
+                        ch_tok = str(sc.get("Channel") or "").rsplit(
+                            ".", maxsplit=1
+                        )[-1]
+                        hemi_tok = str(
+                            sc.get("HemisphereLocation") or ""
+                        ).rsplit(".", maxsplit=1)[-1]
+                        threshold_records.append(
+                            {
+                                "SessionDate": sess_dt,
+                                "HemisphereLocation": hemi_tok.capitalize(),
+                                "Channel": DataProcessor.transform_channel(
+                                    ch_tok
+                                ),
+                                "UpperLfpThreshold": upper,
+                                "LowerLfpThreshold": lower,
+                            }
+                        )
+
         # 1. Try GroupHistory first for dynamic session threshold history
         group_history = self._json_data.get("GroupHistory", [])
-        if isinstance(group_history, list) and len(group_history) > 0:
+        if isinstance(group_history, list) and group_history:
             for session in group_history:
+                if not isinstance(session, dict):
+                    continue
                 session_date = session.get("SessionDate") or session.get(
                     "DateTime"
                 )
-                groups = session.get("Groups", [])
-                for group in groups:
-                    if group.get("ActiveGroup"):
-                        sensing_channels = group.get("ProgramSettings", {}).get(
-                            "SensingChannel", []
-                        )
-                        for sc in sensing_channels:
-                            status = (
-                                (sc.get("AdaptiveTherapyStatus") or "")
-                                .split(".")[-1]
-                                .upper()
-                            )
-                            if status in ["NOT_CONFIGURED", "DISABLED", "OFF"]:
-                                continue
-                            upper = sc.get("UpperLfpThreshold")
-                            lower = sc.get("LowerLfpThreshold")
-                            if upper is not None or lower is not None:
-                                ch_tok = (sc.get("Channel") or "").rsplit(
-                                    ".", maxsplit=1
-                                )[-1]
-                                threshold_records.append(
-                                    {
-                                        "SessionDate": session_date,
-                                        "HemisphereLocation": sc.get(
-                                            "HemisphereLocation", ""
-                                        )
-                                        .rsplit(".", maxsplit=1)[-1]
-                                        .capitalize(),
-                                        "Channel": (
-                                            DataProcessor.transform_channel(
-                                                ch_tok
-                                            )
-                                        ),
-                                        "UpperLfpThreshold": upper,
-                                        "LowerLfpThreshold": lower,
-                                    }
-                                )
+                _collect_from_groups(session.get("Groups"), session_date)
 
         # 2. Fallback to Groups.Final / Groups.Initial if GroupHistory yields no
         # active threshold records
@@ -2864,43 +3313,7 @@ class DataModel:
                 groups = self.get_nested_field(
                     self._json_data, "Groups.Initial"
                 )
-            if isinstance(groups, list):
-                for group in groups:
-                    if group.get("ActiveGroup"):
-                        sensing_channels = group.get("ProgramSettings", {}).get(
-                            "SensingChannel", []
-                        )
-                        for sc in sensing_channels:
-                            status = (
-                                (sc.get("AdaptiveTherapyStatus") or "")
-                                .rsplit(".", maxsplit=1)[-1]
-                                .upper()
-                            )
-                            if status in ["NOT_CONFIGURED", "DISABLED", "OFF"]:
-                                continue
-                            upper = sc.get("UpperLfpThreshold")
-                            lower = sc.get("LowerLfpThreshold")
-                            if upper is not None or lower is not None:
-                                ch_tok = (sc.get("Channel") or "").rsplit(
-                                    ".", maxsplit=1
-                                )[-1]
-                                threshold_records.append(
-                                    {
-                                        "SessionDate": None,
-                                        "HemisphereLocation": sc.get(
-                                            "HemisphereLocation", ""
-                                        )
-                                        .rsplit(".", maxsplit=1)[-1]
-                                        .capitalize(),
-                                        "Channel": (
-                                            DataProcessor.transform_channel(
-                                                ch_tok
-                                            )
-                                        ),
-                                        "UpperLfpThreshold": upper,
-                                        "LowerLfpThreshold": lower,
-                                    }
-                                )
+            _collect_from_groups(groups, None)
 
         return threshold_records
 
@@ -2938,7 +3351,8 @@ class DataModel:
         aDBS Thresholds, Frequency Spectrum, and Source File as a DataFrame for
         user selection.
         """
-        group_history = self._json_data.get("GroupHistory", [])
+        raw_gh = self._json_data.get("GroupHistory")
+        group_history = raw_gh if isinstance(raw_gh, list) else []
 
         rows = []
 
@@ -2952,40 +3366,48 @@ class DataModel:
                 if isinstance(src_files, list) and src_files
                 else None
             )
-            groups = session.get("Groups", [])
+            raw_grps = session.get("Groups")
+            groups = raw_grps if isinstance(raw_grps, list) else []
             # Check if any SensingChannel in any group has SensingSetup with
             # non-empty SignalFrequencies
             has_freq_spectrum = any(
-                any(
-                    sc.get("SensingSetup")
-                    and sc["SensingSetup"].get("ChannelSignalResult")
-                    and sc["SensingSetup"]["ChannelSignalResult"].get(
+                isinstance(sc, dict)
+                and isinstance(sc.get("SensingSetup"), dict)
+                and isinstance(
+                    sc["SensingSetup"].get("ChannelSignalResult"), dict
+                )
+                and bool(
+                    sc["SensingSetup"]["ChannelSignalResult"].get(
                         "SignalFrequencies"
-                    )
-                    and len(
-                        sc["SensingSetup"]["ChannelSignalResult"][
-                            "SignalFrequencies"
-                        ]
-                    )
-                    > 0
-                    for sc in group.get("ProgramSettings", {}).get(
-                        "SensingChannel", []
                     )
                 )
                 for group in groups
                 if isinstance(group, dict)
+                and isinstance(group.get("ProgramSettings"), dict)
+                and isinstance(
+                    group["ProgramSettings"].get("SensingChannel"), list
+                )
+                for sc in group["ProgramSettings"]["SensingChannel"]
             )
             for group in groups:
                 if not isinstance(group, dict):
                     continue
-                group_id = str(group.get("GroupId") or "")
-                group_name = group.get("GroupName", None)
-                active = bool(group.get("ActiveGroup", False))
-                program_settings = group.get("ProgramSettings", {}) or {}
-                sensing_channels = (
-                    program_settings.get("SensingChannel", []) or []
+                group_id = clean_enum_token(group.get("GroupId"))
+                group_name = (
+                    self._clean_clinical_value(group.get("GroupName")) or None
                 )
-                group_id_short = group_id.split("_")[-1] if group_id else ""
+                active = bool(group.get("ActiveGroup", False))
+                raw_ps = group.get("ProgramSettings")
+                program_settings = raw_ps if isinstance(raw_ps, dict) else {}
+                raw_sc = program_settings.get("SensingChannel")
+                sensing_channels = (
+                    [sc for sc in raw_sc if isinstance(sc, dict)]
+                    if isinstance(raw_sc, list)
+                    else []
+                )
+                group_id_short = (
+                    group_id.rsplit("_", maxsplit=1)[-1] if group_id else ""
+                )
 
                 # Summarize active group stimulation & aDBS parameters if this
                 # group is active
@@ -2999,23 +3421,33 @@ class DataModel:
                         ).replace(" → ", "→")
                         return f" [{c_str}]" if c_str else ""
 
-                    grp_rate = program_settings.get("RateInHertz")
+                    grp_rate = self._clean_num_val(
+                        program_settings.get("RateInHertz"), min_val=1e-9
+                    )
                     for hemi_label, hemi_key in (
                         ("L", "LeftHemisphere"),
                         ("R", "RightHemisphere"),
                     ):
-                        hemi_prog = (program_settings.get(hemi_key) or {}).get(
-                            "Programs", []
+                        raw_h_node = program_settings.get(hemi_key)
+                        hemi_prog = (
+                            safe_dict_list(raw_h_node.get("Programs"))
+                            if isinstance(raw_h_node, dict)
+                            else []
                         )
-                        if (
-                            isinstance(hemi_prog, list)
-                            and len(hemi_prog) > 0
-                            and isinstance(hemi_prog[0], dict)
-                        ):
+                        if hemi_prog:
                             p0 = hemi_prog[0]
-                            amp = p0.get("AmplitudeInMilliAmps")
-                            pw = p0.get("PulseWidthInMicroSecond")
-                            rt = p0.get("RateInHertz") or grp_rate
+                            amp = self._clean_num_val(
+                                p0.get("AmplitudeInMilliAmps"), min_val=0.0
+                            )
+                            pw = self._clean_num_val(
+                                p0.get("PulseWidthInMicroSecond"), min_val=1e-9
+                            )
+                            rt = (
+                                self._clean_num_val(
+                                    p0.get("RateInHertz"), min_val=1e-9
+                                )
+                                or grp_rate
+                            )
                             circ_s = _fmt_elec_circuit(p0.get("ElectrodeState"))
                             bits = []
                             if amp is not None:
@@ -3031,8 +3463,6 @@ class DataModel:
                                     + circ_s
                                 )
                     for sc in sensing_channels:
-                        if not isinstance(sc, dict):
-                            continue
                         h_short = (
                             "L"
                             if "LEFT"
@@ -3045,9 +3475,19 @@ class DataModel:
                             )
                         )
                         if not stim_summary_parts:
-                            amp = sc.get("SuspendAmplitudeInMilliAmps")
-                            pw = sc.get("PulseWidthInMicroSecond")
-                            rt = sc.get("RateInHertz") or grp_rate
+                            amp = self._clean_num_val(
+                                sc.get("SuspendAmplitudeInMilliAmps"),
+                                min_val=0.0,
+                            )
+                            pw = self._clean_num_val(
+                                sc.get("PulseWidthInMicroSecond"), min_val=1e-9
+                            )
+                            rt = (
+                                self._clean_num_val(
+                                    sc.get("RateInHertz"), min_val=1e-9
+                                )
+                                or grp_rate
+                            )
                             circ_s = _fmt_elec_circuit(sc.get("ElectrodeState"))
                             bits = []
                             if amp is not None:
@@ -3062,10 +3502,19 @@ class DataModel:
                                     + "/".join(bits)
                                     + circ_s
                                 )
-                        up_th = sc.get("UpperLfpThreshold")
-                        lo_th = sc.get("LowerLfpThreshold")
-                        f_hz = (sc.get("SensingSetup") or {}).get(
-                            "FrequencyInHertz"
+                        up_th = self._clean_num_val(
+                            sc.get("UpperLfpThreshold"), min_val=0.0
+                        )
+                        lo_th = self._clean_num_val(
+                            sc.get("LowerLfpThreshold"), min_val=0.0
+                        )
+                        raw_ss_sc = sc.get("SensingSetup")
+                        f_hz = (
+                            self._clean_num_val(
+                                raw_ss_sc.get("FrequencyInHertz"), min_val=1e-9
+                            )
+                            if isinstance(raw_ss_sc, dict)
+                            else None
                         )
                         if up_th is not None or lo_th is not None:
                             f_str = f" @ {f_hz} Hz" if f_hz is not None else ""
@@ -3088,13 +3537,11 @@ class DataModel:
                 running = False
                 if sensing_channels:
                     for sc in sensing_channels:
-                        adaptive_therapy = sc.get("AdaptiveTherapyStatus")
-                        if adaptive_therapy:
-                            adaptive_therapy = adaptive_therapy.split(".")[
-                                -1
-                            ].lower()
-                        else:
-                            adaptive_therapy = ""
+                        adaptive_therapy = (
+                            str(sc.get("AdaptiveTherapyStatus") or "")
+                            .rsplit(".", maxsplit=1)[-1]
+                            .lower()
+                        )
                         if adaptive_therapy == "running":
                             running = True
                     for sc in sensing_channels:
@@ -3106,11 +3553,13 @@ class DataModel:
                                 "Active Group": group_id_short
                                 if active
                                 else None,
-                                "Hemisphere": sc.get(
-                                    "HemisphereLocation", ""
-                                ).split(".")[-1],
+                                "Hemisphere": str(
+                                    sc.get("HemisphereLocation") or ""
+                                ).rsplit(".", maxsplit=1)[-1],
                                 "Channel": DataProcessor.transform_channel(
-                                    sc.get("Channel", "").split(".")[-1]
+                                    str(sc.get("Channel") or "").rsplit(
+                                        ".", maxsplit=1
+                                    )[-1]
                                 ).lower(),
                                 "Adaptive Running Group": group_id_short
                                 if running
@@ -3182,22 +3631,24 @@ class DataModel:
         HPF (Hz),
         Left/Right Adaptive Mode/Therapy, Sample Rate (Hz), and Integrity.
         """
-        lfp_records = self.get_nested_field(
+        raw_lfp_recs = self.get_nested_field(
             self._json_data, self.FIELDS_TO_CHECK[field_name]
         )
+        lfp_records = raw_lfp_recs if isinstance(raw_lfp_recs, list) else []
         rows = []
 
         for rec in lfp_records:
-            snapshot = rec.get("TherapySnapshot", {})
-            left = snapshot.get("Left", {})
-            right = snapshot.get("Right", {})
-            sample_rate = rec.get("SampleRateInHz", None)
+            if not isinstance(rec, dict):
+                continue
+            raw_snap = rec.get("TherapySnapshot")
+            snapshot = raw_snap if isinstance(raw_snap, dict) else {}
+            raw_left = snapshot.get("Left")
+            left = raw_left if isinstance(raw_left, dict) else {}
+            raw_right = snapshot.get("Right")
+            right = raw_right if isinstance(raw_right, dict) else {}
+            sample_rate = self._positive_sample_rate(rec.get("SampleRateInHz"))
             lfp_data = rec.get("LfpData", [])
-            duration = (
-                len(lfp_data) / sample_rate
-                if sample_rate and lfp_data
-                else None
-            )
+            duration = self._safe_duration_sec(lfp_data, sample_rate)
             hpf_str = DataProcessor.resolve_recording_hpf_hz(
                 rec, raw_json=self._json_data, lfp_records=lfp_records
             )
@@ -3212,18 +3663,18 @@ class DataModel:
                 ),
                 "Duration (s)": duration,
                 "HPF (Hz)": hpf_str,
-                "Left Adaptive Mode": left.get(
-                    "StreamingAdaptiveMode", ""
-                ).split(".")[-1],
-                "Left Adaptive Therapy": left.get(
-                    "AdaptiveTherapyStatus", ""
-                ).split(".")[-1],
-                "Right Adaptive Mode": right.get(
-                    "StreamingAdaptiveMode", ""
-                ).split(".")[-1],
-                "Right Adaptive Therapy": right.get(
-                    "AdaptiveTherapyStatus", ""
-                ).split(".")[-1],
+                "Left Adaptive Mode": self._clean_text_field(
+                    left.get("StreamingAdaptiveMode"), ""
+                ).rsplit(".", maxsplit=1)[-1],
+                "Left Adaptive Therapy": self._clean_text_field(
+                    left.get("AdaptiveTherapyStatus"), ""
+                ).rsplit(".", maxsplit=1)[-1],
+                "Right Adaptive Mode": self._clean_text_field(
+                    right.get("StreamingAdaptiveMode"), ""
+                ).rsplit(".", maxsplit=1)[-1],
+                "Right Adaptive Therapy": self._clean_text_field(
+                    right.get("AdaptiveTherapyStatus"), ""
+                ).rsplit(".", maxsplit=1)[-1],
                 "Sample Rate (Hz)": sample_rate,
                 "Integrity": integrity_rep.get("status_badge", "100% Complete"),
                 "_record_id": DataProcessor.compute_brainsense_lfp_record_id(
@@ -3247,23 +3698,19 @@ class DataModel:
     ) -> pd.DataFrame:
         """Build a deduplicated AgGrid selection DataFrame for TimeDomain."""
         rows = []
-        records_list = td_records or []
+        records_list = td_records if isinstance(td_records, list) else []
         has_src = any(
             isinstance(r, dict) and r.get("_source_files") for r in records_list
         )
 
         for rec in records_list:
+            if not isinstance(rec, dict):
+                continue
             date_time = rec.get("FirstPacketDateTime")
             channel = DataProcessor.transform_channel(rec.get("Channel", ""))
-            sample_rate = rec.get("SampleRateInHz", None)
+            sample_rate = self._positive_sample_rate(rec.get("SampleRateInHz"))
             time_domain_data = rec.get("TimeDomainData", [])
-            duration = (
-                len(time_domain_data) / sample_rate
-                if sample_rate
-                and time_domain_data is not None
-                and len(time_domain_data) > 0
-                else None
-            )
+            duration = self._safe_duration_sec(time_domain_data, sample_rate)
             if resolve_lfp_therapy:
                 snap = DataProcessor.resolve_recording_therapy_snapshot(
                     rec,
@@ -3409,16 +3856,22 @@ class DataModel:
                                     continue
                                 ps = g.get("ProgramSettings", {})
                                 if isinstance(ps, dict):
-                                    r_hz = ps.get("RateInHertz") or ps.get(
-                                        "RateInHz"
+                                    rf = next(
+                                        (
+                                            v
+                                            for raw_r in (
+                                                ps.get("RateInHertz"),
+                                                ps.get("RateInHz"),
+                                            )
+                                            for v in (
+                                                self._finite_float(raw_r),
+                                            )
+                                            if v is not None and v > 0
+                                        ),
+                                        None,
                                     )
-                                    if r_hz is not None:
-                                        try:
-                                            rf = float(r_hz)
-                                            if rf > 0 and rf not in cand_rates:
-                                                cand_rates.append(rf)
-                                        except (TypeError, ValueError):
-                                            pass
+                                    if rf is not None and rf not in cand_rates:
+                                        cand_rates.append(rf)
             if cand_rates:
                 merged_params["candidate_rates_hz"] = cand_rates
         return DataProcessor.apply_stim_artifact_removal(
@@ -3606,44 +4059,34 @@ class DataModel:
                 else {}
             )
 
-            raw_hz = (
-                left_th.get("RateInHz")
-                or left_th.get("RateInHertz")
-                or right_th.get("RateInHz")
-                or right_th.get("RateInHertz")
+            hz = next(
+                (
+                    v
+                    for raw_r in (
+                        left_th.get("RateInHz"),
+                        left_th.get("RateInHertz"),
+                        right_th.get("RateInHz"),
+                        right_th.get("RateInHertz"),
+                    )
+                    for v in (self._finite_float(raw_r),)
+                    if v is not None and v > 0
+                ),
+                None,
             )
-            hz: float | None = None
-            if raw_hz is not None:
-                try:
-                    hz_f = float(raw_hz)
-                    if np.isfinite(hz_f):
-                        hz = hz_f
-                except (TypeError, ValueError):
-                    hz = None
-
-            snap_amps: list[float] = []
-            for raw_amp in (
-                left_th.get("AmplitudeInMilliAmps"),
-                right_th.get("AmplitudeInMilliAmps"),
-            ):
-                if raw_amp is not None:
-                    try:
-                        amp_f = float(raw_amp)
-                        if np.isfinite(amp_f):
-                            snap_amps.append(amp_f)
-                    except (TypeError, ValueError):
-                        pass
+            snap_amps: list[float] = [
+                amp_f
+                for raw_amp in (
+                    left_th.get("AmplitudeInMilliAmps"),
+                    right_th.get("AmplitudeInMilliAmps"),
+                )
+                for amp_f in (self._finite_float(raw_amp),)
+                if amp_f is not None
+            ]
 
             has_lfp_ma = bool(therapy_snapshot.get("_has_lfp_ma_samples"))
-            obs_max_ma_raw = therapy_snapshot.get("_observed_max_ma")
-            obs_max_ma: float | None = None
-            if obs_max_ma_raw is not None:
-                try:
-                    obs_f = float(obs_max_ma_raw)
-                    if np.isfinite(obs_f):
-                        obs_max_ma = obs_f
-                except (TypeError, ValueError):
-                    obs_max_ma = None
+            obs_max_ma = self._finite_float(
+                therapy_snapshot.get("_observed_max_ma")
+            )
 
             explicit_off_status = any(
                 "OFF" in str(d_obj.get(st_key) or "").upper()
@@ -3721,39 +4164,48 @@ class DataModel:
                             groups = sf_entry.get("Groups", {})
                         break
 
-            init_status = (
-                stim_info.get("InitialStimStatus")
-                if isinstance(stim_info, dict)
-                else ""
-            )
-            final_status = (
-                stim_info.get("FinalStimStatus")
-                if isinstance(stim_info, dict)
-                else ""
-            )
+            def _is_stim_on_tok(raw_val: Any) -> bool:
+                if not isinstance(raw_val, str):
+                    return False
+                tok = raw_val.rsplit(".", maxsplit=1)[-1].strip().upper()
+                return tok in (
+                    "ON",
+                    "STIMON",
+                    "STIM_ON",
+                    "STIM-ON",
+                    "ACTIVE",
+                    "ENABLED",
+                )
 
             is_on = (
                 snapshot_confirmed_on
-                or ("ON" in str(init_status).upper())
-                or ("ON" in str(final_status).upper())
+                or _is_stim_on_tok(
+                    stim_info.get("InitialStimStatus")
+                    if isinstance(stim_info, dict)
+                    else None
+                )
+                or _is_stim_on_tok(
+                    stim_info.get("FinalStimStatus")
+                    if isinstance(stim_info, dict)
+                    else None
+                )
             )
 
-            rate_hz = None
+            rate_hz: float | None = None
             if isinstance(groups, dict):
-                g_list = groups.get("Initial") or groups.get("Final") or []
-                if isinstance(g_list, list):
-                    for g in g_list:
-                        ps = (
-                            g.get("ProgramSettings", {})
-                            if isinstance(g, dict)
-                            else {}
-                        )
-                        if ps.get("RateInHertz"):
-                            rate_hz = ps.get("RateInHertz")
-                            if bool(g.get("ActiveGroup")):
-                                break
+                g_list = safe_dict_list(
+                    groups.get("Initial")
+                ) or safe_dict_list(groups.get("Final"))
+                for g in g_list:
+                    raw_ps = g.get("ProgramSettings")
+                    ps = raw_ps if isinstance(raw_ps, dict) else {}
+                    cand_rate = self._finite_float(ps.get("RateInHertz"))
+                    if cand_rate is not None and cand_rate > 0:
+                        rate_hz = cand_rate
+                        if bool(g.get("ActiveGroup")):
+                            break
             if is_on:
-                if rate_hz and rate_hz > 0:
+                if rate_hz is not None:
                     return f"{rate_hz:.0f} Hz DBS"
                 return "STIM-ON"
 
@@ -3779,14 +4231,19 @@ class DataModel:
     ) -> pd.DataFrame:
         """Extract BrainSense Survey records for user selection."""
         json_path = self.FIELDS_TO_CHECK.get(field_name, "LfpMontageTimeDomain")
-        streaming_records = self.get_nested_field(self._json_data, json_path)
+        raw_stream_recs = self.get_nested_field(self._json_data, json_path)
+        streaming_records = (
+            raw_stream_recs if isinstance(raw_stream_recs, list) else []
+        )
         rows = []
         has_src = any(
             isinstance(r, dict) and r.get("_source_files")
-            for r in (streaming_records or [])
+            for r in streaming_records
         )
 
-        for rec in streaming_records or []:
+        for rec in streaming_records:
+            if not isinstance(rec, dict):
+                continue
             date_time = rec.get("FirstPacketDateTime")
             raw_ch = str(rec.get("Channel", "") or "")
             raw_ch_u = raw_ch.upper()
@@ -3831,15 +4288,9 @@ class DataModel:
                 parts[1:] = [p.capitalize() for p in parts[1:]]
                 channel = "-".join(parts)
 
-            sample_rate = rec.get("SampleRateInHz", None)
+            sample_rate = self._positive_sample_rate(rec.get("SampleRateInHz"))
             time_domain_data = rec.get("TimeDomainData", [])
-            duration = (
-                len(time_domain_data) / sample_rate
-                if sample_rate
-                and time_domain_data is not None
-                and len(time_domain_data) > 0
-                else None
-            )
+            duration = self._safe_duration_sec(time_domain_data, sample_rate)
             stim_str = self.format_therapy_snapshot(
                 rec.get("TherapySnapshot"),
                 modality="LfpMontageTimeDomain",
@@ -3915,8 +4366,15 @@ class DataModel:
             for k, v in p_in.items()
             if k not in ("ui_lang", "lang", "language")
         }
+        p_cache["experimental_extensions_enabled"] = bool(
+            p_in.get("experimental_extensions_enabled", False)
+        )
+        p_cache["selected_extension_protocol_id"] = str(
+            p_in.get("selected_extension_protocol_id", "") or ""
+        ).strip()
         h_sig = hashlib.sha256()
-        h_sig.update(b"mcr_v2_cache:")
+        v_tag = f"mcr_v2_cache:{MCR_SCHEMA_VERSION}:{MCR_ALGORITHM_VERSION}:"
+        h_sig.update(v_tag.encode("utf-8"))
         if isinstance(brainsense_td_data, list):
             for rec in brainsense_td_data:
                 if not isinstance(rec, dict):
@@ -3939,6 +4397,12 @@ class DataModel:
                         "is_virtual",
                         "SQCFlag",
                         "HardwareArtifactStatus",
+                        "ConcatenateGaps",
+                        "FirstSampleWallSec",
+                        "IntervalStartSec",
+                        "IntervalEndSec",
+                        "WallIntervalStartSec",
+                        "WallIntervalEndSec",
                         "_source_session_ids",
                         "_source_files",
                     ):
@@ -3946,10 +4410,40 @@ class DataModel:
                             h_sig.update(
                                 f"{meta_k}={ch_v[meta_k]};".encode("utf-8")
                             )
+                    if "Integrity" in ch_v:
+                        h_sig.update(
+                            (
+                                "Integrity="
+                                + json.dumps(
+                                    ch_v["Integrity"],
+                                    sort_keys=True,
+                                    default=str,
+                                )
+                                + ";"
+                            ).encode("utf-8")
+                        )
+                    if "StitchedRecordingStarts" in ch_v:
+                        h_sig.update(
+                            (
+                                "StitchedRecordingStarts="
+                                + json.dumps(
+                                    ch_v["StitchedRecordingStarts"],
+                                    sort_keys=True,
+                                    default=str,
+                                )
+                                + ";"
+                            ).encode("utf-8")
+                        )
+                    t_seq = ch_v.get("Time")
+                    if isinstance(t_seq, (list, np.ndarray)):
+                        t_arr = np.ascontiguousarray(
+                            DataProcessor.safe_float_signal_array(t_seq).ravel()
+                        )
+                        h_sig.update(b"Time=" + t_arr.tobytes())
                     seq = ch_v.get("TimeDomainData")
                     if seq is not None:
                         arr = np.ascontiguousarray(
-                            np.asarray(seq, dtype=np.float64).ravel()
+                            DataProcessor.safe_float_signal_array(seq).ravel()
                         )
                         h_sig.update(arr.tobytes())
         raw_j = self._json_data if isinstance(self._json_data, dict) else {}
@@ -4020,7 +4514,7 @@ class DataModel:
         export_context.
         Delegates to ClinicalReportExporter.
         """
-        return ClinicalReportExporter.build_pruned_dataset(
+        return _get_report_exporter().build_pruned_dataset(
             self._json_data, self.FIELDS_TO_CHECK, export_context
         )
 
@@ -4038,7 +4532,7 @@ class DataModel:
         JSON (bytes).
         Delegates to ClinicalReportExporter.
         """
-        return ClinicalReportExporter.build_snapshot_export_bytes(
+        return _get_report_exporter().build_snapshot_export_bytes(
             self,
             export_context,
             ui_state=ui_state,
@@ -4065,44 +4559,76 @@ class DataModel:
             or self.get_clinical_sidebar_summary()
         )
         raw = self._json_data if isinstance(self._json_data, dict) else {}
-        hw = summary.get("hardware", {}) if isinstance(summary, dict) else {}
-        th = summary.get("therapy", {}) if isinstance(summary, dict) else {}
+        sum_map = summary if isinstance(summary, Mapping) else {}
+        raw_hw = sum_map.get("hardware")
+        hw = raw_hw if isinstance(raw_hw, Mapping) else {}
+        raw_th = sum_map.get("therapy")
+        th = raw_th if isinstance(raw_th, Mapping) else {}
 
         alerts = []
         flagged_by_hemi = {"Left": {}, "Right": {}}
 
         # 1. Electrode Impedance Triage (Monopolar & Bipolar)
         imp_list = raw.get("Impedance", [])
+        raw_cl = hw.get("leads")
+        clean_leads = raw_cl if isinstance(raw_cl, Mapping) else {}
         if isinstance(imp_list, list) and imp_list:
-            latest_imp = imp_list[-1] if isinstance(imp_list[-1], dict) else {}
+            latest_imp = self._select_latest_impedance_visit(imp_list)
+            imp_st = clean_enum_token(latest_imp.get("ImpedanceStatus"), "OK")
+            default_short_thr = max(
+                (
+                    sthr
+                    for lv in clean_leads.values()
+                    if isinstance(lv, Mapping)
+                    for sthr in (
+                        self._positive_short_thr(lv.get("short_ohm_threshold")),
+                    )
+                    if sthr is not None
+                ),
+                default=250,
+            )
+            fw_alert = imp_st not in ("OK", "NORMAL", "NOMINAL", "")
             open_items, short_items, elev_items = [], [], []
-            for h_entry in latest_imp.get("Hemisphere") or []:
+            short_thrs_hit: list[int] = []
+            raw_t_hemis = latest_imp.get("Hemisphere")
+            for h_entry in raw_t_hemis if isinstance(raw_t_hemis, list) else ():
                 if not isinstance(h_entry, dict):
                     continue
-                h_raw = str(h_entry.get("Hemisphere", "")).upper()
+                h_raw = str(h_entry.get("Hemisphere") or "").upper()
                 h_lbl = (
                     "Left"
                     if "LEFT" in h_raw
                     else ("Right" if "RIGHT" in h_raw else "")
                 )
-                if not h_lbl:
-                    continue
+                h_pfx = h_lbl[0] if h_lbl else "?"
+                hemi_lv = clean_leads.get(f"{h_lbl} hemisphere")
+                raw_sthr = (
+                    self._positive_short_thr(hemi_lv.get("short_ohm_threshold"))
+                    if isinstance(hemi_lv, Mapping)
+                    else None
+                )
+                short_thr = (
+                    raw_sthr if raw_sthr is not None else default_short_thr
+                )
                 s_imp = (
                     h_entry.get("SessionImpedance", {})
                     if isinstance(h_entry.get("SessionImpedance"), dict)
                     else {}
                 )
                 for mode_key in ("Monopolar", "Bipolar"):
-                    for item in s_imp.get(mode_key) or []:
+                    mode_items = s_imp.get(mode_key)
+                    for item in (
+                        mode_items if isinstance(mode_items, list) else ()
+                    ):
                         if not isinstance(item, dict):
                             continue
-                        rv = item.get("ResultValue")
-                        if not isinstance(rv, (int, float)):
+                        rv_f = self._finite_float(item.get("ResultValue"))
+                        if rv_f is None:
                             continue
-                        e1_raw = str(item.get("Electrode1", "")).rsplit(
+                        e1_raw = str(item.get("Electrode1") or "").rsplit(
                             ".", maxsplit=1
                         )[-1]
-                        e2_raw = str(item.get("Electrode2", "")).rsplit(
+                        e2_raw = str(item.get("Electrode2") or "").rsplit(
                             ".", maxsplit=1
                         )[-1]
                         c1 = re.sub(
@@ -4117,23 +4643,26 @@ class DataModel:
                             e2_raw,
                             flags=re.IGNORECASE,
                         ).upper()
-                        pair_lbl = (
-                            c2
-                            if (mode_key == "Monopolar" or "CASE" in c1)
-                            else f"{c1}-{c2}"
-                        )
-                        tag = f"{h_lbl[0]}:{pair_lbl} ({int(rv):,} Ω)"
-                        if rv < 250:
+                        if mode_key == "Monopolar":
+                            c_contact = c1 if "CASE" in c2 else c2
+                            pair_lbl = c_contact
+                        else:
+                            c_contact = ""
+                            pair_lbl = f"{c1}-{c2}"
+                        tag = f"{h_pfx}:{pair_lbl} ({int(rv_f):,} Ω)"
+                        if rv_f < short_thr:
                             short_items.append(tag)
-                            if mode_key == "Monopolar":
-                                flagged_by_hemi[h_lbl][c2] = int(rv)
-                        elif rv > 4000:
+                            short_thrs_hit.append(short_thr)
+                            if mode_key == "Monopolar" and h_lbl:
+                                flagged_by_hemi[h_lbl][c_contact] = int(rv_f)
+                        elif rv_f > 4000:
                             open_items.append(tag)
-                            if mode_key == "Monopolar":
-                                flagged_by_hemi[h_lbl][c2] = int(rv)
-                        elif rv > 3000 and mode_key == "Monopolar":
+                            if mode_key == "Monopolar" and h_lbl:
+                                flagged_by_hemi[h_lbl][c_contact] = int(rv_f)
+                        elif rv_f > 3000 and mode_key == "Monopolar":
                             elev_items.append(tag)
-                            flagged_by_hemi[h_lbl][c2] = int(rv)
+                            if h_lbl:
+                                flagged_by_hemi[h_lbl][c_contact] = int(rv_f)
 
             if short_items or open_items:
                 parts = []
@@ -4142,8 +4671,9 @@ class DataModel:
                         f"Open/High (>4,000 Ω): {', '.join(open_items[:6])}"
                     )
                 if short_items:
+                    s_thr_disp = max(short_thrs_hit)
                     parts.append(
-                        f"Short (<250 Ω): {', '.join(short_items[:6])}"
+                        f"Short (<{s_thr_disp} Ω): {', '.join(short_items[:6])}"
                     )
                 alerts.append(
                     {
@@ -4169,33 +4699,46 @@ class DataModel:
                         ),
                     }
                 )
+            elif fw_alert:
+                alerts.append(
+                    {
+                        "category": "impedance",
+                        "severity": "warning",
+                        "title": "Electrode Impedance Review Flag",
+                        "detail": (
+                            f"Device firmware reported ImpedanceStatus="
+                            f"{imp_st} — inspect contact impedances before "
+                            "programming."
+                        ),
+                    }
+                )
 
         # 2. Battery & ERI Triage
-        batt_pct = hw.get("battery_pct")
-        batt_mos = hw.get("battery_months")
+        batt_pct = self._finite_float(hw.get("battery_pct"))
+        batt_mos = self._finite_float(hw.get("battery_months"))
         batt_st = str(hw.get("battery_status") or "").upper()
         eri_dt = str(hw.get("eri_date") or "").strip()
         is_eri = ("ERI" in batt_st) or ("EOS" in batt_st)
         if (
             is_eri
-            or (isinstance(batt_pct, (int, float)) and batt_pct < 15.0)
-            or (isinstance(batt_mos, (int, float)) and batt_mos < 6)
+            or (batt_pct is not None and batt_pct < 15.0)
+            or (batt_mos is not None and batt_mos < 6)
         ):
             sev = (
                 "critical"
                 if (
                     is_eri
-                    or (isinstance(batt_pct, (int, float)) and batt_pct < 10.0)
-                    or (isinstance(batt_mos, (int, float)) and batt_mos <= 3)
+                    or (batt_pct is not None and batt_pct < 10.0)
+                    or (batt_mos is not None and batt_mos <= 3)
                 )
                 else "warning"
             )
             b_parts = []
             if batt_st and batt_st != "OK":
                 b_parts.append(f"Status: {batt_st}")
-            if isinstance(batt_pct, (int, float)):
+            if batt_pct is not None:
                 b_parts.append(f"Charge: {batt_pct:.0f}%")
-            if isinstance(batt_mos, (int, float)):
+            if batt_mos is not None:
                 b_parts.append(f"Est. Life: {int(batt_mos)} mos")
             if eri_dt:
                 b_parts.append(f"ERI: {eri_dt}")
@@ -4250,14 +4793,10 @@ class DataModel:
         is_percept_rc = ("B35300" in ipg_combined) or bool(
             re.search(r"\bRC\b", ipg_combined)
         )
-        raw_leads_hw = hw.get("leads")
-        leads_hw: dict[str, Any] = (
-            raw_leads_hw if isinstance(raw_leads_hw, dict) else {}
-        )
         has_3391_lead = any(
-            isinstance(ld, dict)
+            isinstance(ld, Mapping)
             and (ld.get("code") == "3391" or "3391" in str(ld.get("model", "")))
-            for ld in leads_hw.values()
+            for ld in clean_leads.values()
         )
         if is_percept_rc and has_3391_lead:
             alerts.append(
@@ -4277,19 +4816,25 @@ class DataModel:
                 }
             )
 
-        act_grp = th.get("active_group") if isinstance(th, dict) else None
+        act_grp = th.get("active_group")
         act_grp_str = ""
-        if isinstance(act_grp, dict):
+        if isinstance(act_grp, Mapping):
             gid = act_grp.get("group_id", "?")
             g_parts = []
+            raw_act_hemis = act_grp.get("hemispheres")
+            act_hemis = (
+                raw_act_hemis if isinstance(raw_act_hemis, Mapping) else {}
+            )
             for h_lbl in ("Left", "Right"):
-                hd = (act_grp.get("hemispheres") or {}).get(h_lbl)
-                if isinstance(hd, dict) and hd.get("amp_ma") is not None:
-                    g_parts.append(
-                        f"{h_lbl[0]}: {hd.get('circuit') or '?'} @ "
-                        f"{hd['amp_ma']:.2f} mA / {hd.get('pw_us') or '?'} µs "
-                        f"/ {hd.get('rate_hz') or '?'} Hz"
-                    )
+                hd = act_hemis.get(h_lbl)
+                if isinstance(hd, Mapping):
+                    amp_f = self._finite_float(hd.get("amp_ma"))
+                    if amp_f is not None:
+                        g_parts.append(
+                            f"{h_lbl[0]}: {hd.get('circuit') or '?'} @ "
+                            f"{amp_f:.2f} mA / {hd.get('pw_us') or '?'} µs "
+                            f"/ {hd.get('rate_hz') or '?'} Hz"
+                        )
             act_grp_str = f"Group {gid}" + (
                 f" ({' · '.join(g_parts)})" if g_parts else ""
             )
@@ -4318,7 +4863,7 @@ class DataModel:
         `DE`, or `ZH`) ready for 1-click Copy-to-Clipboard into Epic / Cerner /
         SAP i.s.h.med / Orbis.
         """
-        return ClinicalReportExporter.generate_emr_clinical_note(
+        return _get_report_exporter().generate_emr_clinical_note(
             self,
             export_context=export_context or {},
             clinician_notes=clinician_notes,

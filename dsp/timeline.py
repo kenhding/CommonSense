@@ -7,18 +7,219 @@ Zero UI dependencies (no streamlit, plotly, or st_aggrid imports).
 import re
 from bisect import bisect_right
 from collections import defaultdict
+from collections.abc import Iterable, Mapping
 from datetime import datetime, timedelta, timezone
-from typing import Any, TypeGuard
+from typing import Any
 
 import numpy as np
 import pandas as pd
 
-from core.config import GAP_THRESHOLD_HOURS
+from core.config import (
+    GAP_THRESHOLD_HOURS,
+    finite_float_val,
+    format_utc_badge,
+    parse_awake_hours_pair,
+    safe_dict_list,
+    sanitize_utc_offset_minutes,
+    shift_datetime_obj,
+)
 from dsp.primitives import SignalPrimitivesMixin
 
 
 class TimelineProcessor(SignalPrimitivesMixin):
     """Chronic 10-minute LFP Timeline, circadian, and event snapshot engine."""
+
+    _NON_ADAPTIVE_MODES: frozenset[str] = frozenset(
+        {
+            "NOT_CONFIGURED",
+            "DISABLED",
+            "OFF",
+            "PASSIVE",
+            "CDBS",
+            "OPEN_LOOP",
+            "FALSE",
+            "NONE",
+        }
+    )
+
+    @classmethod
+    def _adaptive_mode_allows_adbs(cls, mv: Any) -> bool:
+        """Return True unless a bin's AdaptiveMode explicitly marks cDBS."""
+        if mv is None:
+            return True
+        if isinstance(mv, (bool, np.bool_)):
+            return bool(mv)
+        s_val = str(mv).strip()
+        try:
+            f_val = float(s_val)
+            return (not np.isfinite(f_val)) or (f_val != 0.0)
+        except (ValueError, OverflowError):
+            return (
+                s_val.rsplit(".", maxsplit=1)[-1].upper()
+                not in cls._NON_ADAPTIVE_MODES
+            )
+
+    @staticmethod
+    def _coerce_seq_list(raw: Any) -> list[Any]:
+        """Safely convert 1D sequence/array/Series to a plain Python list."""
+        if isinstance(raw, np.ndarray) and raw.ndim == 0:
+            return []
+        if isinstance(
+            raw, (list, tuple, np.ndarray, pd.DatetimeIndex, pd.Series)
+        ):
+            return list(raw)
+        return []
+
+    @classmethod
+    def extract_legacy_xy_hw_thresholds(
+        cls,
+        h_dict: Mapping[str, Any],
+        t0: pd.Timestamp | None = None,
+        t1: pd.Timestamp | None = None,
+    ) -> tuple[list[float], list[float]]:
+        """Extract finite hardware thresholds from legacy X/Y arrays.
+
+        When both Upper and Lower timestamp arrays match their value lengths,
+        pairs the chronologically latest valid Upper timestamp with Lower
+        values at that timestamp so Dual->Single legacy traces never stitch
+        stale Lower values.
+        """
+        ux_list = cls._coerce_seq_list(h_dict.get("UpperLfpThresholdX"))
+        uy_list = cls._coerce_seq_list(h_dict.get("UpperLfpThresholdY"))
+        lx_list = cls._coerce_seq_list(h_dict.get("LowerLfpThresholdX"))
+        ly_list = cls._coerce_seq_list(h_dict.get("LowerLfpThresholdY"))
+        t0_n = (
+            pd.to_datetime(t0, errors="coerce", utc=True).tz_localize(None)
+            if t0 is not None
+            else pd.NaT
+        )
+        t1_n = (
+            pd.to_datetime(t1, errors="coerce", utc=True).tz_localize(None)
+            if t1 is not None
+            else pd.NaT
+        )
+        has_win = bool(pd.notna(t0_n) and pd.notna(t1_n))
+        if ux_list and len(ux_list) == len(uy_list):
+            ux_dt = pd.to_datetime(
+                ux_list, errors="coerce", utc=True
+            ).tz_localize(None)
+            up_pairs: list[tuple[pd.Timestamp, float]] = []
+            for dt_u, raw_v in zip(ux_dt, uy_list):
+                fv = finite_float_val(raw_v)
+                if (
+                    pd.notna(dt_u)
+                    and fv is not None
+                    and 0.0 < fv < 4294967295.0
+                    and (not has_win or (t0_n <= dt_u <= t1_n))
+                ):
+                    up_pairs.append((dt_u, fv))
+            if not up_pairs:
+                return [], []
+            up_pairs.sort(key=lambda pair: pair[0])
+            hw_up = [fv for _, fv in up_pairs]
+            if lx_list and len(lx_list) == len(ly_list):
+                lx_dt = pd.to_datetime(
+                    lx_list, errors="coerce", utc=True
+                ).tz_localize(None)
+                lo_by_dt: dict[pd.Timestamp, float] = {}
+                for dt_l, raw_v in zip(lx_dt, ly_list):
+                    fv = finite_float_val(raw_v)
+                    if (
+                        pd.notna(dt_l)
+                        and fv is not None
+                        and 0.0 <= fv < 4294967295.0
+                        and (not has_win or (t0_n <= dt_l <= t1_n))
+                    ):
+                        lo_by_dt[dt_l] = fv
+                last_dt_u = up_pairs[-1][0]
+                hw_lo = [lo_by_dt[last_dt_u]] if last_dt_u in lo_by_dt else []
+                return hw_up, hw_lo
+        else:
+            hw_up = [
+                fv
+                for raw_v in uy_list
+                if (fv := finite_float_val(raw_v)) is not None
+                and 0.0 < fv < 4294967295.0
+            ]
+            if not hw_up:
+                return [], []
+        hw_lo = [
+            fv
+            for raw_v in ly_list
+            if (fv := finite_float_val(raw_v)) is not None
+            and 0.0 <= fv < 4294967295.0
+        ]
+        return hw_up, hw_lo
+
+    @classmethod
+    def extract_active_hw_thresholds(
+        cls, h_dict: Mapping[str, Any]
+    ) -> tuple[list[float], list[float]]:
+        """Extract latest active-aDBS hardware thresholds across a hemisphere.
+
+        Masks `UpperLfpThresholdSequence` by `AdaptiveModeSequence` when
+        present so stale cached `OPEN_LOOP` thresholds never leak into active
+        aDBS references or fabricate aDBS thresholds on pure cDBS timelines.
+        """
+        mode_list = cls._coerce_seq_list(h_dict.get("AdaptiveModeSequence"))
+        u_seq_raw = h_dict.get("UpperLfpThresholdSequence")
+        if u_seq_raw is not None:
+            u_list = cls._coerce_seq_list(u_seq_raw)
+            l_list = cls._coerce_seq_list(
+                h_dict.get("LowerLfpThresholdSequence")
+            )
+            u_arr = pd.to_numeric(
+                pd.Series(u_list, dtype=object), errors="coerce"
+            ).to_numpy(dtype=float)
+            if mode_list and len(mode_list) == len(u_arr):
+                m_ok = np.array(
+                    [cls._adaptive_mode_allows_adbs(mv) for mv in mode_list],
+                    dtype=bool,
+                )
+                u_arr = np.where(m_ok, u_arr, np.nan)
+            if len(u_arr) > 0 and len(u_arr) == len(l_list):
+                l_arr = pd.to_numeric(
+                    pd.Series(l_list, dtype=object), errors="coerce"
+                ).to_numpy(dtype=float)
+                ups, los, _ = cls.extract_paired_hw_thresholds(u_arr, l_arr)
+                return ups, los
+            ups = [
+                float(v)
+                for v in u_arr
+                if np.isfinite(v) and 0.0 < v < 4294967295.0
+            ]
+            return ups, []
+        if mode_list and not any(
+            cls._adaptive_mode_allows_adbs(mv) for mv in mode_list
+        ):
+            return [], []
+        return cls.extract_legacy_xy_hw_thresholds(h_dict)
+
+    @staticmethod
+    def extract_paired_hw_thresholds(
+        u_arr: np.ndarray, l_arr: np.ndarray
+    ) -> tuple[list[float], list[float], bool]:
+        """Return valid Upper thresholds and paired latest Lower threshold.
+
+        Lower thresholds are gated on a valid contemporaneous Upper threshold
+        (``0 < u < 4294967295``). ``hw_lo`` holds ``[l_arr[last_u_idx]]`` only
+        when the latest valid Upper bin also has a valid Lower value; otherwise
+        ``hw_lo`` is empty and ``latest_has_lower`` is ``False``.
+        """
+        valid_u = np.isfinite(u_arr) & (u_arr > 0.0) & (u_arr < 4294967295.0)
+        if not np.any(valid_u):
+            return [], [], False
+        valid_l = (
+            valid_u
+            & np.isfinite(l_arr)
+            & (l_arr >= 0.0)
+            & (l_arr < 4294967295.0)
+        )
+        hw_up = u_arr[valid_u].tolist()
+        last_u_idx = int(np.flatnonzero(valid_u)[-1])
+        if bool(valid_l[last_u_idx]):
+            return hw_up, [float(l_arr[last_u_idx])], True
+        return hw_up, [], False
 
     @staticmethod
     def _parse_comparable_ts(raw_val: Any) -> datetime | None:
@@ -52,24 +253,40 @@ class TimelineProcessor(SignalPrimitivesMixin):
         except (ValueError, TypeError, OverflowError):
             return None
 
-    @staticmethod
-    def _compute_day_night_modulation(dts_seq, lfp_seq) -> dict:
+    @classmethod
+    def _compute_day_night_modulation(
+        cls,
+        dts_seq,
+        lfp_seq,
+        awake_hours: tuple[int, int] | None = None,
+    ) -> dict:
         """
         Compute circadian day/night LFP modulation metrics:
-          - Daytime (`08:00–20:00`, hours 8 <= h < 20): `day_median`
-          - Nighttime (`00:00–06:00`, hours 0 <= h < 6): `night_median`
+          - Default (`awake_hours=None`, van Rheede 2022 index):
+            Daytime (`08:00–20:00`, hours 8 <= h < 20) vs. Nighttime
+            (`00:00–06:00`, hours 0 <= h < 6).
+          - Custom (`awake_hours=(hr_lo, hr_hi)`):
+            Awake `[hr_lo, hr_hi)` vs. complementary Sleep `[hr_hi, hr_lo)`.
           - `pct_delta = 100.0 * (day_median - night_median) /
             abs(night_median)`
             when `abs(night_median) > 1e-6` (else None).
         """
+        if awake_hours is not None:
+            lo_h, hi_h = parse_awake_hours_pair(awake_hours)
+            day_hrs_out = (lo_h, hi_h)
+            night_hrs_out = (hi_h, lo_h)
+        else:
+            lo_h, hi_h = 8, 20
+            day_hrs_out = (8, 20)
+            night_hrs_out = (0, 6)
         empty_res = {
             "day_median": None,
             "night_median": None,
             "pct_delta": None,
             "day_n": 0,
             "night_n": 0,
-            "day_hours": (8, 20),
-            "night_hours": (0, 6),
+            "day_hours": day_hrs_out,
+            "night_hours": night_hrs_out,
         }
         if dts_seq is None or lfp_seq is None:
             return empty_res
@@ -104,9 +321,20 @@ class TimelineProcessor(SignalPrimitivesMixin):
                     hr = int(ts.hour)
                 except (TypeError, ValueError, OverflowError):
                     continue
-            if 8 <= int(hr) < 20:
+            hr_i = int(hr)
+            if awake_hours is not None:
+                is_day = (
+                    (lo_h <= hr_i < hi_h)
+                    if lo_h < hi_h
+                    else (hr_i >= lo_h or hr_i < hi_h)
+                )
+                if is_day:
+                    day_vals.append(v_f)
+                else:
+                    night_vals.append(v_f)
+            elif 8 <= hr_i < 20:
                 day_vals.append(v_f)
-            elif 0 <= int(hr) < 6:
+            elif 0 <= hr_i < 6:
                 night_vals.append(v_f)
 
         day_med = (
@@ -140,9 +368,47 @@ class TimelineProcessor(SignalPrimitivesMixin):
             "pct_delta": pct_delta,
             "day_n": int(len(day_vals)),
             "night_n": int(len(night_vals)),
-            "day_hours": (8, 20),
-            "night_hours": (0, 6),
+            "day_hours": day_hrs_out,
+            "night_hours": night_hrs_out,
         }
+
+    @staticmethod
+    def _build_awake_hour_mask(
+        hours: np.ndarray, hr_lo: int, hr_hi: int
+    ) -> np.ndarray:
+        """Return boolean mask for daytime awake hours (wrap-around safe)."""
+        lo_h = int(hr_lo) % 24
+        hi_h = int(hr_hi) % 24
+        if lo_h == hi_h:
+            hi_h = (lo_h + 14) % 24
+        if lo_h < hi_h:
+            return (hours >= lo_h) & (hours < hi_h)
+        return (hours >= lo_h) | (hours < hi_h)
+
+    @staticmethod
+    def shift_event_logs_for_display(
+        event_logs: list | None, utc_offset_minutes: int = 0
+    ) -> list:
+        """Return shallow event dict copies shifted to display wall-clock."""
+        if not event_logs or not isinstance(event_logs, list):
+            return []
+        mins = sanitize_utc_offset_minutes(utc_offset_minutes)
+        if mins == 0:
+            return list(event_logs)
+        shifted: list[Any] = []
+        for ev in event_logs:
+            if not isinstance(ev, dict):
+                shifted.append(ev)
+                continue
+            ev_copy = dict(ev)
+            for dt_key in ("DateTime", "Date Time"):
+                raw_dt = ev_copy.get(dt_key)
+                if raw_dt:
+                    dt_sh = shift_datetime_obj(raw_dt, offset_minutes=mins)
+                    if dt_sh is not None:
+                        ev_copy[dt_key] = dt_sh.strftime("%Y-%m-%dT%H:%M:%S")
+            shifted.append(ev_copy)
+        return shifted
 
     @classmethod
     def filter_lfp_trend_logs(
@@ -153,10 +419,13 @@ class TimelineProcessor(SignalPrimitivesMixin):
         outlier_threshold=None,
         gap_threshold_hours=None,
         raw_json=None,
+        utc_offset_minutes: int = 0,
     ) -> list:
         """
         Filter LFP data by selected dates and store it in the object.
         """
+        if not isinstance(raw_data, dict):
+            return []
         filtered_data = {}
         selected_prefixes = (
             {str(d).split("T", maxsplit=1)[0] for d in selected_dates}
@@ -164,6 +433,8 @@ class TimelineProcessor(SignalPrimitivesMixin):
             else set()
         )
         for hemisphere, records in raw_data.items():
+            if not isinstance(records, dict):
+                continue
             if selected_dates:
                 filtered_data[hemisphere] = {
                     date: entries
@@ -182,6 +453,7 @@ class TimelineProcessor(SignalPrimitivesMixin):
             if gap_threshold_hours is not None
             else GAP_THRESHOLD_HOURS,
             raw_json=raw_json,
+            utc_offset_minutes=utc_offset_minutes,
         )
         return plot_ready_data
 
@@ -193,6 +465,7 @@ class TimelineProcessor(SignalPrimitivesMixin):
         outlier_threshold=None,
         gap_threshold_hours=None,
         raw_json=None,
+        utc_offset_minutes: int = 0,
     ) -> list:
         """Prepare unified 10-minute chronic `LFPTrendLogs` series for plotting.
 
@@ -224,6 +497,8 @@ class TimelineProcessor(SignalPrimitivesMixin):
             `MonitorFrequencyHz` (`Hz`), threshold sequences (`LSB / a.u.`),
             `adaptive_stamp` intervals, and `day_night_modulation` metrics.
         """
+        if not isinstance(data_dict, dict):
+            return []
         # Step 1: Parse all DateTimes once per hemisphere and collect unique
         # DateTimes
         gap_h = (
@@ -235,8 +510,12 @@ class TimelineProcessor(SignalPrimitivesMixin):
         all_datetimes = set()
         hemi_parsed_maps = {}
         for hemisphere, hemisphere_data in data_dict.items():
+            if not isinstance(hemisphere_data, dict):
+                continue
             dt_map = {}
             for records in hemisphere_data.values():
+                if not isinstance(records, list):
+                    continue
                 for record in records:
                     if not isinstance(record, dict):
                         continue
@@ -259,16 +538,11 @@ class TimelineProcessor(SignalPrimitivesMixin):
                         continue
                     if datetime_obj.tzinfo is not None:
                         datetime_obj = datetime_obj.astimezone(timezone.utc)
-                    lfp_v = record.get("LFP")
+                    lfp_v = finite_float_val(record.get("LFP"), min_val=0.0)
+                    amp_v = finite_float_val(record.get("AmplitudeInMilliAmps"))
                     dt_map[datetime_obj] = (
-                        lfp_v
-                        if (
-                            lfp_v is not None
-                            and isinstance(lfp_v, (int, float))
-                            and lfp_v >= 0
-                        )
-                        else None,
-                        record.get("AmplitudeInMilliAmps"),
+                        lfp_v,
+                        amp_v,
                         record.get("_source_files", None),
                     )
             hemi_parsed_maps[hemisphere] = dt_map
@@ -307,7 +581,9 @@ class TimelineProcessor(SignalPrimitivesMixin):
         hemi_thresh_map = defaultdict(list)
         if active_threshold:
             for thresh in active_threshold:
-                hemi = thresh.get("HemisphereLocation", "").capitalize()
+                if not isinstance(thresh, dict):
+                    continue
+                hemi = str(thresh.get("HemisphereLocation") or "").capitalize()
                 hemi_thresh_map[hemi].append(thresh)
 
         # Build active group resolver and AdbsEnable override resolver from
@@ -322,10 +598,9 @@ class TimelineProcessor(SignalPrimitivesMixin):
         # Step 2: Process each hemisphere and align data to the unified time
         # axis
         plotting_data = []
-        for hemisphere in data_dict:
+        for hemisphere, datetime_to_data in hemi_parsed_maps.items():
             hemisphere_name = hemisphere.rsplit(".", maxsplit=1)[-1]
             hemi_key = hemisphere_name.capitalize()
-            datetime_to_data = hemi_parsed_maps[hemisphere]
 
             lfp_list = []
             amplitude_list = []
@@ -347,6 +622,8 @@ class TimelineProcessor(SignalPrimitivesMixin):
             recs = hemi_thresh_map.get(hemi_key, [])
             upper_seq = []
             lower_seq = []
+            upper_amp_seq = []
+            lower_amp_seq = []
             ch_seq = []
             freq_seq = []
             mode_seq = []
@@ -381,14 +658,21 @@ class TimelineProcessor(SignalPrimitivesMixin):
                             )
                         )
                         u_val, l_val = None, None
+                        u_amp_lim, l_amp_lim = None, None
                         sc_ch_lbl, sc_freq_hz, sc_mode_lbl = None, None, None
                         if gnode and isinstance(gnode, dict):
-                            ps = gnode.get("ProgramSettings", {}) or {}
-                            for ch in ps.get("SensingChannel", []):
+                            raw_ps = gnode.get("ProgramSettings")
+                            ps = raw_ps if isinstance(raw_ps, dict) else {}
+                            u_amp_lim, l_amp_lim = (
+                                cls._extract_hemi_amp_limits_from_ps(
+                                    ps, hemisphere_name
+                                )
+                            )
+                            for ch in safe_dict_list(ps.get("SensingChannel")):
                                 if cls._hemi_matches(ch, hemisphere_name):
-                                    raw_ch_s = (ch.get("Channel") or "").rsplit(
-                                        ".", maxsplit=1
-                                    )[-1]
+                                    raw_ch_s = str(
+                                        ch.get("Channel") or ""
+                                    ).rsplit(".", maxsplit=1)[-1]
                                     if raw_ch_s:
                                         sc_ch_lbl = (
                                             cls.transform_channel(raw_ch_s)
@@ -396,30 +680,23 @@ class TimelineProcessor(SignalPrimitivesMixin):
                                             .replace("_AND_", "–")
                                         )
                                     ss_d = ch.get("SensingSetup") or {}
-                                    if (
-                                        isinstance(ss_d, dict)
-                                        and ss_d.get("FrequencyInHertz")
-                                        is not None
-                                    ):
-                                        try:
-                                            f_v = float(
-                                                ss_d["FrequencyInHertz"]
-                                            )
-                                            if f_v > 0:
-                                                sc_freq_hz = round(f_v, 2)
-                                        except (
-                                            ValueError,
-                                            TypeError,
-                                            OverflowError,
-                                        ):
-                                            pass
-                                    avg_ms_v = (
+                                    f_v = (
+                                        finite_float_val(
+                                            ss_d.get("FrequencyInHertz")
+                                        )
+                                        if isinstance(ss_d, dict)
+                                        else None
+                                    )
+                                    if f_v is not None and f_v > 0:
+                                        sc_freq_hz = round(f_v, 2)
+                                    raw_avg = (
                                         ss_d.get(
                                             "AveragingDurationInMilliSeconds"
                                         )
                                         if isinstance(ss_d, dict)
                                         else None
                                     )
+                                    avg_ms_v = finite_float_val(raw_avg)
                                     raw_m_s = (
                                         str(
                                             ch.get("Mode")
@@ -449,8 +726,7 @@ class TimelineProcessor(SignalPrimitivesMixin):
                                             "Dual Threshold (256-pt FFT)"
                                         )
                                     elif (
-                                        avg_ms_v is not None
-                                        and float(avg_ms_v) <= 500
+                                        avg_ms_v is not None and avg_ms_v <= 500
                                     ):
                                         sc_mode_lbl = (
                                             "Single Threshold (64-pt FFT)"
@@ -471,6 +747,8 @@ class TimelineProcessor(SignalPrimitivesMixin):
                             base_adap,
                             u_val,
                             l_val,
+                            u_amp_lim,
+                            l_amp_lim,
                             sc_ch_lbl,
                             sc_freq_hz,
                             sc_mode_lbl,
@@ -481,6 +759,8 @@ class TimelineProcessor(SignalPrimitivesMixin):
                         base_adap,
                         u_val,
                         l_val,
+                        u_amp_lim,
+                        l_amp_lim,
                         sc_ch_lbl,
                         sc_freq_hz,
                         sc_mode_lbl,
@@ -491,9 +771,13 @@ class TimelineProcessor(SignalPrimitivesMixin):
                     if is_eff_adaptive:
                         upper_seq.append(u_val)
                         lower_seq.append(l_val)
+                        upper_amp_seq.append(u_amp_lim)
+                        lower_amp_seq.append(l_amp_lim)
                     else:
                         upper_seq.append(None)
                         lower_seq.append(None)
+                        upper_amp_seq.append(None)
+                        lower_amp_seq.append(None)
                     ch_seq.append(sc_ch_lbl)
                     freq_seq.append(sc_freq_hz)
                     mode_seq.append(sc_mode_lbl)
@@ -547,6 +831,8 @@ class TimelineProcessor(SignalPrimitivesMixin):
                         active_r = dated_recs[max(0, idx_r)][1]
                     upper_seq.append(active_r.get("UpperLfpThreshold"))
                     lower_seq.append(active_r.get("LowerLfpThreshold"))
+                    upper_amp_seq.append(active_r.get("UpperLimitInMilliAmps"))
+                    lower_amp_seq.append(active_r.get("LowerLimitInMilliAmps"))
                     ch_seq.append(
                         str(active_r.get("Channel") or "")
                         .replace("-and-", "–")
@@ -561,15 +847,11 @@ class TimelineProcessor(SignalPrimitivesMixin):
             else:
                 upper_seq = [None] * len(unified_time_axis)
                 lower_seq = [None] * len(unified_time_axis)
+                upper_amp_seq = [None] * len(unified_time_axis)
+                lower_amp_seq = [None] * len(unified_time_axis)
                 ch_seq = [None] * len(unified_time_axis)
                 freq_seq = [None] * len(unified_time_axis)
                 mode_seq = [None] * len(unified_time_axis)
-
-            x_up, y_up = [], []
-            x_lo, y_lo = [], []
-            curr_chunk = []
-            prev_u, prev_l = None, None
-            prev_ch, prev_freq = None, None
 
             def _flush_thresh_chunk(
                 chunk,
@@ -603,41 +885,83 @@ class TimelineProcessor(SignalPrimitivesMixin):
                         x_lo_t.extend(xs)
                         y_lo_t.extend([c[2] for c in chunk] + [None])
 
-            for dt, u_val, l_val, ch_val, freq_val in zip(
-                unified_time_axis, upper_seq, lower_seq, ch_seq, freq_seq
+            def _build_step_segments(
+                seq_u,
+                seq_l,
+                ch_s,
+                freq_s,
+                dt_map,
+                validate_amp: bool = False,
+                flush_fn=_flush_thresh_chunk,
             ):
-                is_gap_sentinel = dt is not None and dt not in datetime_to_data
-                if (
-                    dt is not None
-                    and not is_gap_sentinel
-                    and curr_chunk
-                    and (
-                        u_val != prev_u
-                        or l_val != prev_l
-                        or ch_val != prev_ch
-                        or freq_val != prev_freq
-                    )
-                ):
-                    _flush_thresh_chunk(curr_chunk, x_up, y_up, x_lo, y_lo)
-                    curr_chunk = []
+                x_u_out: list = []
+                y_u_out: list = []
+                x_l_out: list = []
+                y_l_out: list = []
+                chunk: list = []
+                prev_u, prev_l = None, None
+                prev_ch, prev_freq = None, None
 
-                if (
-                    dt is not None
-                    and not is_gap_sentinel
-                    and (u_val is not None or l_val is not None)
+                for dt, u_raw, l_raw, ch_val, freq_val in zip(
+                    unified_time_axis, seq_u, seq_l, ch_s, freq_s
                 ):
-                    curr_chunk.append((dt, u_val, l_val))
-                    prev_u, prev_l = u_val, l_val
-                    prev_ch, prev_freq = ch_val, freq_val
-                else:
-                    if curr_chunk:
-                        _flush_thresh_chunk(curr_chunk, x_up, y_up, x_lo, y_lo)
-                        curr_chunk = []
-                        prev_u, prev_l = None, None
-                        prev_ch, prev_freq = None, None
+                    u_val, l_val = u_raw, l_raw
+                    if validate_amp:
+                        if (
+                            isinstance(u_raw, (int, float))
+                            and isinstance(l_raw, (int, float))
+                            and np.isfinite(float(u_raw))
+                            and np.isfinite(float(l_raw))
+                            and 0.0 <= float(l_raw) < float(u_raw) <= 25.5
+                        ):
+                            u_val, l_val = float(u_raw), float(l_raw)
+                        else:
+                            u_val, l_val = None, None
+                    is_gap_sentinel = dt is not None and dt not in dt_map
+                    if (
+                        dt is not None
+                        and not is_gap_sentinel
+                        and chunk
+                        and (
+                            u_val != prev_u
+                            or l_val != prev_l
+                            or ch_val != prev_ch
+                            or freq_val != prev_freq
+                        )
+                    ):
+                        flush_fn(chunk, x_u_out, y_u_out, x_l_out, y_l_out)
+                        chunk = []
 
-            if curr_chunk:
-                _flush_thresh_chunk(curr_chunk, x_up, y_up, x_lo, y_lo)
+                    if (
+                        dt is not None
+                        and not is_gap_sentinel
+                        and (u_val is not None or l_val is not None)
+                    ):
+                        chunk.append((dt, u_val, l_val))
+                        prev_u, prev_l = u_val, l_val
+                        prev_ch, prev_freq = ch_val, freq_val
+                    else:
+                        if chunk:
+                            flush_fn(chunk, x_u_out, y_u_out, x_l_out, y_l_out)
+                            chunk = []
+                            prev_u, prev_l = None, None
+                            prev_ch, prev_freq = None, None
+
+                if chunk:
+                    flush_fn(chunk, x_u_out, y_u_out, x_l_out, y_l_out)
+                return x_u_out, y_u_out, x_l_out, y_l_out
+
+            x_up, y_up, x_lo, y_lo = _build_step_segments(
+                upper_seq, lower_seq, ch_seq, freq_seq, datetime_to_data
+            )
+            x_amp_up, y_amp_up, x_amp_lo, y_amp_lo = _build_step_segments(
+                upper_amp_seq,
+                lower_amp_seq,
+                ch_seq,
+                freq_seq,
+                datetime_to_data,
+                validate_amp=True,
+            )
 
             first_channel = recs[0].get("Channel") if recs else None
             mon_ch = first_channel
@@ -674,31 +998,33 @@ class TimelineProcessor(SignalPrimitivesMixin):
                         if pass_active_only and not g_item.get("ActiveGroup"):
                             continue
                         ps_item = g_item.get("ProgramSettings", {}) or {}
-                        for sc_item in ps_item.get("SensingChannel", []) or []:
-                            if not isinstance(sc_item, dict):
-                                continue
+                        for sc_item in safe_dict_list(
+                            ps_item.get("SensingChannel")
+                            if isinstance(ps_item, dict)
+                            else None
+                        ):
                             if cls._hemi_matches(sc_item, hemisphere_name):
-                                raw_sc_ch = (
+                                raw_sc_ch = str(
                                     sc_item.get("Channel") or ""
                                 ).rsplit(".", maxsplit=1)[-1]
                                 if raw_sc_ch and not mon_ch:
                                     mon_ch = cls.transform_channel(raw_sc_ch)
-                                ss_item = sc_item.get("SensingSetup") or {}
-                                f_val = ss_item.get("FrequencyInHertz")
-                                if f_val is not None:
-                                    try:
-                                        mon_freq_hz = float(f_val)
-                                        if raw_sc_ch:
-                                            mon_ch = cls.transform_channel(
-                                                raw_sc_ch
-                                            )
-                                        break
-                                    except (
-                                        ValueError,
-                                        TypeError,
-                                        OverflowError,
-                                    ):
-                                        pass
+                                raw_ss_it = sc_item.get("SensingSetup")
+                                ss_item = (
+                                    raw_ss_it
+                                    if isinstance(raw_ss_it, dict)
+                                    else {}
+                                )
+                                f_val = finite_float_val(
+                                    ss_item.get("FrequencyInHertz")
+                                )
+                                if f_val is not None and f_val > 0:
+                                    mon_freq_hz = f_val
+                                    if raw_sc_ch:
+                                        mon_ch = cls.transform_channel(
+                                            raw_sc_ch
+                                        )
+                                    break
                         if mon_freq_hz is not None:
                             break
                     if mon_freq_hz is not None:
@@ -706,20 +1032,57 @@ class TimelineProcessor(SignalPrimitivesMixin):
 
             mon_band_label = cls._format_monitor_band_label(mon_ch, mon_freq_hz)
 
+            tz_off_min = sanitize_utc_offset_minutes(utc_offset_minutes)
+            tz_badge = format_utc_badge(tz_off_min)
+            if tz_off_min != 0:
+                tz_delta = timedelta(minutes=tz_off_min)
+
+                def _shift_emit_ts(
+                    val: Any,
+                    delta: timedelta = tz_delta,
+                ) -> Any:
+                    if not isinstance(val, datetime):
+                        return val
+                    base_dt = (
+                        val.astimezone(timezone.utc).replace(tzinfo=None)
+                        if val.tzinfo is not None
+                        else val
+                    )
+                    return base_dt + delta
+
+                emit_dts = [_shift_emit_ts(d) for d in unified_time_axis]
+                x_up = [_shift_emit_ts(d) for d in x_up]
+                x_lo = [_shift_emit_ts(d) for d in x_lo]
+                x_amp_up = [_shift_emit_ts(d) for d in x_amp_up]
+                x_amp_lo = [_shift_emit_ts(d) for d in x_amp_lo]
+                emit_stamps = [
+                    {
+                        **st_d,
+                        "start": _shift_emit_ts(st_d.get("start")),
+                        "end": _shift_emit_ts(st_d.get("end")),
+                    }
+                    for st_d in adaptive_stamps
+                ]
+            else:
+                emit_dts = unified_time_axis
+                emit_stamps = adaptive_stamps
+
             day_night_mod = cls._compute_day_night_modulation(
-                unified_time_axis, lfp_list
+                emit_dts, lfp_list
             )
             result = {
                 "Hemisphere": hemisphere_name,
                 "Channel": mon_ch or first_channel,
                 "MonitorFrequencyHz": mon_freq_hz,
                 "MonitorBandLabel": mon_band_label,
-                "DateTime": unified_time_axis,
+                "DateTime": emit_dts,
                 "LFP": lfp_list,
                 "Amplitude": amplitude_list,
                 "SourceFiles": source_list,  # per-point provenance
                 "UpperLfpThresholdSequence": upper_seq,
                 "LowerLfpThresholdSequence": lower_seq,
+                "UpperAmpLimitSequence": upper_amp_seq,
+                "LowerAmpLimitSequence": lower_amp_seq,
                 "SensingChannelSequence": ch_seq,
                 "MonitorFrequencySequence": freq_seq,
                 "AdaptiveModeSequence": mode_seq,
@@ -729,12 +1092,51 @@ class TimelineProcessor(SignalPrimitivesMixin):
                 "LowerLfpThresholdY": y_lo,
                 "UpperLfpThreshold": y_up[-2] if len(y_up) >= 2 else None,
                 "LowerLfpThreshold": y_lo[-2] if len(y_lo) >= 2 else None,
-                "adaptive_stamp": adaptive_stamps,
+                "UpperAmpLimitX": x_amp_up,
+                "UpperAmpLimitY": y_amp_up,
+                "LowerAmpLimitX": x_amp_lo,
+                "LowerAmpLimitY": y_amp_lo,
+                "UpperAmpLimit": y_amp_up[-2] if len(y_amp_up) >= 2 else None,
+                "LowerAmpLimit": y_amp_lo[-2] if len(y_amp_lo) >= 2 else None,
+                "adaptive_stamp": emit_stamps,
                 "day_night_modulation": day_night_mod,
+                "utc_offset_minutes": tz_off_min,
+                "utc_offset_label": tz_badge,
             }
             plotting_data.append(result)
 
         return plotting_data
+
+    @classmethod
+    def _extract_hemi_amp_limits_from_ps(
+        cls, ps: dict, hemisphere_name: str
+    ) -> tuple[float | None, float | None]:
+        """Extract `(upper_ma, lower_ma)` hardware bounds for a hemisphere."""
+        if not isinstance(ps, dict):
+            return None, None
+        u_raw: Any = None
+        l_raw: Any = None
+        for ch in safe_dict_list(ps.get("SensingChannel")):
+            if cls._hemi_matches(ch, hemisphere_name):
+                u_raw = ch.get("UpperLimitInMilliAmps")
+                l_raw = ch.get("LowerLimitInMilliAmps")
+                break
+        hemi_node = ps.get(
+            f"{str(hemisphere_name).strip().capitalize()}Hemisphere"
+        )
+        progs = (
+            safe_dict_list(hemi_node.get("Programs"))
+            if isinstance(hemi_node, dict)
+            else []
+        )
+        if u_raw is None and l_raw is None and progs:
+            u_raw = progs[0].get("UpperLimitInMilliAmps")
+            l_raw = progs[0].get("LowerLimitInMilliAmps")
+        u_f = finite_float_val(u_raw)
+        l_f = finite_float_val(l_raw)
+        if u_f is not None and l_f is not None and 0.0 <= l_f < u_f <= 25.5:
+            return round(u_f, 3), round(l_f, 3)
+        return None, None
 
     @staticmethod
     def _format_monitor_band_label(mon_ch, mon_freq_hz) -> str:
@@ -742,8 +1144,8 @@ class TimelineProcessor(SignalPrimitivesMixin):
         clean_mon_ch = (
             str(mon_ch or "").replace("-and-", "–").replace("_AND_", "–")
         )
-        if mon_freq_hz is not None and np.isfinite(float(mon_freq_hz)):
-            f_hz = float(mon_freq_hz)
+        f_hz = finite_float_val(mon_freq_hz)
+        if f_hz is not None:
             f_lo = max(0.0, f_hz - 2.5)
             f_hi = f_hz + 2.5
             subband_tag = (
@@ -891,8 +1293,10 @@ class TimelineProcessor(SignalPrimitivesMixin):
     def _hemi_matches(ch, hemi_name):
         if not ch or not isinstance(ch, dict):
             return False
-        loc = str(ch.get("HemisphereLocation", "")).lower()
-        t_hemi = str(hemi_name).lower()
+        loc = str(ch.get("HemisphereLocation") or "").strip().lower()
+        t_hemi = str(hemi_name or "").strip().lower()
+        if not loc or not t_hemi:
+            return False
         return t_hemi in loc or loc in t_hemi
 
     @classmethod
@@ -900,9 +1304,9 @@ class TimelineProcessor(SignalPrimitivesMixin):
         if not gnode or not isinstance(gnode, dict):
             return False
         ps = gnode.get("ProgramSettings", {}) or {}
-        schans = ps.get("SensingChannel", []) or []
-        if isinstance(schans, dict):
-            schans = [schans]
+        schans = safe_dict_list(
+            ps.get("SensingChannel") if isinstance(ps, dict) else None
+        )
         for ch in schans:
             if not cls._hemi_matches(ch, hemi_name):
                 continue
@@ -913,13 +1317,10 @@ class TimelineProcessor(SignalPrimitivesMixin):
             )
             if status in ["NOT_CONFIGURED", "DISABLED", "OFF"]:
                 return False
-            try:
-                u_thr = float(ch.get("UpperLfpThreshold"))
-                l_thr = float(ch.get("LowerLfpThreshold"))
-                if u_thr > l_thr and (u_thr - l_thr) > 5:
-                    return True
-            except (ValueError, TypeError, OverflowError):
-                pass
+            u_thr = finite_float_val(ch.get("UpperLfpThreshold"))
+            l_thr = finite_float_val(ch.get("LowerLfpThreshold"))
+            if u_thr is not None and l_thr is not None and (u_thr - l_thr) > 5:
+                return True
         return False
 
     @staticmethod
@@ -938,7 +1339,11 @@ class TimelineProcessor(SignalPrimitivesMixin):
         if not data or not isinstance(data, dict):
             return lambda tpoint: None
 
-        elog = (data.get("DiagnosticData", {}) or {}).get("EventLogs", []) or []
+        raw_diag = data.get("DiagnosticData")
+        raw_elog = (
+            raw_diag.get("EventLogs") if isinstance(raw_diag, dict) else None
+        )
+        elog = raw_elog if isinstance(raw_elog, list) else []
         adbs_by_ts: dict[datetime, set[str]] = defaultdict(set)
         reset_timestamps: set[datetime] = set()
         parse_ts = TimelineProcessor._parse_comparable_ts
@@ -963,12 +1368,7 @@ class TimelineProcessor(SignalPrimitivesMixin):
             ):
                 reset_timestamps.add(dt)
 
-        gh = data.get("GroupHistory", []) or []
-        if isinstance(gh, dict):
-            gh = [gh]
-        for rec in gh:
-            if not rec or not isinstance(rec, dict):
-                continue
+        for rec in safe_dict_list(data.get("GroupHistory")):
             dt = parse_ts(rec.get("SessionDate") or rec.get("DateTime"))
             if dt is not None:
                 reset_timestamps.add(dt)
@@ -1018,25 +1418,16 @@ class TimelineProcessor(SignalPrimitivesMixin):
         timeline.
         """
         parse_ts = TimelineProcessor._parse_comparable_ts
-        gh = data.get("GroupHistory", []) or []
-        if isinstance(gh, dict):
-            gh = [gh]
-
         # Collect (timestamp, gid) pairs — one entry per programming session
         session_entries: list[tuple[datetime, Any]] = []
-        for rec in gh:
-            if not rec or not isinstance(rec, dict):
-                continue
+        for rec in safe_dict_list(data.get("GroupHistory")):
             ts = parse_ts(rec.get("SessionDate") or rec.get("DateTime"))
             if ts is None:
                 continue
-            groups = rec.get("Groups", []) or []
-            if isinstance(groups, dict):
-                groups = [groups]
             act = [
                 g
-                for g in groups
-                if isinstance(g, dict) and g.get("ActiveGroup")
+                for g in safe_dict_list(rec.get("Groups"))
+                if g.get("ActiveGroup")
             ]
             if act:
                 gid = act[0].get("GroupId") or act[0].get("GroupID")
@@ -1045,7 +1436,11 @@ class TimelineProcessor(SignalPrimitivesMixin):
         session_entries.sort(key=lambda x: x[0])
 
         # Also collect EventLog group-switch events as supplementary data
-        elog = (data.get("DiagnosticData", {}) or {}).get("EventLogs", []) or []
+        raw_diag = data.get("DiagnosticData")
+        raw_elog = (
+            raw_diag.get("EventLogs") if isinstance(raw_diag, dict) else None
+        )
+        elog = raw_elog if isinstance(raw_elog, list) else []
         elog_changes: list[tuple[datetime, Any]] = []
         for item in elog:
             if not item or not isinstance(item, dict):
@@ -1084,15 +1479,13 @@ class TimelineProcessor(SignalPrimitivesMixin):
                 else (elog_changes[0][1] if elog_changes else None)
             )
         else:
-            gblock = data.get("Groups", {}) or {}
+            raw_gb = data.get("Groups")
+            gblock = raw_gb if isinstance(raw_gb, dict) else {}
             for which in ["Final", "Initial"]:
-                glist = gblock.get(which, []) or []
-                if isinstance(glist, dict):
-                    glist = [glist]
                 act = [
                     g
-                    for g in glist
-                    if isinstance(g, dict) and g.get("ActiveGroup")
+                    for g in safe_dict_list(gblock.get(which))
+                    if g.get("ActiveGroup")
                 ]
                 if act:
                     baseline = act[0].get("GroupId") or act[0].get("GroupID")
@@ -1138,10 +1531,9 @@ class TimelineProcessor(SignalPrimitivesMixin):
             if not hemi or not g:
                 return 1
             ps = g.get("ProgramSettings", {}) or {}
-            schans = ps.get("SensingChannel", []) or []
-            if isinstance(schans, dict):
-                schans = [schans]
-            for ch in schans:
+            for ch in safe_dict_list(
+                ps.get("SensingChannel") if isinstance(ps, dict) else None
+            ):
                 if not cls._hemi_matches(ch, hemi):
                     continue
                 status = str(ch.get("AdaptiveTherapyStatus", "")).rsplit(
@@ -1153,13 +1545,14 @@ class TimelineProcessor(SignalPrimitivesMixin):
                     return 2
                 if status in ["NOT_CONFIGURED", "DISABLED", "OFF"]:
                     return 0
-                try:
-                    u_thr = float(ch.get("UpperLfpThreshold"))
-                    l_thr = float(ch.get("LowerLfpThreshold"))
-                    if u_thr > l_thr and (u_thr - l_thr) > 5:
-                        return 1
-                except (ValueError, TypeError, OverflowError):
-                    pass
+                u_thr = finite_float_val(ch.get("UpperLfpThreshold"))
+                l_thr = finite_float_val(ch.get("LowerLfpThreshold"))
+                if (
+                    u_thr is not None
+                    and l_thr is not None
+                    and (u_thr - l_thr) > 5
+                ):
+                    return 1
                 return 0
             return 0
 
@@ -1168,12 +1561,9 @@ class TimelineProcessor(SignalPrimitivesMixin):
             promoting SUSPENDED -> RUNNING when prior RUNNING history exists."""
             g_copy = dict(gnode)
             ps = dict(g_copy.get("ProgramSettings", {}) or {})
-            schans = ps.get("SensingChannel", []) or []
-            if isinstance(schans, dict):
-                schans = [schans]
             new_schans = []
-            for ch in schans:
-                if isinstance(ch, dict) and cls._hemi_matches(ch, hemi):
+            for ch in safe_dict_list(ps.get("SensingChannel")):
+                if cls._hemi_matches(ch, hemi):
                     ch_copy = dict(ch)
                     if (
                         str(ch_copy.get("AdaptiveTherapyStatus", "")).rsplit(
@@ -1192,34 +1582,20 @@ class TimelineProcessor(SignalPrimitivesMixin):
             return g_copy
 
         candidates: list[tuple[datetime, int, dict[str, Any]]] = []
-        gh = data.get("GroupHistory", []) or []
-        if isinstance(gh, dict):
-            gh = [gh]
-        for rec in gh:
-            if not rec or not isinstance(rec, dict):
-                continue
+        for rec in safe_dict_list(data.get("GroupHistory")):
             ts = parse_ts(rec.get("SessionDate") or rec.get("DateTime"))
             if ts is None:
                 continue
-            groups = rec.get("Groups", []) or []
-            if isinstance(groups, dict):
-                groups = [groups]
-            for g in groups:
-                if not g or not isinstance(g, dict):
-                    continue
+            for g in safe_dict_list(rec.get("Groups")):
                 cur_gid = g.get("GroupId") or g.get("GroupID")
                 if cur_gid == gid:
                     candidates.append((ts, status_quality(g), g))
 
         if not candidates:
-            gblock = data.get("Groups", {}) or {}
+            raw_gb = data.get("Groups")
+            gblock = raw_gb if isinstance(raw_gb, dict) else {}
             for which in ["Final", "Initial"]:
-                glist = gblock.get(which, []) or []
-                if isinstance(glist, dict):
-                    glist = [glist]
-                for g in glist:
-                    if not g or not isinstance(g, dict):
-                        continue
+                for g in safe_dict_list(gblock.get(which)):
                     cur_gid = g.get("GroupId") or g.get("GroupID")
                     if cur_gid == gid:
                         return lambda t: g
@@ -1267,9 +1643,9 @@ class TimelineProcessor(SignalPrimitivesMixin):
         if not gnode or not isinstance(gnode, dict):
             return "nonadaptive"
         ps = gnode.get("ProgramSettings", {}) or {}
-        schans = ps.get("SensingChannel", []) or []
-        if isinstance(schans, dict):
-            schans = [schans]
+        schans = safe_dict_list(
+            ps.get("SensingChannel") if isinstance(ps, dict) else None
+        )
         for ch in schans:
             if not cls._hemi_matches(ch, hemi):
                 continue
@@ -1282,12 +1658,11 @@ class TimelineProcessor(SignalPrimitivesMixin):
                 return "adaptive_suspended"
             if status in ["ENABLED", "ACTIVE", "ADAPTIVE"]:
                 return "adaptive"
+            raw_sb = ps.get("SensingBlanking")
             if (
                 not status
-                and ps.get("SensingBlanking", {}).get(
-                    "AdaptiveStartupDelayInMs"
-                )
-                is not None
+                and isinstance(raw_sb, dict)
+                and raw_sb.get("AdaptiveStartupDelayInMs") is not None
             ):
                 if cls._has_valid_adaptive_thresholds(gnode, hemi):
                     return "adaptive"
@@ -1435,36 +1810,60 @@ class TimelineProcessor(SignalPrimitivesMixin):
                 if hemi not in ("Left", "Right"):
                     continue
                 raw_dts = h_dict.get("DateTime")
-                dts = (
-                    raw_dts
-                    if raw_dts is not None
-                    else (h_dict.get("timestamps") or [])
+                dts = TimelineProcessor._coerce_seq_list(
+                    raw_dts if raw_dts is not None else h_dict.get("timestamps")
                 )
                 raw_lfps = h_dict.get("LFP")
-                lfps = (
-                    raw_lfps
-                    if raw_lfps is not None
-                    else (h_dict.get("lfp") or [])
+                lfps = TimelineProcessor._coerce_seq_list(
+                    raw_lfps if raw_lfps is not None else h_dict.get("lfp")
                 )
                 n_m = min(len(dts), len(lfps))
                 if n_m == 0:
                     continue
-                u_seq = h_dict.get("UpperLfpThresholdSequence") or []
-                l_seq = h_dict.get("LowerLfpThresholdSequence") or []
-                ch_seq = h_dict.get("SensingChannelSequence") or []
-                hz_seq = h_dict.get("MonitorFrequencySequence") or []
-                mode_seq = h_dict.get("AdaptiveModeSequence") or []
-                has_u_seq = bool(u_seq) and len(u_seq) >= n_m
-                has_l_seq = bool(l_seq) and len(l_seq) >= n_m
-                has_ch_seq = bool(ch_seq) and len(ch_seq) >= n_m
-                has_hz_seq = bool(hz_seq) and len(hz_seq) >= n_m
-                has_mode_seq = bool(mode_seq) and len(mode_seq) >= n_m
+                raw_amps = h_dict.get("Amplitude")
+                amps = TimelineProcessor._coerce_seq_list(
+                    raw_amps
+                    if raw_amps is not None
+                    else h_dict.get("amplitude")
+                )
+                u_seq = TimelineProcessor._coerce_seq_list(
+                    h_dict.get("UpperLfpThresholdSequence")
+                )
+                l_seq = TimelineProcessor._coerce_seq_list(
+                    h_dict.get("LowerLfpThresholdSequence")
+                )
+                u_amp_seq = TimelineProcessor._coerce_seq_list(
+                    h_dict.get("UpperAmpLimitSequence")
+                )
+                l_amp_seq = TimelineProcessor._coerce_seq_list(
+                    h_dict.get("LowerAmpLimitSequence")
+                )
+                ch_seq = TimelineProcessor._coerce_seq_list(
+                    h_dict.get("SensingChannelSequence")
+                )
+                hz_seq = TimelineProcessor._coerce_seq_list(
+                    h_dict.get("MonitorFrequencySequence")
+                )
+                mode_seq = TimelineProcessor._coerce_seq_list(
+                    h_dict.get("AdaptiveModeSequence")
+                )
+                has_amp_seq = len(amps) >= n_m
+                has_u_seq = len(u_seq) >= n_m
+                has_l_seq = len(l_seq) >= n_m
+                has_u_amp_seq = len(u_amp_seq) >= n_m
+                has_l_amp_seq = len(l_amp_seq) >= n_m
+                has_ch_seq = len(ch_seq) >= n_m
+                has_hz_seq = len(hz_seq) >= n_m
+                has_mode_seq = len(mode_seq) >= n_m
                 cache_key = (
                     n_m,
                     tuple(dts[:n_m]),
                     tuple(lfps[:n_m]),
+                    tuple(amps[:n_m]) if has_amp_seq else (),
                     tuple(u_seq[:n_m]) if has_u_seq else (),
                     tuple(l_seq[:n_m]) if has_l_seq else (),
+                    tuple(u_amp_seq[:n_m]) if has_u_amp_seq else (),
+                    tuple(l_amp_seq[:n_m]) if has_l_amp_seq else (),
                     tuple(ch_seq[:n_m]) if has_ch_seq else (),
                     tuple(hz_seq[:n_m]) if has_hz_seq else (),
                     tuple(mode_seq[:n_m]) if has_mode_seq else (),
@@ -1493,6 +1892,11 @@ class TimelineProcessor(SignalPrimitivesMixin):
                             "lfp": pd.to_numeric(
                                 list(lfps[:n_m]), errors="coerce"
                             ),
+                            "amp": pd.to_numeric(
+                                list(amps[:n_m]), errors="coerce"
+                            )
+                            if has_amp_seq
+                            else np.nan,
                             "u_thr": pd.to_numeric(
                                 list(u_seq[:n_m]), errors="coerce"
                             )
@@ -1502,6 +1906,16 @@ class TimelineProcessor(SignalPrimitivesMixin):
                                 list(l_seq[:n_m]), errors="coerce"
                             )
                             if has_l_seq
+                            else np.nan,
+                            "u_amp": pd.to_numeric(
+                                list(u_amp_seq[:n_m]), errors="coerce"
+                            )
+                            if has_u_amp_seq
+                            else np.nan,
+                            "l_amp": pd.to_numeric(
+                                list(l_amp_seq[:n_m]), errors="coerce"
+                            )
+                            if has_l_amp_seq
                             else np.nan,
                             "mon_ch_seq": list(ch_seq[:n_m])
                             if has_ch_seq
@@ -1527,68 +1941,34 @@ class TimelineProcessor(SignalPrimitivesMixin):
                 ):
                     df_h = df_h[(df_h["_dt"] >= t0) & (df_h["_dt"] <= t1)]
                 if has_u_seq:
-                    hw_up = [
-                        float(v)
-                        for v in df_h["u_thr"].to_numpy(dtype=float)
-                        if np.isfinite(v) and 0 < v < 4294967295
-                    ]
-                    hw_lo = [
-                        float(v)
-                        for v in df_h["l_thr"].to_numpy(dtype=float)
-                        if np.isfinite(v) and 0 <= v < 4294967295
-                    ]
+                    u_norm = df_h["u_thr"].to_numpy(dtype=float)
+                    if has_mode_seq:
+                        m_ok_norm = np.array(
+                            [
+                                TimelineProcessor._adaptive_mode_allows_adbs(mv)
+                                for mv in df_h["adap_mode_seq"].tolist()
+                            ],
+                            dtype=bool,
+                        )
+                        u_norm = np.where(m_ok_norm, u_norm, np.nan)
+                    hw_up, hw_lo, _ = (
+                        TimelineProcessor.extract_paired_hw_thresholds(
+                            u_norm,
+                            df_h["l_thr"].to_numpy(dtype=float),
+                        )
+                    )
                 else:
-                    ux_list = h_dict.get("UpperLfpThresholdX") or []
-                    uy_list = h_dict.get("UpperLfpThresholdY") or []
-                    lx_list = h_dict.get("LowerLfpThresholdX") or []
-                    ly_list = h_dict.get("LowerLfpThresholdY") or []
-                    if (
-                        t0 is not None
-                        and t1 is not None
-                        and pd.notna(t0)
-                        and pd.notna(t1)
-                        and ux_list
-                        and len(ux_list) == len(uy_list)
+                    if has_mode_seq and not any(
+                        TimelineProcessor._adaptive_mode_allows_adbs(mv)
+                        for mv in df_h["adap_mode_seq"].tolist()
                     ):
-                        ux_dt = pd.to_datetime(
-                            list(ux_list), errors="coerce", utc=True
-                        ).tz_localize(None)
-                        hw_up = [
-                            float(v)
-                            for dt_u, v in zip(ux_dt, uy_list)
-                            if pd.notna(dt_u)
-                            and t0 <= dt_u <= t1
-                            and v is not None
-                            and np.isfinite(float(v))
-                            and 0 < float(v) < 4294967295
-                        ]
-                        lx_dt = pd.to_datetime(
-                            list(lx_list), errors="coerce", utc=True
-                        ).tz_localize(None)
-                        hw_lo = [
-                            float(v)
-                            for dt_l, v in zip(lx_dt, ly_list)
-                            if pd.notna(dt_l)
-                            and t0 <= dt_l <= t1
-                            and v is not None
-                            and np.isfinite(float(v))
-                            and 0 <= float(v) < 4294967295
-                        ]
+                        hw_up, hw_lo = [], []
                     else:
-                        hw_up = [
-                            float(v)
-                            for v in uy_list
-                            if v is not None
-                            and np.isfinite(float(v))
-                            and 0 < float(v) < 4294967295
-                        ]
-                        hw_lo = [
-                            float(v)
-                            for v in ly_list
-                            if v is not None
-                            and np.isfinite(float(v))
-                            and 0 <= float(v) < 4294967295
-                        ]
+                        hw_up, hw_lo = (
+                            TimelineProcessor.extract_legacy_xy_hw_thresholds(
+                                h_dict, t0=t0, t1=t1
+                            )
+                        )
                 if not df_h.empty:
                     eff_ch = h_dict.get("Channel") or ""
                     eff_hz = h_dict.get("MonitorFrequencyHz")
@@ -1614,6 +1994,7 @@ class TimelineProcessor(SignalPrimitivesMixin):
                                     eff_ch, eff_hz
                                 )
                             )
+                    tz_m_h = int(h_dict.get("utc_offset_minutes") or 0)
                     out[hemi] = {
                         "df": df_h,
                         "hw_up": hw_up,
@@ -1621,6 +2002,11 @@ class TimelineProcessor(SignalPrimitivesMixin):
                         "mon_ch": eff_ch,
                         "mon_freq_hz": eff_hz,
                         "mon_band_label": eff_band_lbl,
+                        "utc_offset_minutes": tz_m_h,
+                        "utc_offset_label": str(
+                            h_dict.get("utc_offset_label")
+                            or format_utc_badge(tz_m_h)
+                        ),
                     }
         else:
             norm_rows = []
@@ -1669,33 +2055,41 @@ class TimelineProcessor(SignalPrimitivesMixin):
                     if f"{hemi}_Lower_Threshold" in df.columns
                     else np.nan
                 )
+                amp_s = (
+                    pd.to_numeric(df[f"{hemi}_Amplitude"], errors="coerce")
+                    if f"{hemi}_Amplitude" in df.columns
+                    else np.nan
+                )
+                u_amp_s = (
+                    pd.to_numeric(
+                        df[f"{hemi}_Upper_Amp_Limit"], errors="coerce"
+                    )
+                    if f"{hemi}_Upper_Amp_Limit" in df.columns
+                    else np.nan
+                )
+                l_amp_s = (
+                    pd.to_numeric(
+                        df[f"{hemi}_Lower_Amp_Limit"], errors="coerce"
+                    )
+                    if f"{hemi}_Lower_Amp_Limit" in df.columns
+                    else np.nan
+                )
                 df_h = pd.DataFrame(
                     {
                         "_dt": df["_dt"],
                         "lfp": pd.to_numeric(df[lfp_col], errors="coerce"),
+                        "amp": amp_s,
                         "u_thr": u_thr_s,
                         "l_thr": l_thr_s,
+                        "u_amp": u_amp_s,
+                        "l_amp": l_amp_s,
                     }
                 ).dropna(subset=["_dt", "lfp"])
-                hw_up = (
-                    pd.to_numeric(
-                        df.get(
-                            f"{hemi}_Upper_Threshold", pd.Series(dtype=float)
-                        ),
-                        errors="coerce",
+                hw_up, hw_lo, _ = (
+                    TimelineProcessor.extract_paired_hw_thresholds(
+                        df_h["u_thr"].to_numpy(dtype=float),
+                        df_h["l_thr"].to_numpy(dtype=float),
                     )
-                    .dropna()
-                    .tolist()
-                )
-                hw_lo = (
-                    pd.to_numeric(
-                        df.get(
-                            f"{hemi}_Lower_Threshold", pd.Series(dtype=float)
-                        ),
-                        errors="coerce",
-                    )
-                    .dropna()
-                    .tolist()
                 )
                 if not df_h.empty:
                     out[hemi] = {
@@ -1822,6 +2216,393 @@ class TimelineProcessor(SignalPrimitivesMixin):
             )
         return bouts
 
+    @staticmethod
+    def _summarize_amp_limit_epochs(
+        v_amp: np.ndarray,
+        v_awake: np.ndarray,
+        u_amp_col: np.ndarray,
+        l_amp_col: np.ndarray,
+        lim_valid_m: np.ndarray,
+    ) -> tuple[list[dict[str, Any]], bool, float | None, int, str]:
+        """Group chronological (Imin, Imax) epochs and audit >Imax peaks."""
+        idx_valid = np.flatnonzero(lim_valid_m)
+        a_24 = v_amp[idx_valid]
+        u_24 = u_amp_col[idx_valid]
+        l_24 = l_amp_col[idx_valid]
+        aw_24 = v_awake[idx_valid]
+
+        epochs: list[dict[str, Any]] = []
+        run_start = 0
+        n_v = len(idx_valid)
+        for pos in range(1, n_v + 1):
+            same_pair = (
+                pos < n_v
+                and round(float(l_24[pos]), 2)
+                == round(float(l_24[run_start]), 2)
+                and round(float(u_24[pos]), 2)
+                == round(float(u_24[run_start]), 2)
+            )
+            if not same_pair:
+                lo_r = round(float(l_24[run_start]), 2)
+                hi_r = round(float(u_24[run_start]), 2)
+                sl_a = a_24[run_start:pos]
+                sl_aw = aw_24[run_start:pos]
+                aw_vals = sl_a[sl_aw]
+                n_aw = int(len(aw_vals))
+                tol = max(0.05, 0.05 * (hi_r - lo_r))
+                if n_aw > 0:
+                    at_hi = aw_vals >= (hi_r - tol)
+                    at_lo = (~at_hi) & (aw_vals <= (lo_r + tol))
+                    pct_hi: float | None = round(
+                        float(100.0 * np.mean(at_hi)), 1
+                    )
+                    pct_lo: float | None = round(
+                        float(100.0 * np.mean(at_lo)), 1
+                    )
+                else:
+                    pct_hi = None
+                    pct_lo = None
+                epochs.append(
+                    {
+                        "lower_limit_ma": lo_r,
+                        "upper_limit_ma": hi_r,
+                        "n_bins_24h": int(pos - run_start),
+                        "n_bins_awake": n_aw,
+                        "pct_at_imax_awake": pct_hi,
+                        "pct_at_imin_awake": pct_lo,
+                    }
+                )
+                run_start = pos
+
+        distinct_pairs = {
+            (ep["lower_limit_ma"], ep["upper_limit_ma"]) for ep in epochs
+        }
+        limits_reprogrammed = len(distinct_pairs) >= 2
+
+        over_m = a_24 > (u_24 + 0.05)
+        if bool(np.any(over_m)):
+            peak_over: float | None = round(float(np.max(a_24[over_m])), 2)
+            n_over = int(np.sum(over_m))
+            latest_u = round(float(u_24[-1]), 2)
+            prov_note = (
+                f"Observed mA peaked at {peak_over:.2f} mA "
+                f"({n_over} bins above logged Imax {latest_u:.2f} mA) "
+                "— likely reflects an earlier programmed limit prior to "
+                "this session's GroupHistory."
+            )
+        else:
+            peak_over = None
+            n_over = 0
+            prov_note = ""
+        return epochs, limits_reprogrammed, peak_over, n_over, prov_note
+
+    @staticmethod
+    def _build_residency_guidance(
+        operating_regime: str,
+        res_awake: dict[str, Any],
+        amp_coupling: dict[str, Any],
+        awake_hours: tuple[int, int] = (8, 22),
+    ) -> str:
+        """Build exception-only observational signal-pattern notes.
+
+        Returns an empty string for ordinary distributions already visible in
+        the Day/Night bar and KPI tiles, emitting text only for non-obvious
+        data-availability or 10-minute averaging caveats:
+        1. No daytime awake samples in the selected window (nocturnal only).
+        2. Observed closed-loop aDBS with ``Hold >= 85%`` and non-latched
+           daytime ``mA`` samples (``n_amp_awake >= 2``), distinguishing
+           active sub-minute ``mA`` modulation (``span >= 0.25 mA``) from
+           minimal / fixed-amplitude-like output (suppressing when already
+           explained by ``ceiling_latch`` / ``floor_latch``).
+        """
+        hr_lo = int(awake_hours[0]) % 24
+        hr_hi = int(awake_hours[1]) % 24
+        win_lbl = f"{hr_lo:02d}:00–{hr_hi:02d}:00"
+        if int(res_awake["n_samples"]) == 0:
+            return (
+                f"No daytime awake samples ({win_lbl}) in selected window "
+                "— daytime summary is unavailable (nocturnal bins only)."
+            )
+        pct_hld = float(res_awake["pct_between"])
+        if operating_regime == "closed_loop_adbs" and pct_hld >= 85.0:
+            is_latched = amp_coupling.get("latch_state") in (
+                "ceiling_latch",
+                "floor_latch",
+            )
+            if (
+                not amp_coupling.get("available")
+                or int(amp_coupling.get("n_amp_awake") or 0) < 2
+                or is_latched
+            ):
+                return ""
+            raw_aw_mod = amp_coupling.get("awake_pct_modulating")
+            aw_mod = float(raw_aw_mod or 0.0)
+            aw_span = float(amp_coupling.get("awake_span_ma") or 0.0)
+            if aw_span >= 0.25:
+                if raw_aw_mod is not None:
+                    return (
+                        f"High 10-min hold-zone occupancy ({pct_hld:.1f}%) "
+                        "with active sub-minute mA modulation "
+                        f"(span {aw_span:.2f} mA · {aw_mod:.1f}% modulating)."
+                    )
+                return (
+                    f"High 10-min hold-zone occupancy ({pct_hld:.1f}%) "
+                    "with active sub-minute mA modulation "
+                    f"(awake span {aw_span:.2f} mA)."
+                )
+            return (
+                "Minimal mA modulation observed: daytime LFP spent "
+                f"{pct_hld:.1f}% in Hold — output behaved similarly to "
+                "fixed-amplitude stimulation."
+            )
+        return ""
+
+    @staticmethod
+    def _compute_amp_output_coupling(
+        v_amp: np.ndarray,
+        v_awake: np.ndarray,
+        u_amp_col: np.ndarray,
+        l_amp_col: np.ndarray,
+        res_awake: dict,
+        operating_regime: str,
+        obs_adbs_m: np.ndarray,
+        contemp_awake: dict,
+    ) -> dict[str, Any]:
+        """Quantify 10-min mA utilization, Imin/Imax pinning & sleep savings."""
+        amp_fin_m = np.isfinite(v_amp) & (v_amp >= 0.0) & (v_amp <= 25.5)
+        n_amp_24h = int(np.sum(amp_fin_m))
+        if n_amp_24h == 0:
+            return {
+                "available": False,
+                "n_amp_24h": 0,
+                "n_amp_awake": 0,
+                "n_amp_sleep": 0,
+                "awake_mean_ma": None,
+                "awake_median_ma": None,
+                "awake_min_ma": None,
+                "awake_max_ma": None,
+                "awake_span_ma": None,
+                "adbs_awake_mean_ma": None,
+                "cdbs_awake_mean_ma": None,
+                "sleep_mean_ma": None,
+                "all_24h_mean_ma": None,
+                "sleep_reduction_pct": None,
+                "limits_source": "none",
+                "lower_limit_ma": None,
+                "upper_limit_ma": None,
+                "limits_reprogrammed": False,
+                "limit_epochs": [],
+                "observed_peak_above_imax": None,
+                "n_bins_above_imax": 0,
+                "limit_provenance_note": "",
+                "awake_pct_at_imax": None,
+                "awake_pct_at_imin": None,
+                "awake_pct_modulating": None,
+                "all_24h_pct_at_imax": None,
+                "all_24h_pct_at_imin": None,
+                "latch_state": "unavailable",
+                "coupling_note": "",
+            }
+
+        amp_24h = v_amp[amp_fin_m]
+        amp_awake = v_amp[amp_fin_m & v_awake]
+        amp_sleep = v_amp[amp_fin_m & (~v_awake)]
+        n_amp_awake = int(len(amp_awake))
+        n_amp_sleep = int(len(amp_sleep))
+        all_24h_mean_ma = round(float(np.mean(amp_24h)), 2)
+
+        if n_amp_awake > 0:
+            raw_awake_mean = float(np.mean(amp_awake))
+            awake_mean_ma: float | None = round(raw_awake_mean, 2)
+            awake_median_ma: float | None = round(
+                float(np.median(amp_awake)), 2
+            )
+            awake_min_ma: float | None = round(float(np.min(amp_awake)), 2)
+            awake_max_ma: float | None = round(float(np.max(amp_awake)), 2)
+            awake_span_ma: float | None = round(
+                float(np.max(amp_awake) - np.min(amp_awake)), 2
+            )
+        else:
+            raw_awake_mean = 0.0
+            awake_mean_ma = None
+            awake_median_ma = None
+            awake_min_ma = None
+            awake_max_ma = None
+            awake_span_ma = None
+
+        if n_amp_sleep > 0:
+            raw_sleep_mean = float(np.mean(amp_sleep))
+            sleep_mean_ma: float | None = round(raw_sleep_mean, 2)
+        else:
+            raw_sleep_mean = 0.0
+            sleep_mean_ma = None
+
+        sleep_reduction_pct: float | None = (
+            round(100.0 * (raw_sleep_mean - raw_awake_mean) / raw_awake_mean, 1)
+            if (n_amp_awake > 0 and n_amp_sleep > 0 and raw_awake_mean > 0.05)
+            else None
+        )
+
+        adbs_awake_mean_ma: float | None = None
+        cdbs_awake_mean_ma: float | None = None
+        if operating_regime == "mixed_cdbs_adbs":
+            amp_adbs_aw = v_amp[amp_fin_m & v_awake & obs_adbs_m]
+            amp_cdbs_aw = v_amp[amp_fin_m & v_awake & (~obs_adbs_m)]
+            if len(amp_adbs_aw) > 0:
+                adbs_awake_mean_ma = round(float(np.mean(amp_adbs_aw)), 2)
+            if len(amp_cdbs_aw) > 0:
+                cdbs_awake_mean_ma = round(float(np.mean(amp_cdbs_aw)), 2)
+
+        lim_valid_m = (
+            amp_fin_m
+            & np.isfinite(u_amp_col)
+            & np.isfinite(l_amp_col)
+            & (l_amp_col >= 0.0)
+            & (u_amp_col > l_amp_col)
+            & (u_amp_col <= 25.5)
+        )
+        if operating_regime == "mixed_cdbs_adbs":
+            lim_valid_m = lim_valid_m & obs_adbs_m
+        if bool(np.any(lim_valid_m)):
+            limits_source = "hardware_limits"
+            upper_limit_ma: float | None = round(
+                float(u_amp_col[lim_valid_m][-1]), 2
+            )
+            lower_limit_ma: float | None = round(
+                float(l_amp_col[lim_valid_m][-1]), 2
+            )
+            (
+                limit_epochs,
+                limits_reprogrammed,
+                observed_peak_above_imax,
+                n_bins_above_imax,
+                limit_provenance_note,
+            ) = TimelineProcessor._summarize_amp_limit_epochs(
+                v_amp, v_awake, u_amp_col, l_amp_col, lim_valid_m
+            )
+            a_24 = v_amp[lim_valid_m]
+            u_24 = u_amp_col[lim_valid_m]
+            l_24 = l_amp_col[lim_valid_m]
+            tol_24 = np.maximum(0.05, 0.05 * (u_24 - l_24))
+            at_max_24 = a_24 >= (u_24 - tol_24)
+            at_min_24 = (~at_max_24) & (a_24 <= (l_24 + tol_24))
+            all_24h_pct_at_imax: float | None = round(
+                float(100.0 * np.mean(at_max_24)), 1
+            )
+            all_24h_pct_at_imin: float | None = round(
+                float(100.0 * np.mean(at_min_24)), 1
+            )
+
+            lim_aw_m = lim_valid_m & v_awake
+            if bool(np.any(lim_aw_m)):
+                a_aw = v_amp[lim_aw_m]
+                u_aw = u_amp_col[lim_aw_m]
+                l_aw = l_amp_col[lim_aw_m]
+                tol_aw = np.maximum(0.05, 0.05 * (u_aw - l_aw))
+                at_max_aw = a_aw >= (u_aw - tol_aw)
+                at_min_aw = (~at_max_aw) & (a_aw <= (l_aw + tol_aw))
+                pct_max_aw = round(float(100.0 * np.mean(at_max_aw)), 1)
+                pct_min_aw = round(float(100.0 * np.mean(at_min_aw)), 1)
+                awake_pct_at_imax: float | None = pct_max_aw
+                awake_pct_at_imin: float | None = pct_min_aw
+                awake_pct_modulating: float | None = round(
+                    max(0.0, 100.0 - pct_max_aw - pct_min_aw), 1
+                )
+            else:
+                awake_pct_at_imax = None
+                awake_pct_at_imin = None
+                awake_pct_modulating = None
+        else:
+            limits_source = "none"
+            lower_limit_ma = None
+            upper_limit_ma = None
+            limit_epochs = []
+            limits_reprogrammed = False
+            observed_peak_above_imax = None
+            n_bins_above_imax = 0
+            limit_provenance_note = ""
+            awake_pct_at_imax = None
+            awake_pct_at_imin = None
+            awake_pct_modulating = None
+            all_24h_pct_at_imax = None
+            all_24h_pct_at_imin = None
+
+        hold_ref = (
+            contemp_awake
+            if operating_regime == "mixed_cdbs_adbs"
+            else res_awake
+        )
+        pct_hold_aw = float(hold_ref.get("pct_between", 0.0))
+        has_hold_aw = int(hold_ref.get("n_samples", 0)) > 0
+        if (
+            operating_regime in ("closed_loop_adbs", "mixed_cdbs_adbs")
+            and has_hold_aw
+            and awake_pct_at_imax is not None
+            and awake_pct_at_imin is not None
+            and upper_limit_ma is not None
+            and lower_limit_ma is not None
+        ):
+            if awake_pct_at_imax >= 70.0 and pct_hold_aw >= 45.0:
+                latch_state = "ceiling_latch"
+                coupling_note = (
+                    "Ceiling-dominant output: stimulation remained "
+                    f"{awake_pct_at_imax:.1f}% at Imax "
+                    f"({upper_limit_ma:.2f} mA) while daytime LFP stayed "
+                    f"{pct_hold_aw:.1f}% in Hold — consistent with "
+                    "dual-threshold ceiling hysteresis retention."
+                )
+            elif awake_pct_at_imin >= 70.0 and pct_hold_aw >= 45.0:
+                latch_state = "floor_latch"
+                coupling_note = (
+                    "Floor-dominant output: stimulation remained "
+                    f"{awake_pct_at_imin:.1f}% at Imin "
+                    f"({lower_limit_ma:.2f} mA) while daytime LFP stayed "
+                    f"{pct_hold_aw:.1f}% in Hold — consistent with "
+                    "dual-threshold floor hysteresis retention."
+                )
+            else:
+                latch_state = (
+                    "mixed_modulation"
+                    if operating_regime == "mixed_cdbs_adbs"
+                    else "active_modulation"
+                )
+                coupling_note = ""
+        else:
+            latch_state = "open_or_projected"
+            coupling_note = ""
+
+        return {
+            "available": True,
+            "n_amp_24h": n_amp_24h,
+            "n_amp_awake": n_amp_awake,
+            "n_amp_sleep": n_amp_sleep,
+            "awake_mean_ma": awake_mean_ma,
+            "awake_median_ma": awake_median_ma,
+            "awake_min_ma": awake_min_ma,
+            "awake_max_ma": awake_max_ma,
+            "awake_span_ma": awake_span_ma,
+            "adbs_awake_mean_ma": adbs_awake_mean_ma,
+            "cdbs_awake_mean_ma": cdbs_awake_mean_ma,
+            "sleep_mean_ma": sleep_mean_ma,
+            "all_24h_mean_ma": all_24h_mean_ma,
+            "sleep_reduction_pct": sleep_reduction_pct,
+            "limits_source": limits_source,
+            "lower_limit_ma": lower_limit_ma,
+            "upper_limit_ma": upper_limit_ma,
+            "limits_reprogrammed": limits_reprogrammed,
+            "limit_epochs": limit_epochs,
+            "observed_peak_above_imax": observed_peak_above_imax,
+            "n_bins_above_imax": n_bins_above_imax,
+            "limit_provenance_note": limit_provenance_note,
+            "awake_pct_at_imax": awake_pct_at_imax,
+            "awake_pct_at_imin": awake_pct_at_imin,
+            "awake_pct_modulating": awake_pct_modulating,
+            "all_24h_pct_at_imax": all_24h_pct_at_imax,
+            "all_24h_pct_at_imin": all_24h_pct_at_imin,
+            "latch_state": latch_state,
+            "coupling_note": coupling_note,
+        }
+
     @classmethod
     def compute_threshold_zone_residency(
         cls,
@@ -1840,8 +2621,10 @@ class TimelineProcessor(SignalPrimitivesMixin):
         `LFPTrendLogs` (`Percept LFP LSB / a.u.`), separating Daytime Awake
         hours from nocturnal sleep beta suppression (van Rheede et al., *npj
         Parkinsons Dis.* 2022; Stanslaski et al., *npj Parkinsons Dis.* 2024).
-        Simulates Daytime Awake `P75` / `P25` (`LSB / a.u.`) when hardware
-        thresholds are absent.
+        When hardware thresholds are absent and no manual reference cutoffs are
+        supplied, records descriptive Daytime Awake `P25` / `P75` baseline
+        quartiles (`is_unconfigured_baseline=True`) rather than a closed-loop
+        prediction.
 
         Args:
             plotting_data: Per-hemisphere timeline list from
@@ -1873,7 +2656,7 @@ class TimelineProcessor(SignalPrimitivesMixin):
             else {}
         )
 
-        hr_lo, hr_hi = int(awake_hours[0]), int(awake_hours[1])
+        hr_lo, hr_hi = parse_awake_hours_pair(awake_hours)
         hemi_results = {}
         custom_cfg = (
             custom_thresholds if isinstance(custom_thresholds, dict) else {}
@@ -1894,8 +2677,11 @@ class TimelineProcessor(SignalPrimitivesMixin):
                 continue
             dt_valid = df_h["_dt"].iloc[np.where(valid_m)[0]]
             v_lfp = v_lfp[valid_m]
+            v_amp = df_h["amp"].to_numpy(dtype=float)[valid_m]
+            u_amp_col = df_h["u_amp"].to_numpy(dtype=float)[valid_m]
+            l_amp_col = df_h["l_amp"].to_numpy(dtype=float)[valid_m]
             hours = dt_valid.dt.hour.to_numpy()
-            v_awake = (hours >= hr_lo) & (hours < hr_hi)
+            v_awake = cls._build_awake_hour_mask(hours, hr_lo, hr_hi)
             u_col = (
                 df_h["u_thr"].to_numpy(dtype=float)[valid_m]
                 if "u_thr" in df_h.columns
@@ -1913,11 +2699,29 @@ class TimelineProcessor(SignalPrimitivesMixin):
                 if "adap_mode_seq" in df_h.columns
                 else np.full(len(v_lfp), None, dtype=object)
             )
-            win_hw_up = u_col[np.isfinite(u_col) & (u_col > 0)].tolist()
-            win_hw_lo = l_col[np.isfinite(l_col) & (l_col >= 0)].tolist()
+            mode_allows_adbs = np.array(
+                [cls._adaptive_mode_allows_adbs(mv) for mv in mode_col],
+                dtype=bool,
+            )
+            active_u_col = np.where(mode_allows_adbs, u_col, np.nan)
+            valid_u_m = (
+                mode_allows_adbs
+                & np.isfinite(u_col)
+                & (u_col > 0.0)
+                & (u_col < 4294967295.0)
+            )
+            valid_l_m = (
+                valid_u_m
+                & np.isfinite(l_col)
+                & (l_col >= 0.0)
+                & (l_col < 4294967295.0)
+            )
+            win_hw_up, win_hw_lo, latest_has_lower = (
+                cls.extract_paired_hw_thresholds(active_u_col, l_col)
+            )
 
             # Determine thresholds: Custom override -> Hardware JSON ->
-            # Simulated Daytime P75/P25
+            # Unconfigured cDBS baseline quartiles
             h_cust = (
                 custom_cfg.get(hemi, {})
                 if isinstance(custom_cfg.get(hemi), dict)
@@ -1940,31 +2744,24 @@ class TimelineProcessor(SignalPrimitivesMixin):
                     hw_lo_vals = list(cand_lo)
                     inherited_hw = True
 
-            def _is_valid_finite_num(val: Any) -> TypeGuard[float | int]:
-                if val is None or isinstance(val, bool):
-                    return False
-                try:
-                    return bool(np.isfinite(float(val)))
-                except (TypeError, ValueError, OverflowError):
-                    return False
-
-            has_custom = (
-                _is_valid_finite_num(cust_up)
-                and _is_valid_finite_num(cust_lo)
-                and float(cust_up) > 0.0
-            )
-
-            if has_custom:
-                upper_t = float(0.0 if cust_up is None else cust_up)
-                lower_t = float(
-                    min(float(0.0 if cust_lo is None else cust_lo), upper_t)
-                )
-                threshold_source = "Clinician Custom Threshold Simulator"
+            cust_up_v = finite_float_val(cust_up)
+            cust_lo_v = finite_float_val(cust_lo)
+            if (
+                cust_up_v is not None
+                and cust_lo_v is not None
+                and cust_up_v > 0.0
+            ):
+                has_custom = True
+                upper_t = float(cust_up_v)
+                lower_t = float(max(0.0, min(cust_lo_v, upper_t)))
+                threshold_source = "Custom Reference Cutoffs (Historical Count)"
                 is_simulated = True
+                is_unconfigured_baseline = False
             elif hw_up_vals:
+                has_custom = False
                 upper_t = float(hw_up_vals[-1])
                 lower_t = (
-                    float(hw_lo_vals[-1])
+                    float(max(0.0, min(float(hw_lo_vals[-1]), upper_t)))
                     if hw_lo_vals
                     else float(0.65 * upper_t)
                 )
@@ -1974,15 +2771,18 @@ class TimelineProcessor(SignalPrimitivesMixin):
                     else "Hardware Configured (Percept JSON)"
                 )
                 is_simulated = bool(inherited_hw)
+                is_unconfigured_baseline = False
             else:
+                has_custom = False
                 if len(v_lfp) < 2:
                     continue
                 upper_t = 0.0
                 lower_t = 0.0
                 threshold_source = (
-                    "Simulated Dual-Threshold (Daytime Awake P75 / P25)"
+                    "Baseline Awake Quartiles (P25 / P75 — Unconfigured cDBS)"
                 )
                 is_simulated = True
+                is_unconfigured_baseline = True
 
             # Scope residency strictly to the matching active hardware aDBS/FOI
             # epoch unless the clinician explicitly chose an analysis window
@@ -1993,26 +2793,25 @@ class TimelineProcessor(SignalPrimitivesMixin):
                     if hw_lo_vals
                     else float(0.65 * ref_hw_up)
                 )
-                ep_m = np.isfinite(u_col) & (np.abs(u_col - ref_hw_up) < 1e-3)
-                if np.any(np.isfinite(l_col)):
-                    ep_m = (
-                        ep_m
-                        & np.isfinite(l_col)
-                        & (np.abs(l_col - ref_hw_lo) < 1e-3)
-                    )
+                ep_m = valid_u_m & (np.abs(u_col - ref_hw_up) < 1e-3)
+                if latest_has_lower:
+                    ep_m = ep_m & valid_l_m & (np.abs(l_col - ref_hw_lo) < 1e-3)
+                else:
+                    ep_m = ep_m & (~valid_l_m)
                 if "mon_hz_seq" in df_h.columns:
                     hz_col = df_h["mon_hz_seq"].to_numpy(dtype=float)[valid_m]
                     fin_hz = hz_col[ep_m & np.isfinite(hz_col)]
                     if len(fin_hz) > 0:
                         ep_m = ep_m & (np.abs(hz_col - fin_hz[-1]) < 0.05)
-                if int(np.sum(ep_m)) == 0:
-                    continue
                 v_lfp = v_lfp[ep_m]
+                v_amp = v_amp[ep_m]
+                u_amp_col = u_amp_col[ep_m]
+                l_amp_col = l_amp_col[ep_m]
                 hours = hours[ep_m]
                 v_awake = v_awake[ep_m]
                 u_col = u_col[ep_m]
                 l_col = l_col[ep_m]
-                mode_col = mode_col[ep_m]
+                mode_allows_adbs = mode_allows_adbs[ep_m]
                 dt_valid = dt_valid.iloc[np.where(ep_m)[0]]
             elif (
                 not is_explicit
@@ -2030,57 +2829,57 @@ class TimelineProcessor(SignalPrimitivesMixin):
                     )
                     if int(np.sum(hz_m)) >= 4:
                         v_lfp = v_lfp[hz_m]
+                        v_amp = v_amp[hz_m]
+                        u_amp_col = u_amp_col[hz_m]
+                        l_amp_col = l_amp_col[hz_m]
                         hours = hours[hz_m]
                         v_awake = v_awake[hz_m]
                         u_col = u_col[hz_m]
                         l_col = l_col[hz_m]
-                        mode_col = mode_col[hz_m]
+                        mode_allows_adbs = mode_allows_adbs[hz_m]
                         dt_valid = dt_valid.iloc[np.where(hz_m)[0]]
 
-            if is_simulated and not has_custom and not hw_up_vals:
-                ref_vals = v_lfp[v_awake] if np.sum(v_awake) >= 4 else v_lfp
-                upper_t = float(np.percentile(ref_vals, 75.0))
-                lower_t = float(np.percentile(ref_vals, 25.0))
+            n_aw_ref = int(np.sum(v_awake))
+            if n_aw_ref >= 4:
+                ref_vals = v_lfp[v_awake]
+                baseline_scope = "awake"
+            elif n_aw_ref == 0:
+                ref_vals = v_lfp
+                baseline_scope = "nocturnal"
+            else:
+                ref_vals = v_lfp
+                baseline_scope = "all_24h"
+            raw_p25 = float(np.percentile(ref_vals, 25.0))
+            raw_p50 = float(np.percentile(ref_vals, 50.0))
+            raw_p75 = float(np.percentile(ref_vals, 75.0))
+            baseline_p25 = round(raw_p25, 2)
+            baseline_p50 = round(raw_p50, 2)
+            baseline_p75 = round(raw_p75, 2)
+            baseline_iqr = round(float(raw_p75 - raw_p25), 2)
+            if is_unconfigured_baseline:
+                upper_t = raw_p75
+                lower_t = raw_p25
 
             # Classify observed hardware closed-loop control per bin first
             # (independent of whether thresholds changed across epochs).
-            non_adap_modes = {
-                "NOT_CONFIGURED",
-                "DISABLED",
-                "OFF",
-                "PASSIVE",
-                "CDBS",
-                "OPEN_LOOP",
-                "FALSE",
-                "0",
-                "NONE",
-            }
-            mode_allows_adbs = np.array(
-                [
-                    False
-                    if mv is False
-                    else (
-                        str(mv or "")
-                        .strip()
-                        .rsplit(".", maxsplit=1)[-1]
-                        .upper()
-                        not in non_adap_modes
-                    )
-                    for mv in mode_col
-                ],
-                dtype=bool,
+            valid_u_cur = (
+                np.isfinite(u_col) & (u_col > 0.0) & (u_col < 4294967295.0)
             )
-            obs_adbs_m = (
-                np.isfinite(u_col)
-                & (u_col > 0.0)
-                & (u_col < 4294967295.0)
-                & mode_allows_adbs
-            )
+            obs_adbs_m = valid_u_cur & mode_allows_adbs
             same_thr_m = obs_adbs_m & (np.abs(u_col - upper_t) < 1e-3)
-            if np.any(np.isfinite(l_col)):
-                same_thr_m = same_thr_m & (
-                    ~np.isfinite(l_col) | (np.abs(l_col - lower_t) < 1e-3)
+            valid_l_cur = (
+                valid_u_cur
+                & np.isfinite(l_col)
+                & (l_col >= 0.0)
+                & (l_col < 4294967295.0)
+            )
+            if np.any(valid_l_cur):
+                clamped_l = np.where(
+                    valid_l_cur,
+                    np.minimum(l_col, u_col),
+                    0.65 * u_col,
                 )
+                same_thr_m = same_thr_m & (np.abs(clamped_l - lower_t) < 1e-3)
 
             n_closed_loop_bins = int(np.sum(obs_adbs_m))
             n_open_loop_bins = int(len(v_lfp) - n_closed_loop_bins)
@@ -2097,7 +2896,7 @@ class TimelineProcessor(SignalPrimitivesMixin):
             elif has_custom and n_open_loop_bins == 0 and len(v_lfp) > 0:
                 operating_regime = "simulated_custom_on_adbs"
                 is_simulated = True
-                threshold_source = "Clinician Custom Threshold Simulator"
+                threshold_source = "Custom Reference Cutoffs (Historical Count)"
             elif n_open_loop_bins == 0 and len(v_lfp) > 0:
                 operating_regime = "reprogrammed_closed_loop_adbs"
                 is_simulated = True
@@ -2163,10 +2962,15 @@ class TimelineProcessor(SignalPrimitivesMixin):
                         "pct_below": 0.0,
                     }
                 sub_u = u_vec[adbs_mask]
-                sub_l = np.where(
-                    np.isfinite(l_vec[adbs_mask]),
-                    l_vec[adbs_mask],
-                    0.65 * sub_u,
+                sub_l_raw = l_vec[adbs_mask]
+                sub_l_ok = (
+                    np.isfinite(sub_l_raw)
+                    & (sub_l_raw >= 0.0)
+                    & (sub_l_raw < 4294967295.0)
+                )
+                sub_l = np.minimum(
+                    np.where(sub_l_ok, sub_l_raw, 0.65 * sub_u),
+                    sub_u,
                 )
                 n_abv = int(np.sum(sub_arr > sub_u))
                 n_blw = int(np.sum(sub_arr < sub_l))
@@ -2181,119 +2985,77 @@ class TimelineProcessor(SignalPrimitivesMixin):
             res_24h = _calc_split(v_lfp, upper_t, lower_t)
             res_awake = _calc_split(v_lfp[v_awake], upper_t, lower_t)
             res_sleep = _calc_split(v_lfp[~v_awake], upper_t, lower_t)
+            adbs_duty_cycle_pct = round(
+                100.0 * n_closed_loop_bins / len(v_lfp), 1
+            )
             contemp_24h = _calc_contemporaneous_split(
                 v_lfp, u_col, l_col, obs_adbs_m
             )
+            contemp_awake = _calc_contemporaneous_split(
+                v_lfp[v_awake],
+                u_col[v_awake],
+                l_col[v_awake],
+                obs_adbs_m[v_awake],
+            )
 
             low_sample_caution = bool(len(v_lfp) < 4)
-            if int(res_awake["n_samples"]) == 0:
-                guidance = (
-                    "No daytime awake samples (08:00–22:00) in selected window "
-                    "— daytime hold-zone residency is unavailable (nocturnal "
-                    "bins only)."
-                )
-            elif operating_regime == "closed_loop_adbs":
-                if res_awake["pct_above"] > 40.0:
-                    pct_abv = res_awake["pct_above"]
-                    guidance = (
-                        f"Daytime residency is {pct_abv:.1f}% above "
-                        "Upper Threshold (aDBS stays near Imax) — consider "
-                        "raising Upper Threshold if symptoms are controlled."
-                    )
-                elif res_awake["pct_below"] > 50.0:
-                    pct_blw = res_awake["pct_below"]
-                    guidance = (
-                        f"Daytime residency is {pct_blw:.1f}% below "
-                        "Lower Threshold (aDBS stays near Imin) — consider "
-                        "lowering Lower Threshold."
-                    )
-                else:
-                    guidance = "✓ Balanced daytime hold-zone residency."
-            elif operating_regime == "simulated_custom_on_adbs":
-                if res_awake["pct_above"] > 40.0:
-                    guidance = (
-                        "Simulated daytime occupancy is "
-                        f"{res_awake['pct_above']:.1f}% above candidate Upper "
-                        "Threshold (closed-loop aDBS data) — consider raising "
-                        "candidate Upper Threshold."
-                    )
-                elif res_awake["pct_below"] > 50.0:
-                    guidance = (
-                        "Simulated daytime occupancy is "
-                        f"{res_awake['pct_below']:.1f}% below candidate Lower "
-                        "Threshold (closed-loop aDBS data) — consider lowering "
-                        "candidate Lower Threshold."
-                    )
-                else:
-                    guidance = (
-                        "✓ Balanced simulated daytime occupancy across "
-                        "candidate hold-zone bounds (closed-loop aDBS data)."
-                    )
-            elif operating_regime == "reprogrammed_closed_loop_adbs":
-                if res_awake["pct_above"] > 40.0:
-                    guidance = (
-                        "Projected daytime occupancy is "
-                        f"{res_awake['pct_above']:.1f}% above Upper Threshold "
-                        "(reference projection across closed-loop aDBS "
-                        "epochs) — consider a higher candidate Upper Threshold."
-                    )
-                elif res_awake["pct_below"] > 50.0:
-                    guidance = (
-                        "Projected daytime occupancy is "
-                        f"{res_awake['pct_below']:.1f}% below Lower Threshold "
-                        "(reference projection across closed-loop aDBS "
-                        "epochs) — consider a lower candidate Lower Threshold."
-                    )
-                else:
-                    guidance = (
-                        "✓ Balanced projected daytime occupancy across "
-                        "reference hold-zone bounds (closed-loop aDBS epochs)."
-                    )
-            else:
-                if res_awake["pct_above"] > 40.0:
-                    guidance = (
-                        "Projected daytime occupancy is "
-                        f"{res_awake['pct_above']:.1f}% above Upper Threshold "
-                        "(open-loop projection; no closed-loop ramping in "
-                        "uncontrolled bins) — consider a higher candidate "
-                        "Upper Threshold."
-                    )
-                elif res_awake["pct_below"] > 50.0:
-                    guidance = (
-                        "Projected daytime occupancy is "
-                        f"{res_awake['pct_below']:.1f}% below Lower Threshold "
-                        "(open-loop projection; no closed-loop ramping in "
-                        "uncontrolled bins) — consider a lower candidate "
-                        "Lower Threshold."
-                    )
-                else:
-                    guidance = (
-                        "✓ Balanced projected daytime occupancy across "
-                        "candidate hold-zone bounds (open-loop projection)."
-                    )
+            day_night_mod = cls._compute_day_night_modulation(
+                dt_valid, v_lfp, awake_hours=(hr_lo, hr_hi)
+            )
+            amp_coupling = cls._compute_amp_output_coupling(
+                v_amp,
+                v_awake,
+                u_amp_col,
+                l_amp_col,
+                res_awake,
+                operating_regime,
+                obs_adbs_m,
+                contemp_awake,
+            )
+            guidance = cls._build_residency_guidance(
+                operating_regime,
+                res_awake,
+                amp_coupling,
+                awake_hours=(hr_lo, hr_hi),
+            )
             if low_sample_caution:
-                guidance = (
-                    f"{guidance} · Low sample (n = {len(v_lfp)} bins; <40 min) "
+                low_note = (
+                    f"Low sample (n = {len(v_lfp)} bins; <40 min) "
                     "— interpret cautiously."
                 )
-
-            day_night_mod = cls._compute_day_night_modulation(dt_valid, v_lfp)
+                guidance = f"{guidance} · {low_note}" if guidance else low_note
+            tz_off_h = int(hemi_norm[hemi].get("utc_offset_minutes") or 0)
+            tz_lbl_h = str(
+                hemi_norm[hemi].get("utc_offset_label")
+                or format_utc_badge(tz_off_h)
+            )
             hemi_results[hemi] = {
                 "hemisphere": hemi,
                 "upper_threshold": upper_t,
                 "lower_threshold": lower_t,
                 "threshold_source": threshold_source,
                 "is_simulated": is_simulated,
+                "is_unconfigured_baseline": is_unconfigured_baseline,
+                "baseline_scope": baseline_scope,
+                "baseline_p25": baseline_p25,
+                "baseline_p50": baseline_p50,
+                "baseline_p75": baseline_p75,
+                "baseline_iqr": baseline_iqr,
                 "operating_regime": operating_regime,
                 "n_closed_loop_bins": n_closed_loop_bins,
                 "n_open_loop_bins": n_open_loop_bins,
+                "adbs_duty_cycle_pct": adbs_duty_cycle_pct,
                 "low_sample_caution": low_sample_caution,
                 "all_24h": res_24h,
                 "contemporaneous_24h": contemp_24h,
+                "contemporaneous_awake": contemp_awake,
                 "daytime_awake": res_awake,
                 "night_sleep": res_sleep,
                 "day_night_modulation": day_night_mod,
+                "amp_coupling": amp_coupling,
                 "awake_hours": (hr_lo, hr_hi),
+                "utc_offset_minutes": tz_off_h,
+                "utc_offset_label": tz_lbl_h,
                 "clinical_guidance": guidance,
                 "monitor_channel": hemi_norm[hemi].get("mon_ch", ""),
                 "monitor_freq_hz": hemi_norm[hemi].get("mon_freq_hz"),
@@ -2337,6 +3099,221 @@ class TimelineProcessor(SignalPrimitivesMixin):
         return {
             "hemispheres": hemi_results,
             "scope_span_label": scope_span_label,
+        }
+
+    @classmethod
+    def estimate_circadian_sleep_window(
+        cls,
+        plotting_data: list,
+        x_range=None,
+        allowed_intervals=None,
+        min_sleep_hours: int = 6,
+        max_sleep_hours: int = 8,
+        min_days: int = 3,
+        min_drop_pct: float = 15.0,
+        min_r2: float = 0.25,
+    ) -> dict[str, Any]:
+        """Estimate patient low-LFP sleep trough via circular 2-state fit.
+
+        Fits a contiguous circular trough of physiological core sleep length
+        `[min_sleep_hours, max_sleep_hours]` (default `6–8 h`, preventing the
+        symmetric 12h/12h MSE split bias on smooth cosine-like circadian
+        profiles while aligning with Parkinson's disease chronic LFP and
+        adult sleep norms) across the bilateral z-scored 24-hour median LFP
+        profile, alongside the non-parametric `L5` circadian nadir midpoint.
+        Enforces a reliability gate requiring `>= min_days` calendar days,
+        `>= 18` distinct clock hours, variance explained `R² >= min_r2`, and
+        raw LFP drop `>= min_drop_pct`.
+        """
+        base_fail: dict[str, Any] = {
+            "reliable": False,
+            "awake_hours": (8, 22),
+            "sleep_start_hour": 22,
+            "wake_hour": 8,
+            "sleep_duration_hours": 10,
+            "nadir_hour": None,
+            "r2": 0.0,
+            "drop_pct": 0.0,
+            "n_days": 0,
+            "n_hours_covered": 0,
+            "reason": (
+                "Insufficient chronic LFP data — set patient sleep hours "
+                "manually."
+            ),
+        }
+        hemi_norm = cls._normalize_timeline_hemi_series(
+            plotting_data, x_range=x_range
+        )
+        if not hemi_norm:
+            return base_fail
+
+        parsed_ivs = cls._parse_naive_utc_bounds(allowed_intervals)
+        all_dates: set[Any] = set()
+        hemi_z_rows: list[np.ndarray] = []
+        hemi_raw: list[tuple[np.ndarray, np.ndarray]] = []
+        for hemi in ("Left", "Right"):
+            if hemi not in hemi_norm:
+                continue
+            df_h = hemi_norm[hemi]["df"]
+            if parsed_ivs:
+                df_h = cls._filter_df_by_intervals(df_h, parsed_ivs)
+            if df_h.empty:
+                continue
+            v_lfp = df_h["lfp"].to_numpy(dtype=float)
+            valid_m = np.isfinite(v_lfp) & (v_lfp > 0.0) & (v_lfp < 4294967295)
+            if int(np.sum(valid_m)) < 4:
+                continue
+            dt_v = df_h["_dt"].iloc[np.where(valid_m)[0]]
+            lfps_v = v_lfp[valid_m]
+            hrs_v = dt_v.dt.hour.to_numpy(dtype=int)
+            all_dates.update(dt_v.dt.date.tolist())
+            hemi_raw.append((hrs_v, lfps_v))
+
+            med_24 = np.full(24, np.nan, dtype=float)
+            for h_idx in range(24):
+                h_vals = lfps_v[hrs_v == h_idx]
+                if len(h_vals) > 0:
+                    med_24[h_idx] = float(np.median(h_vals))
+            fin_h = med_24[np.isfinite(med_24)]
+            med_ref = float(np.median(fin_h))
+            q75, q25 = (
+                float(np.percentile(fin_h, 75.0)),
+                float(np.percentile(fin_h, 25.0)),
+            )
+            scale_h = (q75 - q25) / 1.349
+            if scale_h <= 1e-6:
+                scale_h = float(np.std(fin_h))
+            if scale_h > 1e-6:
+                z_row = (med_24 - med_ref) / scale_h
+            else:
+                z_row = np.where(np.isfinite(med_24), 0.0, np.nan)
+            hemi_z_rows.append(z_row)
+
+        if not hemi_z_rows:
+            return base_fail
+
+        n_days = len(all_dates)
+        z_stack = np.vstack(hemi_z_rows)
+        has_any_h = np.any(np.isfinite(z_stack), axis=0)
+        joint_z = np.full(24, np.nan, dtype=float)
+        for h_i in range(24):
+            if has_any_h[h_i]:
+                col_v = z_stack[:, h_i]
+                joint_z[h_i] = float(np.mean(col_v[np.isfinite(col_v)]))
+        n_hours_cov = int(np.sum(has_any_h))
+        base_fail["n_days"] = n_days
+        base_fail["n_hours_covered"] = n_hours_cov
+
+        if n_days < int(min_days):
+            base_fail["reason"] = (
+                f"Fewer than {int(min_days)} recorded days ({n_days} day(s)) "
+                "— set patient sleep hours manually."
+            )
+            return base_fail
+        if n_hours_cov < 18:
+            base_fail["reason"] = (
+                f"Incomplete 24h coverage ({n_hours_cov}/24 hours) "
+                "— set patient sleep hours manually."
+            )
+            return base_fail
+
+        z_fin = joint_z[has_any_h]
+        sst = float(np.sum((z_fin - float(np.mean(z_fin))) ** 2))
+        if sst <= 1e-9:
+            base_fail["reason"] = (
+                "Weak circadian LFP contrast (flat 24h profile) "
+                "— set patient sleep hours manually."
+            )
+            return base_fail
+
+        lo_d = max(1, min(int(min_sleep_hours), 23))
+        hi_d = max(lo_d, min(int(max_sleep_hours), 23))
+        best_sse = float("inf")
+        best_start = 22
+        best_dur = 8
+        found_valid = False
+        for start_h in range(24):
+            for dur_h in range(lo_d, hi_d + 1):
+                slp_set = {(start_h + k) % 24 for k in range(dur_h)}
+                in_slp = np.array(
+                    [has_any_h[h] and (h in slp_set) for h in range(24)],
+                    dtype=bool,
+                )
+                in_awk = has_any_h & (~in_slp)
+                min_obs_slp = min(dur_h, max(4, (dur_h + 1) // 2))
+                if int(np.sum(in_slp)) < min_obs_slp or not np.any(in_awk):
+                    continue
+                mu_slp = float(np.mean(joint_z[in_slp]))
+                mu_awk = float(np.mean(joint_z[in_awk]))
+                if mu_slp >= mu_awk:
+                    continue
+                sse = float(
+                    np.sum((joint_z[in_slp] - mu_slp) ** 2)
+                    + np.sum((joint_z[in_awk] - mu_awk) ** 2)
+                )
+                if sse < best_sse:
+                    best_sse = sse
+                    best_start = start_h
+                    best_dur = dur_h
+                    found_valid = True
+
+        if not found_valid:
+            base_fail["reason"] = (
+                "Insufficient observed hours inside candidate sleep window "
+                "— set patient sleep hours manually."
+            )
+            return base_fail
+
+        wake_h = (best_start + best_dur) % 24
+        l5_cands = [
+            (
+                float(np.nanmean([joint_z[(s + k) % 24] for k in range(5)])),
+                s,
+            )
+            for s in range(24)
+            if sum(1 for k in range(5) if has_any_h[(s + k) % 24]) >= 4
+        ]
+        nadir_h = (min(l5_cands)[1] + 2) % 24
+        best_r2 = max(0.0, 1.0 - best_sse / sst)
+        drops: list[float] = []
+        for hrs_v, lfps_v in hemi_raw:
+            awk_m = cls._build_awake_hour_mask(hrs_v, wake_h, best_start)
+            slp_m = ~awk_m
+            if np.any(awk_m) and np.any(slp_m):
+                med_awk = float(np.median(lfps_v[awk_m]))
+                med_slp = float(np.median(lfps_v[slp_m]))
+                drops.append(100.0 * (med_awk - med_slp) / med_awk)
+        drop_pct = float(np.mean(drops)) if drops else 0.0
+        reliable = bool(
+            best_r2 >= float(min_r2) and drop_pct >= float(min_drop_pct)
+        )
+        if reliable:
+            reason = (
+                f"Estimated low-LFP trough: {best_start:02d}:00–"
+                f"{wake_h:02d}:00 ({best_dur}h · -{drop_pct:.1f}% LFP drop · "
+                f"R² = {best_r2:.2f} across {n_days} days)."
+            )
+        else:
+            drop_disp = (
+                f"-{drop_pct:.1f}% drop" if drop_pct >= 0.05 else "0.0% drop"
+            )
+            reason = (
+                f"Weak circadian LFP contrast (R² = {best_r2:.2f}, "
+                f"{drop_disp}) — set patient sleep hours "
+                "manually."
+            )
+        return {
+            "reliable": reliable,
+            "awake_hours": (wake_h, best_start),
+            "sleep_start_hour": best_start,
+            "wake_hour": wake_h,
+            "sleep_duration_hours": best_dur,
+            "nadir_hour": nadir_h,
+            "r2": round(best_r2, 2),
+            "drop_pct": round(drop_pct, 1),
+            "n_days": n_days,
+            "n_hours_covered": n_hours_cov,
+            "reason": reason,
         }
 
     @classmethod
@@ -2430,6 +3407,647 @@ class TimelineProcessor(SignalPrimitivesMixin):
             "bin_minutes": eff_bin,
         }
 
+    @staticmethod
+    def _compute_half_violin_kde(
+        vals: np.ndarray,
+        q10: float,
+        q25: float,
+        q75: float,
+        q90: float,
+        decimals: int = 2,
+    ) -> tuple[list[float], list[float]]:
+        """Compute tapered 32-point Gaussian KDE curve for half-violin."""
+        p05, p95 = np.percentile(vals, [5.0, 95.0])
+        tail_span = max(float(q90 - q10), float(q75 - q25), 0.0)
+        y_lo_raw = max(
+            float(q10) - 0.35 * tail_span, min(float(q10), float(p05))
+        )
+        y_hi_raw = min(
+            float(q90) + 0.35 * tail_span, max(float(q90), float(p95))
+        )
+        span = y_hi_raw - y_lo_raw
+        if span <= 1e-6:
+            return ([round(float(y_lo_raw), decimals)] * 2, [0.0, 0.0])
+        iqr_v = max(float(q75 - q25), 0.0)
+        std_v = float(np.std(vals))
+        scale_s = max(
+            min(std_v, max(iqr_v / 1.349, std_v * 0.35)),
+            span * 0.10,
+        )
+        bw = max(
+            0.95 * scale_s * (max(len(vals), 2) ** (-0.2)),
+            span * 0.09,
+        )
+        grid = np.linspace(
+            max(0.0, y_lo_raw - 1.35 * bw),
+            y_hi_raw + 1.35 * bw,
+            32,
+        )
+        sample_v = (
+            vals[np.linspace(0, len(vals) - 1, 512, dtype=int)]
+            if len(vals) > 512
+            else vals
+        )
+        z_mat = (grid[:, None] - sample_v[None, :]) / bw
+        dens = np.mean(np.exp(-0.5 * z_mat * z_mat), axis=1)
+        taper = np.ones_like(dens)
+        taper[:4] = np.linspace(0.0, 1.0, 4) ** 1.5
+        taper[-4:] = np.linspace(1.0, 0.0, 4) ** 1.5
+        dens = dens * taper
+        dens = dens / max(float(np.max(dens)), 1e-12)
+        return (
+            [round(float(v), decimals) for v in grid],
+            [round(float(d), 4) for d in dens],
+        )
+
+    @staticmethod
+    def _compute_raindrop_points(
+        vals: np.ndarray,
+        kde_y: list[float],
+        kde_d: list[float],
+        max_pts: int = 28,
+    ) -> tuple[list[float], list[float], list[float]]:
+        """Extract deterministic quantile-stratified raindrop coordinates."""
+        s_vals = np.sort(vals)
+        if len(s_vals) > max_pts:
+            lo_i = int(0.02 * (len(s_vals) - 1))
+            hi_i = max(lo_i + 1, int(0.98 * (len(s_vals) - 1)))
+            q_idx = np.linspace(lo_i, hi_i, max_pts, dtype=int)
+            pts = s_vals[q_idx]
+        else:
+            pts = s_vals
+        m_cnt = len(pts)
+        j_arr = ((np.arange(m_cnt, dtype=float) + 0.5) * 0.61803398875) % 1.0
+        d_arr = (
+            np.interp(
+                pts,
+                np.asarray(kde_y, dtype=float),
+                np.asarray(kde_d, dtype=float),
+            )
+            if len(kde_y) > 2
+            else np.full(m_cnt, 0.4)
+        )
+        return (
+            [round(float(v), 2) for v in pts],
+            [round(float(j), 3) for j in j_arr],
+            [round(float(d), 3) for d in d_arr],
+        )
+
+    @classmethod
+    def _summarize_lfp_amp_quantiles(
+        cls,
+        lfp_vals: np.ndarray,
+        amp_vals: np.ndarray,
+        adbs_state_vals: np.ndarray,
+        lim_lo_vals: np.ndarray,
+        lim_hi_vals: np.ndarray,
+    ) -> dict[str, Any]:
+        """Compute P10-P90 LFP (`a.u.`), Raincloud KDE & `aDBS` limit stats."""
+        q10, q25, q50, q75, q90 = np.percentile(
+            lfp_vals, [10.0, 25.0, 50.0, 75.0, 90.0]
+        )
+        kde_y, kde_d = cls._compute_half_violin_kde(
+            lfp_vals,
+            float(q10),
+            float(q25),
+            float(q75),
+            float(q90),
+            decimals=2,
+        )
+        rain_y, rain_j, rain_d = cls._compute_raindrop_points(
+            lfp_vals, kde_y, kde_d
+        )
+        amp_fin = amp_vals[np.isfinite(amp_vals) & (amp_vals >= 0.0)]
+        if len(amp_fin) > 0:
+            a10, a25, a50, a75, a90 = np.percentile(
+                amp_fin, [10.0, 25.0, 50.0, 75.0, 90.0]
+            )
+            adbs_m = adbs_state_vals >= 0
+            st_valid = adbs_state_vals[adbs_m]
+            if len(st_valid) > 0:
+                n_a = float(len(st_valid))
+                fl_f = round(100.0 * float(np.sum(st_valid == 0)) / n_a, 1)
+                ce_f = round(100.0 * float(np.sum(st_valid == 2)) / n_a, 1)
+                pct_fl: float | None = fl_f
+                pct_ce: float | None = ce_f
+                pct_mo: float | None = round(max(0.0, 100.0 - fl_f - ce_f), 1)
+                r_min: float | None = round(
+                    float(np.min(lim_lo_vals[adbs_m])), 2
+                )
+                r_max: float | None = round(
+                    float(np.max(lim_hi_vals[adbs_m])), 2
+                )
+            else:
+                pct_fl, pct_mo, pct_ce = None, None, None
+                r_min, r_max = None, None
+            amp_stats: dict[str, Any] = {
+                "amp_p10": round(float(a10), 3),
+                "amp_p25": round(float(a25), 3),
+                "amp_p50": round(float(a50), 3),
+                "amp_p75": round(float(a75), 3),
+                "amp_p90": round(float(a90), 3),
+                "amp_rail_min": r_min,
+                "amp_rail_max": r_max,
+                "amp_pct_floor": pct_fl,
+                "amp_pct_mod": pct_mo,
+                "amp_pct_ceil": pct_ce,
+            }
+        else:
+            amp_stats = {
+                "amp_p10": None,
+                "amp_p25": None,
+                "amp_p50": None,
+                "amp_p75": None,
+                "amp_p90": None,
+                "amp_rail_min": None,
+                "amp_rail_max": None,
+                "amp_pct_floor": None,
+                "amp_pct_mod": None,
+                "amp_pct_ceil": None,
+            }
+        return {
+            "n": int(len(lfp_vals)),
+            "p10": round(float(q10), 2),
+            "p25": round(float(q25), 2),
+            "p50": round(float(q50), 2),
+            "p75": round(float(q75), 2),
+            "p90": round(float(q90), 2),
+            "iqr": round(float(q75 - q25), 2),
+            "kde_y": kde_y,
+            "kde_d": kde_d,
+            "rain_y": rain_y,
+            "rain_j": rain_j,
+            "rain_d": rain_d,
+            **amp_stats,
+        }
+
+    DEFAULT_CIRCADIAN_WINDOW_HOURS: dict[str, tuple[int, int]] = {
+        "morning": (6, 12),
+        "afternoon": (12, 18),
+        "evening": (18, 22),
+        "night": (22, 6),
+        "awake": (6, 22),
+    }
+
+    @staticmethod
+    def _hour_window_mask(
+        hours: np.ndarray, start_h: int, end_h: int
+    ) -> np.ndarray:
+        """Evaluate `[start_h, end_h)` clock mask with overnight wrap."""
+        s_h = max(0, min(23, int(start_h)))
+        e_h = max(0, min(24, int(end_h)))
+        if s_h < e_h:
+            return (hours >= s_h) & (hours < e_h)
+        return (hours >= s_h) | (hours < e_h)
+
+    @classmethod
+    def compute_circadian_distribution_shifts(
+        cls,
+        plotting_data: list,
+        x_range: tuple[Any, Any] | list[Any] | None = None,
+        allowed_dates: Iterable[str] | None = None,
+        gap_threshold_hours: float = 24.0,
+        window_hours: Mapping[str, tuple[int, int] | list[int]] | None = None,
+    ) -> dict[str, Any]:
+        """Quantify circadian & cross-episode LFP (`a.u.`) and `mA` shifts.
+
+        Partitions chronic 10-minute `LFPTrendLogs` into customizable circadian
+        blocks (`Morning 06:00–12:00`, `Afternoon 12:00–18:00`,
+        `Evening 18:00–22:00`, `Night 22:00–06:00` overnight wrap, and
+        `Awake 06:00–22:00`) and contiguous follow-up episodes separated by
+        `> gap_threshold_hours`, pairing LFP quantiles with `mA` rail residency
+        and guarding against `FOI` / montage / `64-pt` vs `256-pt` changes
+        (van Rheede et al., *Mov. Disord.* 2022; Stanslaski et al., 2024).
+
+        Args:
+            plotting_data: Per-hemisphere timeline list from
+                `prepare_lfp_plot_data` (`Percept LFP LSB / a.u.`).
+            x_range: Optional `(start_dt, end_dt)` zoom window filter.
+            allowed_dates: Optional subset of `YYYY-MM-DD` calendar dates.
+            gap_threshold_hours: Minimum inter-visit pause in hours separating
+                contiguous follow-up episodes (default `24.0`).
+            window_hours: Optional `(start_hour, end_hour)` overrides for
+                `"morning"`, `"afternoon"`, `"evening"`, `"night"`, and
+                `"awake"` (`"night"` supports overnight wrap `start > end`).
+
+        Returns:
+            Dictionary with `available`, `window_hours`, and `hemispheres`
+            mapping `"Left"` / `"Right"` to `circadian_windows`, `episodes`,
+            `scale_compatible`, and `tuning_summary`.
+        """
+        win_hrs: dict[str, tuple[int, int]] = {}
+        src_hrs = window_hours or {}
+        for w_k, (d_s, d_e) in cls.DEFAULT_CIRCADIAN_WINDOW_HOURS.items():
+            pair = src_hrs.get(w_k)
+            if isinstance(pair, (tuple, list)) and len(pair) >= 2:
+                win_hrs[w_k] = (
+                    max(0, min(23, int(pair[0]))),
+                    max(0, min(24, int(pair[1]))),
+                )
+            else:
+                win_hrs[w_k] = (d_s, d_e)
+
+        hemi_norm = cls._normalize_timeline_hemi_series(
+            plotting_data, x_range=x_range
+        )
+        if not hemi_norm:
+            return {
+                "available": False,
+                "hemispheres": {},
+                "window_hours": win_hrs,
+            }
+
+        allowed_set = (
+            {str(d) for d in allowed_dates if d}
+            if allowed_dates is not None
+            else None
+        )
+        gap_hr = max(1.0, float(gap_threshold_hours))
+        hemi_out: dict[str, Any] = {}
+
+        for hemi in ("Left", "Right"):
+            if hemi not in hemi_norm:
+                continue
+            h_inf = hemi_norm[hemi]
+            df_h = h_inf["df"]
+            v_lfp = df_h["lfp"].to_numpy(dtype=float)
+            valid_m = (
+                np.isfinite(v_lfp) & (v_lfp > 0.0) & (v_lfp < 4294967295.0)
+            )
+            if allowed_set is not None:
+                date_strs = df_h["_dt"].dt.strftime("%Y-%m-%d")
+                valid_m = valid_m & date_strs.isin(allowed_set).to_numpy()
+            idx_valid = np.where(valid_m)[0]
+            if len(idx_valid) < 2:
+                continue
+
+            sub_df = df_h.iloc[idx_valid]
+            dt_s = sub_df["_dt"]
+            lfp_v = v_lfp[valid_m]
+            amp_v = sub_df["amp"].to_numpy(dtype=float)
+            u_v = sub_df["u_thr"].to_numpy(dtype=float)
+            l_v = sub_df["l_thr"].to_numpy(dtype=float)
+            hz_v = sub_df["mon_hz_seq"].to_numpy(dtype=float)
+            ch_seq = sub_df["mon_ch_seq"].tolist()
+            mode_seq = sub_df["adap_mode_seq"].tolist()
+            hours = dt_s.dt.hour.to_numpy(dtype=int)
+
+            adbs_state = np.full(len(sub_df), -1, dtype=int)
+            adbs_lim_lo = np.full(len(sub_df), np.nan, dtype=float)
+            adbs_lim_hi = np.full(len(sub_df), np.nan, dtype=float)
+
+            dt_diff_hr = dt_s.diff().dt.total_seconds().fillna(
+                0.0
+            ).to_numpy() / (3600.0)
+            split_pts = np.where(dt_diff_hr > gap_hr)[0].tolist()
+            bounds = [0, *split_pts, len(sub_df)]
+            episodes: list[dict[str, Any]] = []
+            for ep_pos in range(len(bounds) - 1):
+                s_i, e_i = bounds[ep_pos], bounds[ep_pos + 1]
+                if e_i - s_i < 2:
+                    continue
+                ep_dt = dt_s.iloc[s_i:e_i]
+                ep_lfp = lfp_v[s_i:e_i]
+                ep_amp = amp_v[s_i:e_i]
+                ep_hr = hours[s_i:e_i]
+                ep_u = u_v[s_i:e_i]
+                ep_l = l_v[s_i:e_i]
+                adbs_flags = [
+                    cls._adaptive_mode_allows_adbs(mv)
+                    for mv in mode_seq[s_i:e_i]
+                ]
+                adbs_ep_m = np.asarray(adbs_flags, dtype=bool)
+                u_ok_ep = (
+                    adbs_ep_m
+                    & np.isfinite(ep_u)
+                    & (ep_u > 0.0)
+                    & (ep_u < 4294967295.0)
+                )
+                u_fin = ep_u[u_ok_ep]
+                l_fin = ep_l[
+                    u_ok_ep
+                    & np.isfinite(ep_l)
+                    & (ep_l >= 0.0)
+                    & (ep_l < 4294967295.0)
+                ]
+                has_adbs = (len(u_fin) > 0) and (
+                    int(np.sum(adbs_ep_m)) >= max(1, len(adbs_ep_m) // 2)
+                )
+                if has_adbs:
+                    valid_aa_m = u_ok_ep & np.isfinite(ep_amp) & (ep_amp >= 0.0)
+                    if np.any(valid_aa_m):
+                        ep_a_fin = ep_amp[valid_aa_m]
+                        r_lo, r_hi = np.percentile(ep_a_fin, [1.0, 99.0])
+                        r_span = float(r_hi - r_lo)
+                        ep_st = np.full(len(ep_amp), -1, dtype=int)
+                        if r_span < 0.08:
+                            ep_st[valid_aa_m] = 1
+                        else:
+                            tol = max(0.05, 0.08 * r_span)
+                            v_idx = np.where(valid_aa_m)[0]
+                            v_a = ep_amp[v_idx]
+                            is_fl = v_a <= (float(r_lo) + tol)
+                            is_ce = (~is_fl) & (v_a >= (float(r_hi) - tol))
+                            ep_st[v_idx] = np.where(
+                                is_fl, 0, np.where(is_ce, 2, 1)
+                            )
+                        adbs_state[s_i:e_i] = ep_st
+                        ep_lo = np.full(len(ep_amp), np.nan, dtype=float)
+                        ep_hi = np.full(len(ep_amp), np.nan, dtype=float)
+                        ep_lo[valid_aa_m] = float(np.min(ep_a_fin))
+                        ep_hi[valid_aa_m] = float(np.max(ep_a_fin))
+                        adbs_lim_lo[s_i:e_i] = ep_lo
+                        adbs_lim_hi[s_i:e_i] = ep_hi
+
+                ep_st_slice = adbs_state[s_i:e_i]
+                ep_lo_slice = adbs_lim_lo[s_i:e_i]
+                ep_hi_slice = adbs_lim_hi[s_i:e_i]
+                ep_aw_m = cls._hour_window_mask(ep_hr, *win_hrs["awake"])
+                use_aw = int(np.sum(ep_aw_m)) >= 2
+                aw_stats = cls._summarize_lfp_amp_quantiles(
+                    ep_lfp[ep_aw_m] if use_aw else ep_lfp,
+                    ep_amp[ep_aw_m] if use_aw else ep_amp,
+                    ep_st_slice[ep_aw_m] if use_aw else ep_st_slice,
+                    ep_lo_slice[ep_aw_m] if use_aw else ep_lo_slice,
+                    ep_hi_slice[ep_aw_m] if use_aw else ep_hi_slice,
+                )
+                ep_sl_m = cls._hour_window_mask(ep_hr, *win_hrs["night"])
+                sl_stats = (
+                    cls._summarize_lfp_amp_quantiles(
+                        ep_lfp[ep_sl_m],
+                        ep_amp[ep_sl_m],
+                        ep_st_slice[ep_sl_m],
+                        ep_lo_slice[ep_sl_m],
+                        ep_hi_slice[ep_sl_m],
+                    )
+                    if np.any(ep_sl_m)
+                    else None
+                )
+                dom_mode = next(
+                    (
+                        str(mv).strip().rsplit(".", maxsplit=1)[-1].upper()
+                        for mv in mode_seq[s_i:e_i]
+                        if mv is not None
+                        and not isinstance(mv, (bool, np.bool_))
+                        and str(mv).strip()
+                    ),
+                    "",
+                )
+                fft_pts = (
+                    64
+                    if (
+                        "SINGLE_THRESHOLD" in dom_mode
+                        and "INVERSE" not in dom_mode
+                    )
+                    else 256
+                )
+                ep_chs = [
+                    str(c).strip()
+                    for c in ch_seq[s_i:e_i]
+                    if c is not None and str(c).strip()
+                ]
+                ep_ch = ep_chs[0] if ep_chs else str(h_inf.get("mon_ch") or "")
+                ep_hz_arr = hz_v[s_i:e_i]
+                ep_hz_fin = ep_hz_arr[
+                    np.isfinite(ep_hz_arr) & (ep_hz_arr > 0.0)
+                ]
+                ep_hz = (
+                    round(float(np.median(ep_hz_fin)), 2)
+                    if len(ep_hz_fin) > 0
+                    else h_inf.get("mon_freq_hz")
+                )
+                st_str = ep_dt.iloc[0].strftime("%Y-%m-%d")
+                en_str = ep_dt.iloc[-1].strftime("%Y-%m-%d")
+                episodes.append(
+                    {
+                        "episode_index": len(episodes) + 1,
+                        "start_date": st_str,
+                        "end_date": en_str,
+                        "regime": "aDBS" if has_adbs else "cDBS",
+                        "scope_used": "awake" if use_aw else "all_hours",
+                        "awake": aw_stats,
+                        "sleep": sl_stats,
+                        "upper_threshold": (
+                            round(float(np.median(u_fin)), 2)
+                            if has_adbs
+                            else None
+                        ),
+                        "lower_threshold": (
+                            round(float(np.median(l_fin)), 2)
+                            if (has_adbs and len(l_fin) > 0)
+                            else None
+                        ),
+                        "monitor_channel": ep_ch,
+                        "monitor_freq_hz": ep_hz,
+                        "fft_pts": fft_pts,
+                    }
+                )
+
+            circ_windows: dict[str, dict[str, Any] | None] = {}
+            for w_key in ("morning", "afternoon", "evening", "night", "awake"):
+                w_mask = cls._hour_window_mask(hours, *win_hrs[w_key])
+                circ_windows[w_key] = (
+                    cls._summarize_lfp_amp_quantiles(
+                        lfp_v[w_mask],
+                        amp_v[w_mask],
+                        adbs_state[w_mask],
+                        adbs_lim_lo[w_mask],
+                        adbs_lim_hi[w_mask],
+                    )
+                    if np.any(w_mask)
+                    else None
+                )
+            circ_windows["sleep"] = circ_windows["night"]
+
+            chs_set = {
+                ep["monitor_channel"]
+                for ep in episodes
+                if ep["monitor_channel"]
+            }
+            hzs_set = {
+                round(float(ep["monitor_freq_hz"]), 1)
+                for ep in episodes
+                if ep["monitor_freq_hz"] is not None
+            }
+            fft_set = {ep["fft_pts"] for ep in episodes}
+            scale_compatible = (
+                len(chs_set) <= 1 and len(hzs_set) <= 1 and len(fft_set) <= 1
+            )
+
+            aw_q = circ_windows["awake"]
+            sl_q = circ_windows["night"]
+            mor_q = circ_windows["morning"]
+            aft_q = circ_windows["afternoon"]
+            eve_q = circ_windows["evening"]
+            sleep_drop_pct = (
+                round(
+                    100.0
+                    * (sl_q["p50"] - aw_q["p50"])
+                    / max(aw_q["p50"], 1e-6),
+                    1,
+                )
+                if aw_q is not None and sl_q is not None
+                else None
+            )
+            late_p90s = [q["p90"] for q in (aft_q, eve_q) if q is not None]
+            aft_tail_ratio = (
+                round(max(late_p90s) / max(mor_q["p90"], 1e-6), 2)
+                if mor_q is not None and bool(late_p90s)
+                else None
+            )
+
+            d_p50_pct: float | None = None
+            d_iqr_pct: float | None = None
+            d_amp_p50: float | None = None
+            if len(episodes) >= 2 and scale_compatible:
+                ep0 = episodes[0]["awake"]
+                epn = episodes[-1]["awake"]
+                d_p50_pct = round(
+                    100.0 * (epn["p50"] - ep0["p50"]) / max(ep0["p50"], 1e-6),
+                    1,
+                )
+                d_iqr_pct = round(
+                    100.0 * (epn["iqr"] - ep0["iqr"]) / max(ep0["iqr"], 1e-6),
+                    1,
+                )
+                if ep0["amp_p50"] is not None and epn["amp_p50"] is not None:
+                    d_amp_p50 = round(
+                        float(epn["amp_p50"]) - float(ep0["amp_p50"]), 2
+                    )
+
+            if not scale_compatible:
+                tuning_code = "scale_reprogrammed"
+            elif (
+                d_p50_pct is not None
+                and d_p50_pct <= -15.0
+                and (d_amp_p50 or 0.0) >= 0.15
+            ):
+                tuning_code = "closed_loop_suppression"
+            elif d_p50_pct is not None and d_p50_pct >= 20.0:
+                tuning_code = "upward_baseline_drift"
+            elif d_p50_pct is not None and d_p50_pct <= -20.0:
+                tuning_code = "downward_baseline_drift"
+            elif sleep_drop_pct is not None and sleep_drop_pct > -10.0:
+                tuning_code = "compressed_sleep_wake_range"
+            elif aft_tail_ratio is not None and aft_tail_ratio >= 1.25:
+                tuning_code = "afternoon_wearing_off_tail"
+            else:
+                tuning_code = "stable_circadian_separation"
+
+            adbs_all_m = np.asarray(
+                [cls._adaptive_mode_allows_adbs(mv) for mv in mode_seq],
+                dtype=bool,
+            )
+            u_all, l_all, _ = cls.extract_paired_hw_thresholds(
+                np.where(adbs_all_m, u_v, np.nan), l_v
+            )
+            all_ep_adbs = bool(episodes) and all(
+                ep["regime"] == "aDBS" for ep in episodes
+            )
+            u_ep_vals = [
+                ep["upper_threshold"]
+                for ep in episodes
+                if ep["upper_threshold"] is not None
+            ]
+            l_ep_vals = [
+                ep["lower_threshold"]
+                for ep in episodes
+                if ep["lower_threshold"] is not None
+            ]
+            circ_u_thr = (
+                u_ep_vals[0]
+                if (
+                    scale_compatible
+                    and all_ep_adbs
+                    and bool(u_ep_vals)
+                    and (max(u_ep_vals) - min(u_ep_vals) <= 1.0)
+                )
+                else None
+            )
+            circ_l_thr = (
+                l_ep_vals[0]
+                if (
+                    scale_compatible
+                    and all_ep_adbs
+                    and bool(l_ep_vals)
+                    and (max(l_ep_vals) - min(l_ep_vals) <= 1.0)
+                )
+                else None
+            )
+            hemi_out[hemi] = {
+                "hemisphere": hemi,
+                "n_samples": int(len(lfp_v)),
+                "circadian_windows": circ_windows,
+                "episodes": episodes,
+                "scale_compatible": scale_compatible,
+                "circadian_upper_threshold": circ_u_thr,
+                "circadian_lower_threshold": circ_l_thr,
+                "latest_upper_threshold": (
+                    round(float(u_all[-1]), 2) if len(u_all) > 0 else None
+                ),
+                "latest_lower_threshold": (
+                    round(float(l_all[-1]), 2) if len(l_all) > 0 else None
+                ),
+                "tuning_summary": {
+                    "tuning_code": tuning_code,
+                    "sleep_drop_pct": sleep_drop_pct,
+                    "afternoon_tail_ratio": aft_tail_ratio,
+                    "delta_awake_p50_pct": d_p50_pct,
+                    "delta_awake_iqr_pct": d_iqr_pct,
+                    "delta_awake_amp_p50": d_amp_p50,
+                },
+            }
+
+        return {
+            "available": bool(hemi_out),
+            "hemispheres": hemi_out,
+            "window_hours": win_hrs,
+        }
+
+    @classmethod
+    def has_mixed_timeline_regimes(cls, plotting_data: list) -> bool:
+        """Return True when plotting_data spans both Open-Loop cDBS and aDBS."""
+        seen_adbs = False
+        seen_cdbs = False
+        hemi_norm = cls._normalize_timeline_hemi_series(
+            plotting_data, x_range=None
+        )
+        for h_inf in hemi_norm.values():
+            df_h = h_inf["df"]
+            u_arr = df_h["u_thr"].to_numpy(dtype=float)
+            if bool(np.any(np.isfinite(u_arr))):
+                modes = (
+                    df_h["adap_mode_seq"].tolist()
+                    if "adap_mode_seq" in df_h.columns
+                    else [None] * len(df_h)
+                )
+                mode_ok = np.array(
+                    [cls._adaptive_mode_allows_adbs(mv) for mv in modes],
+                    dtype=bool,
+                )
+                valid_adbs = (
+                    np.isfinite(u_arr)
+                    & (u_arr > 0.0)
+                    & (u_arr < 4294967295.0)
+                    & mode_ok
+                )
+                seen_adbs = seen_adbs or bool(np.any(valid_adbs))
+                seen_cdbs = seen_cdbs or bool(np.any(~valid_adbs))
+            elif h_inf.get("hw_up"):
+                seen_adbs = True
+            else:
+                seen_cdbs = True
+        for d in plotting_data or []:
+            if not isinstance(d, dict):
+                continue
+            for st_it in d.get("adaptive_stamp") or []:
+                if isinstance(st_it, dict) and "adaptive" in st_it:
+                    if bool(st_it["adaptive"]):
+                        seen_adbs = True
+                    else:
+                        seen_cdbs = True
+        return bool(seen_adbs and seen_cdbs)
+
     @classmethod
     def compute_event_triggered_lfp_response(
         cls,
@@ -2441,6 +4059,7 @@ class TimelineProcessor(SignalPrimitivesMixin):
         pre_window_min: tuple = (-10, 0),
         post_window_min: tuple = (30, 70),
         x_range=None,
+        regime_filter: str = "all",
     ) -> dict:
         """Compute peri-event LFP trajectory aligned to logged patient events.
 
@@ -2449,7 +4068,10 @@ class TimelineProcessor(SignalPrimitivesMixin):
         events (e.g., oral Levodopa intake) and compares the pre-event baseline
         window (`-10..0 min`) against the post-event effect window (`+30..+70
         min`; Kühn et al., *Eur. J. Neurosci.* 2006; Feldmann et al., *Eur. J.
-        Neurol.* 2021).
+        Neurol.* 2021). Preserves full-buffer pre/post LFP lookaround across
+        episode zoom boundaries (`x_range` scopes only `t = 0` event markers)
+        and optionally stratifies open-loop `cDBS` vs. closed-loop `aDBS`
+        events.
 
         Neurophysiological Note:
           - Low-Beta (`13–20 Hz`) reflects dopamine-sensitive striato-pallidal-
@@ -2470,15 +4092,20 @@ class TimelineProcessor(SignalPrimitivesMixin):
                 minutes (default `(-10, 0)`).
             post_window_min: Post-event target effect window `(start_min,
                 end_min)` in minutes (default `(30, 70)`).
-            x_range (tuple | list | None): Optional `(start_dt, end_dt)` zoom
-                window filter.
+            x_range (tuple | list | None): Optional `(start_dt, end_dt)` scope
+                filtering `t = 0` event timestamps without truncating peri-event
+                LFP lookaround bins.
+            regime_filter: Stimulation regime filter (`"all"`, `"cdbs"`, or
+                `"adbs"`).
 
         Returns:
             Dictionary with `has_events`, `event_type`, `n_events`, window
-            bounds, and per-hemisphere `curve` trajectories (`Percept LFP LSB /
-            a.u.` and `%` change from baseline), nadir latency, and paired
-            pre/post summary statistics.
+            bounds, `regime_counts`, and per-hemisphere `curve` trajectories
+            (`Percept LFP LSB / a.u.` and `%` change from baseline), nadir
+            latency, and paired pre/post summary statistics.
         """
+        raw_reg = str(regime_filter or "all").strip().lower()
+        norm_regime = raw_reg if raw_reg in ("all", "cdbs", "adbs") else "all"
         if not plotting_data or events_df is None:
             return {"has_events": False, "hemispheres": {}, "n_events": 0}
         if isinstance(events_df, list):
@@ -2487,7 +4114,7 @@ class TimelineProcessor(SignalPrimitivesMixin):
             return {"has_events": False, "hemispheres": {}, "n_events": 0}
 
         hemi_norm = cls._normalize_timeline_hemi_series(
-            plotting_data, x_range=x_range
+            plotting_data, x_range=None
         )
         if not hemi_norm:
             return {"has_events": False, "hemispheres": {}, "n_events": 0}
@@ -2563,6 +4190,8 @@ class TimelineProcessor(SignalPrimitivesMixin):
         bins = list(range(w_lo, w_hi + b_step, b_step))
         ev_times = ev_df["_dt"].tolist()
 
+        max_cdbs = 0
+        max_adbs = 0
         hemi_curves = {}
         for hemi in ("Left", "Right"):
             if hemi not in hemi_norm:
@@ -2579,11 +4208,38 @@ class TimelineProcessor(SignalPrimitivesMixin):
             iqr_all = max(q75_all - q25_all, 1.0)
             vals_all[~fin_m | (vals_all > (q75_all + 3.0 * iqr_all))] = np.nan
 
+            u_arr = df_h["u_thr"].to_numpy(dtype=float)
+            amp_arr = df_h["amp"].to_numpy(dtype=float)
+            mode_list = (
+                df_h["adap_mode_seq"].tolist()
+                if "adap_mode_seq" in df_h.columns
+                else [None] * len(df_h)
+            )
+            hz_arr = (
+                df_h["mon_hz_seq"].to_numpy(dtype=float)
+                if "mon_hz_seq" in df_h.columns
+                else np.full(len(df_h), np.nan, dtype=float)
+            )
+            mode_allows_ev_adbs = np.array(
+                [cls._adaptive_mode_allows_adbs(mv) for mv in mode_list],
+                dtype=bool,
+            )
+            is_adbs_sample = (
+                np.isfinite(u_arr)
+                & (u_arr > 0.0)
+                & (u_arr < 4294967295.0)
+                & mode_allows_ev_adbs
+            )
+
             bin_raw = {b: [] for b in bins}
             bin_pct = {b: [] for b in bins}
             ev_pre_vals = []
             ev_post_vals = []
             ev_win_pct_changes = []
+            ev_amp_deltas: list[float] = []
+            observed_hz_set: set[float] = set()
+            n_cdbs_all = 0
+            n_adbs_all = 0
             n_valid_events = 0
 
             for t_ev in ev_times:
@@ -2609,7 +4265,23 @@ class TimelineProcessor(SignalPrimitivesMixin):
                 if base_val <= 1e-9 or not np.isfinite(base_val):
                     continue
 
+                ev_regime = (
+                    "adbs"
+                    if float(np.mean(is_adbs_sample[win_m])) >= 0.5
+                    else "cdbs"
+                )
+                if ev_regime == "adbs":
+                    n_adbs_all += 1
+                else:
+                    n_cdbs_all += 1
+                if norm_regime != "all" and ev_regime != norm_regime:
+                    continue
+
                 n_valid_events += 1
+                sub_amp = amp_arr[win_m]
+                sub_hz = hz_arr[win_m]
+                for hz_v in sub_hz[np.isfinite(sub_hz) & (sub_hz > 0.0)]:
+                    observed_hz_set.add(round(float(hz_v), 2))
                 post_m = (sub_t >= (post_lo - 5.0)) & (sub_t <= (post_hi + 5.0))
                 if np.any(post_m):
                     post_val = float(np.median(sub_v[post_m]))
@@ -2618,6 +4290,17 @@ class TimelineProcessor(SignalPrimitivesMixin):
                     ev_win_pct_changes.append(
                         float(100.0 * (post_val - base_val) / base_val)
                     )
+                    amp_pre_m = base_m & np.isfinite(sub_amp) & (sub_amp >= 0.0)
+                    amp_post_m = (
+                        post_m & np.isfinite(sub_amp) & (sub_amp >= 0.0)
+                    )
+                    if np.any(amp_pre_m) and np.any(amp_post_m):
+                        ev_amp_deltas.append(
+                            float(
+                                np.median(sub_amp[amp_post_m])
+                                - np.median(sub_amp[amp_pre_m])
+                            )
+                        )
 
                 for t_rel, v_rel in zip(sub_t, sub_v):
                     b_near = int(round(float(t_rel) / bin_min) * bin_min)
@@ -2627,6 +4310,8 @@ class TimelineProcessor(SignalPrimitivesMixin):
                             float(100.0 * (v_rel - base_val) / base_val)
                         )
 
+            max_cdbs = max(max_cdbs, n_cdbs_all)
+            max_adbs = max(max_adbs, n_adbs_all)
             if n_valid_events == 0:
                 continue
 
@@ -2799,9 +4484,21 @@ class TimelineProcessor(SignalPrimitivesMixin):
                 )
                 paired_mean_delta_au = post_mean_lfp - pre_mean_lfp
 
+            paired_amp_delta_ma = (
+                round(float(np.median(ev_amp_deltas)), 2)
+                if ev_amp_deltas
+                else None
+            )
+            sorted_ev_hz = sorted(observed_hz_set)
             hemi_curves[hemi] = {
                 "hemisphere": hemi,
                 "n_events": n_valid_events,
+                "n_cdbs_events": n_cdbs_all,
+                "n_adbs_events": n_adbs_all,
+                "active_regime_filter": norm_regime,
+                "paired_median_amp_delta_ma": paired_amp_delta_ma,
+                "mixed_sensing_bands": len(sorted_ev_hz) > 1,
+                "sensing_band_hz_values": sorted_ev_hz,
                 "curve": curve_rows,
                 "onset_min": onset_min,
                 "nadir_min": nadir_min,
@@ -2829,6 +4526,8 @@ class TimelineProcessor(SignalPrimitivesMixin):
             "has_events": bool(hemi_curves),
             "event_type": matched_event_type,
             "n_events": len(ev_times),
+            "active_regime_filter": norm_regime,
+            "regime_counts": {"cdbs": max_cdbs, "adbs": max_adbs},
             "window_min": (w_lo, w_hi),
             "pre_window_min": (int(pre_lo), int(pre_hi)),
             "post_window_min": (int(post_lo), int(post_hi)),
@@ -2877,14 +4576,15 @@ class TimelineProcessor(SignalPrimitivesMixin):
         allowed_intervals: list | tuple | None = None,
         explicit_window: bool = False,
     ) -> dict:
-        """Propose Dual- and Single-Threshold aDBS bounds from chronic LFP logs.
+        """Compute empirical LFP quantiles (`P_low`, `P50`, `P_high`) from logs.
 
-        Computes empirical Lower (`P_low`), Upper (`P_high`), and Single-
-        Threshold median (`P50`) LFP cutoffs in `Percept LFP LSB / a.u.` from
-        10-minute `LFPTrendLogs` across daytime waking hours (`awake_hours`,
-        avoiding nocturnal sleep beta drop) or full 24-hour logs, with simulated
-        zone residency percentages (Stanslaski et al., *npj Parkinsons Dis.*
-        2024; van Rheede et al., *npj Parkinsons Dis.* 2022).
+        Computes descriptive Lower (`P_low`), Upper (`P_high`), and median
+        (`P50`) LFP levels in `Percept LFP LSB / a.u.` from 10-minute
+        `LFPTrendLogs` across daytime waking hours (`awake_hours`, excluding
+        nocturnal sleep beta drop) or full 24-hour logs, alongside static
+        historical bin counts (non-causal; does not model closed-loop LFP
+        feedback; Stanslaski et al., *npj Parkinsons Dis.* 2024; van Rheede
+        et al., *npj Parkinsons Dis.* 2022).
 
         Args:
             plotting_data: Per-hemisphere timeline list from
@@ -2896,7 +4596,7 @@ class TimelineProcessor(SignalPrimitivesMixin):
             awake_hours: Daytime waking window `(start_hour, end_hour)` in 24 h
                 clock time (default `(8, 22)`).
             waking_only: If True, fit percentiles exclusively on waking-hour
-                samples when at least 6 waking bins exist.
+                samples when at least 4 waking bins exist.
             x_range (tuple | list | None): Optional `(start_dt, end_dt)` zoom
                 window filter.
             allowed_intervals: Optional list of `(start_dt, end_dt)` active
@@ -2908,11 +4608,12 @@ class TimelineProcessor(SignalPrimitivesMixin):
             Dictionary with `has_proposals`, percentile/hour settings, and
             `hemispheres` mapping `"Left"`/`"Right"` to `proposed_lower_au`,
             `proposed_upper_au`, `proposed_single_median_au`, `iqr_au` (`Percept
-            LFP LSB / a.u.`), `monitor_freq_hz` (`Hz`), and simulated residency.
+            LFP LSB / a.u.`), `monitor_freq_hz` (`Hz`), and static historical
+            bin counts.
         """
         lo_p = float(np.clip(lower_pct, 5.0, 49.0))
         hi_p = float(np.clip(upper_pct, max(lo_p + 5.0, 51.0), 95.0))
-        hr_lo, hr_hi = int(awake_hours[0]), int(awake_hours[1])
+        hr_lo, hr_hi = parse_awake_hours_pair(awake_hours)
         parsed_ivs = cls._parse_naive_utc_bounds(allowed_intervals)
         is_explicit = bool(explicit_window or parsed_ivs)
 
@@ -2924,10 +4625,27 @@ class TimelineProcessor(SignalPrimitivesMixin):
             if hemi not in hemi_norm:
                 continue
             df_h = hemi_norm[hemi]["df"]
+            hw_up_h = hemi_norm[hemi]["hw_up"]
+            hw_lo_h = hemi_norm[hemi]["hw_lo"]
             if parsed_ivs:
                 df_h = cls._filter_df_by_intervals(df_h, parsed_ivs)
             if df_h.empty:
                 continue
+            if parsed_ivs:
+                u_iv = df_h["u_thr"].to_numpy(dtype=float)
+                l_iv = df_h["l_thr"].to_numpy(dtype=float)
+                mode_iv = (
+                    df_h["adap_mode_seq"].tolist()
+                    if "adap_mode_seq" in df_h.columns
+                    else [None] * len(u_iv)
+                )
+                m_ok_iv = np.asarray(
+                    [cls._adaptive_mode_allows_adbs(mv) for mv in mode_iv],
+                    dtype=bool,
+                )
+                hw_up_h, hw_lo_h, _ = cls.extract_paired_hw_thresholds(
+                    np.where(m_ok_iv, u_iv, np.nan), l_iv
+                )
             v_lfp = df_h["lfp"].to_numpy(dtype=float)
             valid_m = np.isfinite(v_lfp) & (v_lfp > 0) & (v_lfp < 4294967295)
             if int(np.sum(valid_m)) < 4:
@@ -2950,10 +4668,10 @@ class TimelineProcessor(SignalPrimitivesMixin):
                     if int(np.sum(hz_m)) >= 4:
                         v_all = v_all[hz_m]
                         hours = hours[hz_m]
-            awake_m = (hours >= hr_lo) & (hours < hr_hi)
+            awake_m = cls._build_awake_hour_mask(hours, hr_lo, hr_hi)
             v_awake = v_all[awake_m]
 
-            used_waking = bool(waking_only and len(v_awake) >= 6)
+            used_waking = bool(waking_only and len(v_awake) >= 4)
             ref_arr = v_awake if used_waking else v_all
 
             prop_lo = float(np.percentile(ref_arr, lo_p))
@@ -2994,15 +4712,11 @@ class TimelineProcessor(SignalPrimitivesMixin):
                 "proposed_upper_au": round(prop_hi, 1),
                 "proposed_single_median_au": round(prop_single_med, 1),
                 "iqr_au": round(iqr_val, 1),
-                "hardware_lower_au": round(
-                    float(hemi_norm[hemi]["hw_lo"][-1]), 1
-                )
-                if hemi_norm[hemi]["hw_lo"]
+                "hardware_lower_au": round(float(hw_lo_h[-1]), 1)
+                if hw_lo_h
                 else None,
-                "hardware_upper_au": round(
-                    float(hemi_norm[hemi]["hw_up"][-1]), 1
-                )
-                if hemi_norm[hemi]["hw_up"]
+                "hardware_upper_au": round(float(hw_up_h[-1]), 1)
+                if hw_up_h
                 else None,
                 "monitor_channel": hemi_norm[hemi].get("mon_ch", ""),
                 "monitor_freq_hz": hemi_norm[hemi].get("mon_freq_hz"),

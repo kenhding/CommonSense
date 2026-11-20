@@ -11,11 +11,13 @@ Provides:
 3. Automatic dataset-fingerprint cache eviction (`sync_dataset_fingerprint`).
 """
 
-from collections.abc import MutableMapping
+from collections.abc import Mapping, MutableMapping
 from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
+
+from core.config import resolve_canonical_mcr_method
 
 # Canonical session-state keys (backward-compatible with Snapshot exporter).
 KEY_ACTIVE_DATASET_FP = "_active_dataset_fingerprint"
@@ -48,6 +50,77 @@ KEY_STIM_DIAGNOSTICS_LATEST = "stim_diagnostics_latest"
 KEY_BANDPASS_SETTINGS_KEY = "bandpass_settings_key"
 KEY_VISIT_PRESET = "clinical_visit_preset_mode"
 KEY_CLINICIAN_NOTES = "export_report_clinician_notes"
+
+KEY_DISPLAY_TZ_MODE = "_dbs_display_tz_mode"
+KEY_DISPLAY_TZ_OFFSET_MIN = "_dbs_display_tz_offset_min"
+KEY_DISPLAY_TZ_LABEL = "_dbs_display_tz_label"
+KEY_DISPLAY_TZ_SOURCE = "_dbs_display_tz_source"
+KEY_RESIDENCY_AWAKE_HOURS = "_dbs_residency_awake_hours"
+KEY_RESIDENCY_SLEEP_SOURCE = "_dbs_residency_sleep_source"
+KEY_PATIENT_CLINICAL_NOTE = "_dbs_patient_clinical_note"
+KEY_PATIENT_CLINICAL_TAGS = "_dbs_patient_clinical_tags"
+KEY_STREAMING_CLINICAL_FINDINGS = "_dbs_streaming_clinical_findings"
+KEY_STREAMING_TITRATION_CACHE = "_dbs_streaming_titration_cache"
+KEY_DATA_SUMMARY_DRAFT_ENABLED = "_dbs_data_summary_draft_enabled"
+KEY_DATA_SUMMARY_DRAFT_TEXT = "_dbs_data_summary_draft_text"
+KEY_DATA_SUMMARY_DRAFT_BASE_HASH = "_dbs_data_summary_draft_base_hash"
+KEY_DATA_SUMMARY_DRAFT_LANG = "_dbs_data_summary_draft_lang"
+
+PATIENT_SCOPED_UI_STATE_KEYS: frozenset[str] = frozenset(
+    {
+        KEY_DISPLAY_TZ_MODE,
+        KEY_DISPLAY_TZ_OFFSET_MIN,
+        KEY_DISPLAY_TZ_LABEL,
+        KEY_DISPLAY_TZ_SOURCE,
+        KEY_RESIDENCY_AWAKE_HOURS,
+        KEY_RESIDENCY_SLEEP_SOURCE,
+        KEY_PATIENT_CLINICAL_NOTE,
+        KEY_PATIENT_CLINICAL_TAGS,
+        KEY_STREAMING_CLINICAL_FINDINGS,
+        KEY_STREAMING_TITRATION_CACHE,
+        KEY_DATA_SUMMARY_DRAFT_ENABLED,
+        KEY_DATA_SUMMARY_DRAFT_TEXT,
+        KEY_DATA_SUMMARY_DRAFT_BASE_HASH,
+        KEY_DATA_SUMMARY_DRAFT_LANG,
+        "impedance_visit_selector",
+        "imp_traj_focus_select",
+    }
+)
+
+
+def is_patient_scoped_ui_state_key(key: str) -> bool:
+    """Return True if a session-state key carries patient-scoped context."""
+    return (
+        key in PATIENT_SCOPED_UI_STATE_KEYS
+        or "_tw_table_" in key
+        or "_tw_editor_" in key
+        or "_tw_fused_grid_" in key
+        or "_patient_ctx_" in key
+        or "_stream_ctx_" in key
+        or "_sleep_fit_" in key
+        or key.endswith(
+            (
+                "_wake_hour",
+                "_bedtime_hour",
+                "_last_scope_sig",
+                "_thr_src_mode",
+                "_up_Left",
+                "_up_Right",
+                "_lo_Left",
+                "_lo_Right",
+                "_analysis_win_mode",
+                "_win_scope_cat",
+                "_win_episode_sel",
+                "_win_bout_sel",
+                "_custom_ts_idx",
+                "_last_win_mode",
+                "_was_cmp",
+                "_last_cmp_target",
+            )
+        )
+        or key.startswith("_data_summary_draft")
+    )
+
 
 ALL_ECG_CACHE_KEYS: tuple[str, ...] = (
     KEY_ECG_REMOVED_LATEST,
@@ -83,6 +156,24 @@ DATASET_SCOPED_HEAVY_KEYS: tuple[str, ...] = (
     KEY_LFP_LAST_X_RANGE,
     KEY_DEFAULT_BAND_CODE,
     KEY_CLINICIAN_NOTES,
+    "_clinician_notes_owner_id",
+    "_active_aggrid_selections",
+    KEY_DISPLAY_TZ_MODE,
+    KEY_DISPLAY_TZ_OFFSET_MIN,
+    KEY_DISPLAY_TZ_LABEL,
+    KEY_DISPLAY_TZ_SOURCE,
+    KEY_RESIDENCY_AWAKE_HOURS,
+    KEY_RESIDENCY_SLEEP_SOURCE,
+    KEY_PATIENT_CLINICAL_NOTE,
+    KEY_PATIENT_CLINICAL_TAGS,
+    KEY_STREAMING_CLINICAL_FINDINGS,
+    KEY_STREAMING_TITRATION_CACHE,
+    KEY_DATA_SUMMARY_DRAFT_ENABLED,
+    KEY_DATA_SUMMARY_DRAFT_TEXT,
+    KEY_DATA_SUMMARY_DRAFT_BASE_HASH,
+    KEY_DATA_SUMMARY_DRAFT_LANG,
+    "impedance_visit_selector",
+    "imp_traj_focus_select",
 )
 
 _STREAMING_JSON_MODALITY_KEYS: tuple[str, ...] = (
@@ -104,9 +195,12 @@ def as_readonly_float64_array(seq: Any) -> Any:
                 view.setflags(write=False)
                 return view
             return seq
-        arr = np.ascontiguousarray(seq, dtype=np.float64)
-        arr.setflags(write=False)
-        return arr
+        try:
+            arr = np.ascontiguousarray(seq, dtype=np.float64)
+            arr.setflags(write=False)
+            return arr
+        except (TypeError, ValueError, OverflowError):
+            return seq
     if isinstance(seq, (list, tuple)):
         if len(seq) == 0:
             arr_empty = np.empty(0, dtype=np.float64)
@@ -118,7 +212,7 @@ def as_readonly_float64_array(seq: Any) -> Any:
                 arr_conv = np.ascontiguousarray(arr_conv, dtype=np.float64)
             arr_conv.setflags(write=False)
             return arr_conv
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return list(seq)
     return seq
 
@@ -284,6 +378,8 @@ class SessionStateStore:
         if prev_fp == dataset_fp:
             return False
         self.evict_heavy_pipeline_caches()
+        if prev_fp is not None:
+            self._state.pop(KEY_SNAPSHOT_AGGRID_PRESELECT, None)
         if self._state.get(KEY_MULTI_FILE_CACHE_FP) != dataset_fp:
             self._state.pop(KEY_MULTI_FILE_CACHE_FP, None)
             self._state.pop(KEY_MULTI_FILE_CACHE_STATE, None)
@@ -306,8 +402,54 @@ class SessionStateStore:
                     "_tw_table_",
                     "_tw_editor_",
                     "_tw_fused_grid_",
+                    "_mcr_experimental_extensions",
+                    "_mcr_extension_protocol",
+                    "_mcr_last_standard_method",
+                    "_mcr_scope_pill",
+                    "_mcr_last_method_seen",
+                    "_step2_m_pill_",
+                    "_aggrid_prev_slot_",
+                    "_aggrid_prev_lang_",
+                    "_aggrid_prev_tz_",
+                    "_aggrid_sync_rev_",
+                    "_aggrid_sync_just_applied_",
+                    "_prev_survey_dt_set_",
+                    "_prev_survey_auto_tog_",
+                    "_wake_hour",
+                    "_bedtime_hour",
+                    "_sleep_fit_msg",
+                    "_sleep_fit_ok",
+                    "_sleep_fit_tz",
+                    "_patient_ctx_tags",
+                    "_patient_ctx_note",
+                    "_patient_ctx_flash",
+                    "_stream_ctx_",
+                    "_data_summary_draft",
+                    "_last_scope_sig",
+                    "_thr_src_mode",
+                    "_up_Left",
+                    "_up_Right",
+                    "_lo_Left",
+                    "_lo_Right",
+                    "_analysis_win_mode",
+                    "_win_scope_cat",
+                    "_win_episode_sel",
+                    "_win_bout_sel",
+                    "_custom_ts_idx",
+                    "_last_win_mode",
+                    "_was_cmp",
+                    "_last_cmp_target",
                 )
             )
+        ]:
+            self._state.pop(k, None)
+        for k in [
+            key
+            for key in list(self._state.keys())
+            if isinstance(key, str)
+            and key.endswith("_mcr_method")
+            and resolve_canonical_mcr_method(self._state.get(key))
+            == "behnke_ring_normalized"
         ]:
             self._state.pop(k, None)
 
@@ -380,6 +522,42 @@ class SessionStateStore:
         self._state[KEY_LFP_DATA_CACHE_KEY] = cache_key
         self._state[KEY_LFP_CACHED_PLOT_DATA] = plot_data
 
+    def _overlay_editor_checkbox_decisions(
+        self,
+        *,
+        active_key_name: str,
+        row_keys_name: str,
+        bool_col_name: str,
+        ch_prefix: str,
+        true_label: str,
+        false_label: str,
+        ch_decisions: dict[str, bool],
+    ) -> None:
+        """Overlay pending `st.data_editor` checkbox edits on decisions."""
+        tbl_key = self._state.get(active_key_name)
+        row_keys = self._state.get(row_keys_name)
+        if not isinstance(tbl_key, str) or not isinstance(row_keys, list):
+            return
+        ed_state = self._state.get(tbl_key)
+        edited_rows = (
+            ed_state.get("edited_rows") if isinstance(ed_state, dict) else None
+        )
+        if not isinstance(edited_rows, dict):
+            return
+        for r_idx_raw, row_patch in edited_rows.items():
+            if not isinstance(row_patch, dict) or (
+                bool_col_name not in row_patch
+            ):
+                continue
+            r_idx = int(r_idx_raw)
+            if 0 <= r_idx < len(row_keys):
+                ch_k = str(row_keys[r_idx])
+                is_on = bool(row_patch[bool_col_name])
+                ch_decisions[ch_k] = is_on
+                self._state[f"{ch_prefix}{ch_k}"] = (
+                    true_label if is_on else false_label
+                )
+
     def read_pats_widget_config(self, field_name: str) -> PatsWidgetConfig:
         """Read PATS cardiac removal widget controls for field_name."""
         raw_mode = self._state.get(
@@ -394,10 +572,19 @@ class SessionStateStore:
 
         ch_decisions: dict[str, bool] = {}
         ch_prefix = f"{field_name}_ch_decision_"
-        for k_st, v_st in self._state.items():
+        for k_st, v_st in list(self._state.items()):
             if isinstance(k_st, str) and k_st.startswith(ch_prefix):
                 ch_name = k_st[len(ch_prefix) :]
                 ch_decisions[ch_name] = "Apply PATS" in str(v_st)
+        self._overlay_editor_checkbox_decisions(
+            active_key_name=f"{field_name}_ecg_table_active_key",
+            row_keys_name=f"{field_name}_ecg_table_row_keys",
+            bool_col_name="Apply PATS",
+            ch_prefix=ch_prefix,
+            true_label="Apply PATS ECG Subtraction",
+            false_label="Retain Original Raw Signal",
+            ch_decisions=ch_decisions,
+        )
 
         apply_sub = any(ch_decisions.values()) if ch_decisions else None
         return PatsWidgetConfig(
@@ -446,11 +633,23 @@ class SessionStateStore:
             parrm_dir = "both"
 
         ch_decisions: dict[str, bool] = {}
-        stim_ch_prefix = f"{field_name}_stim_ch_dec_"
-        for k_st, v_st in self._state.items():
-            if isinstance(k_st, str) and k_st.startswith(stim_ch_prefix):
-                ch_name = k_st[len(stim_ch_prefix) :]
-                ch_decisions[ch_name] = "Apply" in str(v_st)
+        for stim_ch_prefix in (
+            f"{field_name}_stim_ch_dec_",
+            f"{field_name}_parrm_ch_dec_",
+        ):
+            for k_st, v_st in list(self._state.items()):
+                if isinstance(k_st, str) and k_st.startswith(stim_ch_prefix):
+                    ch_name = k_st[len(stim_ch_prefix) :]
+                    ch_decisions[ch_name] = "Apply" in str(v_st)
+        self._overlay_editor_checkbox_decisions(
+            active_key_name=f"{field_name}_parrm_table_active_key",
+            row_keys_name=f"{field_name}_parrm_table_row_keys",
+            bool_col_name="Apply PARRM",
+            ch_prefix=f"{field_name}_parrm_ch_dec_",
+            true_label="Apply PARRM Subtraction",
+            false_label="Retain Original Raw Signal",
+            ch_decisions=ch_decisions,
+        )
 
         peaks_by_ch: dict[str, list[float]] = {}
         peaks_prefix = f"{field_name}_parrm_peaks_"
@@ -594,6 +793,17 @@ def normalize_dataset_fingerprint(fp: Any) -> Any:
     return fp
 
 
+_PLACEHOLDER_IDENTITY_TOKENS: frozenset[str] = frozenset(
+    {"", "—", "unknown", "undefined", "none", "n/a"}
+)
+
+
+def _clean_identity_token(val: Any) -> str:
+    """Normalize clinical identity tokens, treating placeholders as empty."""
+    s = str(val or "").strip()
+    return "" if s.lower() in _PLACEHOLDER_IDENTITY_TOKENS else s
+
+
 def is_clinician_notes_owner_matching_model(
     raw_owner_id: Any, model: Any
 ) -> bool:
@@ -606,37 +816,72 @@ def is_clinician_notes_owner_matching_model(
         if hasattr(model, "get_clinical_sidebar_summary")
         else {}
     )
-    pat_summary = (
-        summary.get("patient", {}) if isinstance(summary, dict) else {}
+    raw_pat_s = summary.get("patient") if isinstance(summary, dict) else None
+    pat_summary = raw_pat_s if isinstance(raw_pat_s, dict) else {}
+    pat_id = _clean_identity_token(
+        pat_info.get("Patient ID") or pat_summary.get("patient_id")
     )
-    pat_id = str(
-        pat_info.get("Patient ID") or pat_summary.get("patient_id") or ""
-    ).strip()
-    first_name = str(pat_info.get("First Name") or "").strip()
-    last_name = str(pat_info.get("Last Name") or "").strip()
+    first_name = _clean_identity_token(pat_info.get("First Name"))
+    last_name = _clean_identity_token(pat_info.get("Last Name"))
 
     if isinstance(raw_owner_id, (tuple, list)):
+        owner_fp = raw_owner_id[0] if len(raw_owner_id) > 0 else None
+        model_fp = getattr(model, "dataset_fingerprint", None)
+        if model_fp is None:
+            model_fp = getattr(model, "_dataset_fingerprint", None)
+        if owner_fp is not None and model_fp is not None:
+            if normalize_dataset_fingerprint(
+                owner_fp
+            ) != normalize_dataset_fingerprint(model_fp):
+                return False
         owner_first = (
-            str(raw_owner_id[1] or "").strip() if len(raw_owner_id) > 1 else ""
+            _clean_identity_token(raw_owner_id[1])
+            if len(raw_owner_id) > 1
+            else ""
         )
         owner_last = (
-            str(raw_owner_id[2] or "").strip() if len(raw_owner_id) > 2 else ""
+            _clean_identity_token(raw_owner_id[2])
+            if len(raw_owner_id) > 2
+            else ""
         )
         owner_pat_id = (
-            str(raw_owner_id[3] or "").strip() if len(raw_owner_id) > 3 else ""
+            _clean_identity_token(raw_owner_id[3])
+            if len(raw_owner_id) > 3
+            else ""
         )
-        if pat_id not in ("", "—") or owner_pat_id not in ("", "—"):
+        if pat_id or owner_pat_id:
             if owner_pat_id != pat_id:
                 return False
-        if (owner_first or owner_last) and (first_name or last_name):
+        if (owner_first or owner_last) or (first_name or last_name):
             return (owner_first, owner_last) == (first_name, last_name)
-        return True
+        return owner_fp is not None and model_fp is not None
 
-    owner_str = str(raw_owner_id)
-    if pat_id in ("", "—"):
-        return True
+    owner_str = str(raw_owner_id).strip()
+    if not pat_id:
+        return False
     return (
-        f"|{pat_id}|" in owner_str
+        owner_str == pat_id
+        or f"|{pat_id}|" in owner_str
         or owner_str.endswith(f"|{pat_id}")
         or owner_str.startswith(f"{pat_id}|")
     )
+
+
+def is_ui_state_owner_matching_model(ui_state: Any, model: Any) -> bool:
+    """Return True if ``ui_state``/``session_state`` matches ``model``."""
+    if not isinstance(ui_state, Mapping) or model is None:
+        return True
+    ss_fp = ui_state.get(KEY_ACTIVE_DATASET_FP)
+    if ss_fp is not None:
+        model_fp = getattr(model, "dataset_fingerprint", None)
+        if model_fp is None:
+            model_fp = getattr(model, "_dataset_fingerprint", None)
+        if model_fp is None or (
+            normalize_dataset_fingerprint(ss_fp)
+            != normalize_dataset_fingerprint(model_fp)
+        ):
+            return False
+    raw_owner_id = ui_state.get("_clinician_notes_owner_id")
+    if raw_owner_id:
+        return is_clinician_notes_owner_matching_model(raw_owner_id, model)
+    return True

@@ -1985,13 +1985,15 @@ class TestDspModulesAndProcessorDeepCoverage(unittest.TestCase):
             explicit_window=True,
         )
         self.assertIn("2 Bouts", res_cust["scope_span_label"])
-        self.assertIn(
-            "above candidate Upper Threshold",
-            res_cust["hemispheres"]["Left"]["clinical_guidance"],
+        self.assertEqual(
+            res_cust["hemispheres"]["Left"]["clinical_guidance"], ""
         )
-        self.assertIn(
-            "below Lower Threshold",
-            res_cust["hemispheres"]["Right"]["clinical_guidance"],
+        self.assertEqual(
+            res_cust["hemispheres"]["Right"]["clinical_guidance"], ""
+        )
+        self.assertEqual(
+            res_cust["hemispheres"]["Left"]["threshold_source"],
+            "Custom Reference Cutoffs (Historical Count)",
         )
 
         # Residency default hardware & simulated multi-FOI scoping
@@ -3503,6 +3505,54 @@ class TestDspModulesAndProcessorDeepCoverage(unittest.TestCase):
             t_sec=np.arange(45, dtype=float) * 0.5,
         )
         self.assertTrue(dr_slow["has_titration"])
+
+        # Non-monotonic sub-threshold enhancement (< 0%) + supra-peak rebound
+        t_nm_td = np.arange(12000, dtype=float) / fs_td  # 48 s (4 x 12 s)
+        env_nm = np.concatenate(
+            [
+                np.full(3000, 20.0),  # 0 mA baseline
+                np.full(3000, 26.0),  # 1 mA enhancement (< 0% suppression)
+                np.full(3000, 12.0),  # 3 mA peak suppression (~40%)
+                np.full(3000, 18.0),  # 5 mA supra-peak rebound (~10%)
+            ]
+        )
+        td_nm = env_nm * np.sin(2.0 * np.pi * 20.0 * t_nm_td)
+        ma_nm = np.repeat([0.0, 1.0, 3.0, 5.0], 24)
+        lfp_nm = np.repeat([1000.0, 1320.0, 600.0, 880.0], 24)
+        dr_nm = DataProcessor.compute_streaming_dose_response(
+            lfp_vec=lfp_nm,
+            ma_vec=ma_nm,
+            t_sec=np.arange(96, dtype=float) * 0.5,
+            sidx_vec=np.arange(96, dtype=float) * 125.0,
+            td_signal=td_nm,
+            fs_td=fs_td,
+            target_band=(13.0, 30.0),
+        )
+        self.assertTrue(dr_nm["has_titration"])
+        self.assertLess(dr_nm["steps"][1]["suppression_pct"], 0.0)
+        self.assertTrue(dr_nm["has_rebound"])
+        self.assertAlmostEqual(dr_nm["rebound_from_ma"], 5.0)
+        self.assertAlmostEqual(dr_nm["i_max_ma"], 3.0)
+        self.assertTrue(dr_nm["td_250hz"]["has_rebound"])
+        self.assertLess(dr_nm["td_250hz"]["steps"][1]["suppression_pct"], 0.0)
+
+        # Moderate peak suppression (10% < max_supp < 25%) -> i_max = peak_step
+        dr_mod = DataProcessor.compute_streaming_dose_response(
+            lfp_vec=np.repeat([1000.0, 820.0, 950.0], 16),
+            ma_vec=np.repeat([0.0, 2.0, 4.0], 16),
+            td_signal=np.concatenate(
+                [
+                    20.0 * np.sin(2.0 * np.pi * 20.0 * np.arange(2000) / fs_td),
+                    16.4 * np.sin(2.0 * np.pi * 20.0 * np.arange(2000) / fs_td),
+                    19.0 * np.sin(2.0 * np.pi * 20.0 * np.arange(2000) / fs_td),
+                ]
+            ),
+            fs_td=fs_td,
+            t_sec=np.arange(48, dtype=float) * 0.5,
+            sidx_vec=np.arange(48, dtype=float) * 125.0,
+        )
+        self.assertAlmostEqual(dr_mod["i_max_ma"], 2.0)
+        self.assertAlmostEqual(dr_mod["td_250hz"]["i_max_ma"], 2.0)
 
 
 if __name__ == "__main__":

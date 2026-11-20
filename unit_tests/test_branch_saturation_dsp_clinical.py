@@ -562,8 +562,8 @@ class TestTimelineBranchSaturation(unittest.TestCase):
         )
         self.assertIn("Right", r_mon_few["hemispheres"])
 
-        # Mismatched u_col / l_col (ep_m == 0) + non-finite l_col + >50% below
-        # across closed_loop_adbs and reprogrammed_closed_loop_adbs
+        # Paired u_col / l_col preservation (unpaired lower at u=None ignored)
+        # + non-finite l_col + >50% below across closed_loop_adbs
         r_regimes = DBSDataProcessor.compute_threshold_zone_residency(
             [
                 {
@@ -596,7 +596,10 @@ class TestTimelineBranchSaturation(unittest.TestCase):
                 },
             ]
         )
-        self.assertNotIn("Left", r_regimes["hemispheres"])
+        self.assertIn("Left", r_regimes["hemispheres"])
+        self.assertAlmostEqual(
+            r_regimes["hemispheres"]["Left"]["lower_threshold"], 65.0, places=2
+        )
         self.assertIn("Right", r_regimes["hemispheres"])
 
         # closed_loop_adbs (>50% below) + simulated_custom_on_adbs (>50% below)
@@ -4688,6 +4691,269 @@ class TestStreamingBranchSaturation(unittest.TestCase):
             fs_td=250.0,
         )
 
+        # Causal AveragingDuration bucket attribution:
+        # (a) NaN block + partial 0 < sb0 < hw_block + censored block +
+        #     brief transient dip fallback in _pick_sustained_ed20
+        lfp_causal = (
+            [float("nan")]
+            + [205.0] * 5
+            + [200.0] * 6
+            + [4294967295.0] * 6
+            + [140.0] * 6
+            + [190.0] * 6
+        )
+        ma_causal = [0.0] * 6 + [0.5] * 6 + [0.5] * 6 + [1.0] * 6 + [1.5] * 6
+        dr_causal_fb = DBSDataProcessor.compute_streaming_dose_response(
+            paired_lfp={"avg_duration_ms": 3000.0, "sample_rate_hz": 2.0},
+            lfp_vec=lfp_causal,
+            ma_vec=ma_causal,
+            t_sec=[i * 0.5 for i in range(len(lfp_causal))],
+        )
+        self.assertTrue(dr_causal_fb["has_titration"])
+        self.assertAlmostEqual(dr_causal_fb["min_guaranteed_hold_sec"], 6.0)
+        self.assertAlmostEqual(dr_causal_fb["avg_block_sec"], 3.0)
+        self.assertAlmostEqual(dr_causal_fb["i_min_ma"], 0.5)
+
+        # (b) Ultra-short stream with avg_duration_ms=3000 (< 2 causal levels ->
+        #     clear & stateless fallback)
+        dr_short_causal = DBSDataProcessor.compute_streaming_dose_response(
+            paired_lfp={"avg_duration_ms": 3000.0, "sample_rate_hz": 2.0},
+            lfp_vec=[100.0, 100.0, 60.0, 60.0],
+            ma_vec=[0.0, 0.0, 1.5, 1.5],
+            t_sec=[0.0, 0.5, 1.0, 1.5],
+        )
+        self.assertTrue(dr_short_causal["has_titration"])
+
+        # (c) Sustained ED20 skips 1-step brief lull and locks onto >=6-block
+        #     sustained suppression
+        lfp_sust = (
+            [1000.0] * 30
+            + [1000.0] * 6
+            + [500.0] * 6
+            + [1100.0] * 6
+            + [600.0] * 12
+            + [450.0] * 12
+            + [400.0] * 12
+        )
+        ma_sust = (
+            [0.0] * 30
+            + [0.2] * 6
+            + [0.4] * 6
+            + [0.6] * 6
+            + [1.0] * 12
+            + [1.5] * 12
+            + [2.0] * 12
+        )
+        dr_sust = DBSDataProcessor.compute_streaming_dose_response(
+            paired_lfp={"avg_duration_ms": 3000.0, "sample_rate_hz": 2.0},
+            lfp_vec=lfp_sust,
+            ma_vec=ma_sust,
+            t_sec=[i * 0.5 for i in range(len(lfp_sust))],
+        )
+        self.assertAlmostEqual(dr_sust["i_min_ma"], 0.6)
+        self.assertFalse(dr_sust["steps"][0]["is_brief_hold"])
+        self.assertTrue(dr_sust["steps"][1]["is_brief_hold"])
+
+        # (d) Parametric non-plateau rapid incremental ramps (2.0s, 1.0s, 0.5s
+        #     per +0.1 mA step up to 4.0 mA) with 3.0s causal lag + 250 Hz TD
+        for pkts_per_step in (4, 2, 1):
+            ma_grid = [
+                round(0.1 * k, 2)
+                for k in range(41)
+                for _ in range(pkts_per_step)
+            ]
+            n_r = len(ma_grid)
+            true_inst = [
+                200.0 + 1800.0 / (1.0 + (m / 1.4) ** 3) for m in ma_grid
+            ]
+            # Simulate Percept 3.0 s (6-packet) delayed block emission
+            lfp_hw = []
+            for idx_p in range(n_r):
+                b_idx = (idx_p // 6) * 6
+                if b_idx == 0:
+                    val_hw = float(np.mean(true_inst[: min(n_r, 6)]))
+                else:
+                    val_hw = float(np.mean(true_inst[b_idx - 6 : b_idx]))
+                lfp_hw.append(val_hw)
+            t_td = np.arange(n_r * 125, dtype=float) / 250.0
+            ma_td = np.repeat(ma_grid, 125)
+            env_td = 1.0 + 4.0 / (1.0 + (ma_td / 1.4) ** 3)
+            td_ramp = env_td * np.sin(2.0 * np.pi * 20.0 * t_td)
+            dr_ramp = DBSDataProcessor.compute_streaming_dose_response(
+                paired_lfp={"avg_duration_ms": 3000.0, "sample_rate_hz": 2.0},
+                lfp_vec=lfp_hw,
+                ma_vec=ma_grid,
+                t_sec=[i * 0.5 for i in range(n_r)],
+                td_signal=td_ramp,
+                fs_td=250.0,
+                target_band=(13.0, 30.0),
+            )
+            self.assertTrue(dr_ramp["has_titration"])
+            self.assertGreaterEqual(len(dr_ramp["steps"]), 5)
+            self.assertLess(dr_ramp["i_min_ma"], dr_ramp["i_max_ma"])
+            self.assertGreater(
+                dr_ramp["suggested_upper_lfp"], dr_ramp["suggested_lower_lfp"]
+            )
+            self.assertIsNotNone(dr_ramp["td_250hz"])
+            self.assertGreater(
+                dr_ramp["td_250hz"]["suggested_upper_uv"],
+                dr_ramp["td_250hz"]["suggested_lower_uv"],
+            )
+
+        # Stateless 1-sample-per-0.1mA step_down + NaN + 1-sample tail bin
+        ma_down_1s = [round(4.0 - 0.1 * k, 2) for k in range(41)]
+        lfp_down_1s = [
+            float("nan")
+            if k == 3
+            else (200.0 + 1800.0 / (1.0 + (ma_down_1s[k] / 1.4) ** 3))
+            for k in range(41)
+        ]
+        # Append isolated 1-sample jump to 4.25 then 4.50? Keep smooth 4.0->0.0
+        dr_stateless_ramp = DBSDataProcessor.compute_streaming_dose_response(
+            lfp_vec=lfp_down_1s,
+            ma_vec=ma_down_1s,
+            fs_lfp=2.0,
+        )
+        self.assertTrue(dr_stateless_ramp["has_titration"])
+        self.assertEqual(dr_stateless_ramp["titration_direction"], "step_down")
+        self.assertLess(
+            dr_stateless_ramp["i_min_ma"], dr_stateless_ramp["i_max_ma"]
+        )
+        self.assertGreater(
+            dr_stateless_ramp["suggested_upper_lfp"],
+            dr_stateless_ramp["suggested_lower_lfp"],
+        )
+        # Stateless ramp with 1-sample isolated bin (raw_cnt_r < 2 skipped)
+        dr_tail_bin = DBSDataProcessor.compute_streaming_dose_response(
+            lfp_vec=[float(1000 - 20 * k) for k in range(21)],
+            ma_vec=[round(0.1 * k, 2) for k in range(20)] + [2.15],
+            fs_lfp=2.0,
+        )
+        self.assertTrue(dr_tail_bin["has_titration"])
+
+        # >=3 plateaus + unified >=6s (2-block) quarter-mA ramp recovery &
+        # Focus+Context block classification (included vs excluded transition)
+        ma_wide_gap = (
+            [0.0] * 18
+            + [round(0.1 * k, 2) for k in range(1, 10) for _ in range(4)]
+            + [1.0] * 18
+            + [float("nan")] * 2
+            + [2.0] * 18
+            + [3.0] * 18
+        )
+        lfp_wide_gap = [
+            1000.0 if not np.isfinite(m) else (200.0 + 1800.0 / (1.0 + m**2))
+            for m in ma_wide_gap
+        ]
+        dr_wide_gap = DBSDataProcessor.compute_streaming_dose_response(
+            paired_lfp={"avg_duration_ms": 3000.0, "sample_rate_hz": 2.0},
+            lfp_vec=lfp_wide_gap,
+            ma_vec=ma_wide_gap,
+        )
+        ramp_steps_wg = [s for s in dr_wide_gap["steps"] if s["is_ramp_bin"]]
+        self.assertEqual(
+            [s["ma_level"] for s in ramp_steps_wg], [0.25, 0.5, 0.75]
+        )
+        self.assertTrue(
+            all(
+                s["ramp_ma_min"] <= s["ramp_ma_max"] and s["n_blocks"] >= 2
+                for s in ramp_steps_wg
+            )
+        )
+        ctx_wg = dr_wide_gap["context_blocks"]
+        self.assertTrue(any(b["included"] for b in ctx_wg))
+        self.assertTrue(any(not b["included"] for b in ctx_wg))
+
+        # (e) Hybrid held endpoints (0.0 mA & 4.0 mA) + rapid 1.5s/step middle
+        ma_hyb = (
+            [0.0] * 24
+            + [round(0.1 * k, 2) for k in range(1, 40) for _ in range(3)]
+            + [4.0] * 24
+        )
+        inst_hyb = [200.0 + 1800.0 / (1.0 + (m / 1.5) ** 3) for m in ma_hyb]
+        lfp_hyb = [
+            float(
+                np.mean(
+                    inst_hyb[max(0, ((i // 6) * 6) - 6) : max(6, (i // 6) * 6)]
+                )
+            )
+            for i in range(len(ma_hyb))
+        ]
+        dr_hyb = DBSDataProcessor.compute_streaming_dose_response(
+            paired_lfp={"avg_duration_ms": 3000.0, "sample_rate_hz": 2.0},
+            lfp_vec=lfp_hyb,
+            ma_vec=ma_hyb,
+        )
+        self.assertGreaterEqual(len(dr_hyb["steps"]), 7)
+        self.assertTrue(any(s["is_ramp_bin"] for s in dr_hyb["steps"]))
+        self.assertTrue(any(not s["is_ramp_bin"] for s in dr_hyb["steps"]))
+        self.assertLess(dr_hyb["i_min_ma"], dr_hyb["i_max_ma"])
+
+        # (f) Steep cliffs: post_onset_knee (Case A) & terminal_cliff_bracket
+        #     (Case B)
+        dr_case_a = DBSDataProcessor.compute_streaming_dose_response(
+            paired_lfp={"avg_duration_ms": 3000.0, "sample_rate_hz": 2.0},
+            lfp_vec=[5000.0] * 24 + [1000.0] * 24 + [600.0] * 24 + [300.0] * 24,
+            ma_vec=[0.0] * 24 + [1.0] * 24 + [1.5] * 24 + [2.0] * 24,
+        )
+        self.assertEqual(dr_case_a["cliff_mode"], "post_onset_knee")
+        self.assertAlmostEqual(dr_case_a["i_min_ma"], 1.0)
+        self.assertAlmostEqual(dr_case_a["i_max_ma"], 1.5)
+        self.assertGreater(
+            dr_case_a["suggested_upper_lfp"], dr_case_a["suggested_lower_lfp"]
+        )
+
+        dr_case_b = DBSDataProcessor.compute_streaming_dose_response(
+            paired_lfp={"avg_duration_ms": 3000.0, "sample_rate_hz": 2.0},
+            lfp_vec=[1300.0] * 24
+            + [1600.0] * 24
+            + [1380.0] * 24
+            + [350.0] * 30,
+            ma_vec=[0.0] * 24 + [0.5] * 24 + [1.0] * 24 + [1.5] * 30,
+        )
+        self.assertEqual(dr_case_b["cliff_mode"], "terminal_cliff_bracket")
+        self.assertAlmostEqual(dr_case_b["i_min_ma"], 1.0)
+        self.assertAlmostEqual(dr_case_b["i_max_ma"], 1.5)
+        self.assertGreater(
+            dr_case_b["suggested_upper_lfp"], dr_case_b["suggested_lower_lfp"]
+        )
+
+        # (g) Unconfigured TherapySnapshot thresholds suppressed vs configured
+        base_rec = {
+            "FirstPacketDateTime": "2025-06-01T10:00:00Z",
+            "Channel": "ZERO_THREE_RIGHT",
+            "SampleRateInHz": 250.0,
+            "TimeDomainData": [1.0] * 250,
+        }
+        for snap_r in (
+            {"UpperLfpThreshold": 30.0, "LowerLfpThreshold": 20.0},
+            {
+                "LowerLimitInMilliAmps": 0.0,
+                "UpperLimitInMilliAmps": 0.0,
+                "UpperLfpThreshold": 500.0,
+                "LowerLfpThreshold": 250.0,
+            },
+            {
+                "AdaptiveTherapyStatus": "ADBSStatusDef.NOT_CONFIGURED",
+                "UpperLfpThreshold": 500.0,
+                "LowerLfpThreshold": 250.0,
+            },
+        ):
+            pl_un = DBSDataProcessor.extract_paired_brainsense_lfp_for_channel(
+                base_rec,
+                lfp_records=[
+                    {
+                        "FirstPacketDateTime": "2025-06-01T10:00:00Z",
+                        "Channel": "ZERO_THREE_RIGHT",
+                        "SampleRateInHz": 2.0,
+                        "TherapySnapshot": {"Right": snap_r},
+                        "LfpData": [{"Right": {"LFP": 900.0, "mA": 1.0}}],
+                    }
+                ],
+            )
+            self.assertIsNone(pl_un["upper_thresh"])
+            self.assertIsNone(pl_un["lower_thresh"])
+
     def test_mcr_published_reference_equations_and_branch_saturation(self):
         """Verify Behnke, Strelow, and Busch equations plus MCR branches."""
         fs = 250.0
@@ -4769,7 +5035,7 @@ class TestStreamingBranchSaturation(unittest.TestCase):
         )
         h_const = res_const["hemispheres"]["Left"]
         self.assertIsNone(h_const["top1_contact"])
-        self.assertEqual(h_const["agreement"]["status"], "single_method_tied")
+        self.assertEqual(h_const["agreement"]["status"], "no_consensus")
         self.assertIsNone(
             h_const["methods"]["strelow_ring"]["unique_top_contact"]
         )
@@ -4778,6 +5044,72 @@ class TestStreamingBranchSaturation(unittest.TestCase):
         )
         for v_c in sc_const:
             self.assertAlmostEqual(v_c, sc_const[0], places=9)
+
+        # Horizontal-only 6-segment recording on B33005: Behnke & Busch missing
+        # inputs, leaving Strelow (horizontal_only_2026) as sole available
+        # estimator (single_method_tied when equal, single_method when asymmetric).
+        horiz_pairs = (
+            "1A-1B-Left",
+            "1A-1C-Left",
+            "1B-1C-Left",
+            "2A-2B-Left",
+            "2A-2C-Left",
+            "2B-2C-Left",
+        )
+        td_horiz_const = [
+            {
+                "key": "2025-07-01T10:06:00Z",
+                **{
+                    ch_k: {
+                        "TimeDomainData": (np.sqrt(14.0) * s20).tolist(),
+                        "SampleRateInHz": fs,
+                    }
+                    for ch_k in horiz_pairs
+                },
+            }
+        ]
+        h_horiz_const = DBSDataProcessor.prepare_monopolar_review_ranking(
+            td_horiz_const,
+            params={
+                "method": "comparison",
+                "feature_mode": "raw_beta",
+                "lead_model_overrides": {"Left": "B33005"},
+            },
+        )["hemispheres"]["Left"]
+        self.assertEqual(
+            h_horiz_const["agreement"]["status"], "single_method_tied"
+        )
+        self.assertEqual(
+            h_horiz_const["agreement"]["presentation_label"],
+            "Single-method estimate",
+        )
+        td_horiz_asym = [
+            {
+                "key": "2025-07-01T10:07:00Z",
+                **{
+                    ch_k: {
+                        "TimeDomainData": (
+                            (4.0 if "1A" in ch_k else 1.0) * s20
+                        ).tolist(),
+                        "SampleRateInHz": fs,
+                    }
+                    for ch_k in horiz_pairs
+                },
+            }
+        ]
+        h_horiz_asym = DBSDataProcessor.prepare_monopolar_review_ranking(
+            td_horiz_asym,
+            params={
+                "method": "comparison",
+                "feature_mode": "raw_beta",
+                "lead_model_overrides": {"Left": "B33005"},
+            },
+        )["hemispheres"]["Left"]
+        self.assertEqual(h_horiz_asym["agreement"]["status"], "single_method")
+        self.assertEqual(
+            h_horiz_asym["agreement"]["presentation_label"],
+            "Single-method estimate",
+        )
 
         # 2. Behnke 1/d^2 vs 1/d + Strelow exponent decoupling + overrides
         td_15 = [
@@ -5007,12 +5339,37 @@ class TestStreamingBranchSaturation(unittest.TestCase):
             h_mm["methods"]["busch"]["reason_codes"],
         )
 
-        # 4. Single eligible method on ring-only lead -> Single-method estimate
+        # 4. Dynamic 2-method ring agreement on 3389 -> 2/2 methods agree
         self.assertEqual(
             h_st_ring["agreement"]["presentation_label"],
+            "2/2 methods agree",
+        )
+        self.assertEqual(h_st_ring["agreement"]["agreed_contact"], "3")
+        self.assertEqual(h_st_ring["top1_contact"], "3")
+        with patch.object(
+            DBSDataProcessor,
+            "compute_muller_ring_level_estimates",
+            return_value=DBSDataProcessor._unavail_method_result(
+                "muller_ring",
+                "muller_pattern_based_ring_v1",
+                "missing_inputs",
+                ["missing_ring_pairs"],
+            ),
+        ):
+            h_ring_single = DBSDataProcessor.prepare_monopolar_review_ranking(
+                td_rings,
+                params={
+                    "method": "comparison",
+                    "feature_mode": "raw_beta",
+                    "lead_model_overrides": {"Left": "3389"},
+                },
+            )["hemispheres"]["Left"]
+        self.assertEqual(
+            h_ring_single["agreement"]["presentation_label"],
             "Single-method estimate",
         )
-        self.assertEqual(h_st_ring["top1_contact"], "3")
+        self.assertEqual(h_ring_single["default_ui_mode"], "strelow_ring")
+        self.assertEqual(h_ring_single["top1_contact"], "3")
 
         # 5. Full 15-pair 1/1/1 split (Behnke=2B, Strelow=2A, Busch=1C)
         split_15_spec = {
@@ -5168,6 +5525,425 @@ class TestStreamingBranchSaturation(unittest.TestCase):
         )
         self.assertEqual(len(fused_edge), 1)
         self.assertEqual(fused_edge[0]["TW_Class"], "Unassessed")
+
+    def test_peri_event_full_buffer_lookaround_regime_and_band_branches(self):
+        """Verify full-buffer peri-event lookaround, cDBS/aDBS regime filters,
+        paired Stim delta, and mixed sensing-band warnings.
+        """
+        t0 = pd.Timestamp("2025-08-01T08:00:00Z")
+        ep1_dts = [
+            (t0 + pd.Timedelta(minutes=10 * k)).isoformat() for k in range(16)
+        ]
+        ep2_dts = [
+            (t0 + pd.Timedelta(hours=6, minutes=10 * k)).isoformat()
+            for k in range(19)
+        ]
+        ep1_lfp = [120.0, 122.0, 118.0, 121.0, 120.0, 119.0, 121.0, 120.0] + [
+            85.0,
+            80.0,
+            78.0,
+            82.0,
+            84.0,
+            90.0,
+            95.0,
+            100.0,
+        ]
+        ep2_lfp = [140.0, 142.0] + [
+            100.0,
+            92.0,
+            88.0,
+            90.0,
+            94.0,
+            96.0,
+            98.0,
+            102.0,
+            105.0,
+            108.0,
+            110.0,
+            112.0,
+            115.0,
+            118.0,
+            120.0,
+            122.0,
+            125.0,
+        ]
+        mixed_plot_data = [
+            {
+                "Hemisphere": "Left",
+                "DateTime": ep1_dts + ep2_dts,
+                "LFP": ep1_lfp + ep2_lfp,
+                "Amplitude": ([1.5] * 16) + ([2.4] * 3 + [1.7] * 16),
+                "UpperLfpThresholdSequence": ([float("nan")] * 16)
+                + ([160.0] * 19),
+                "LowerLfpThresholdSequence": ([float("nan")] * 16)
+                + ([90.0] * 19),
+                "AdaptiveModeSequence": ([False] + ["DISABLED"] * 15)
+                + (["DUAL_THRESHOLD"] * 19),
+                "MonitorFrequencySequence": ([16.6] * 16) + ([21.5] * 19),
+            }
+        ]
+        ev_df = pd.DataFrame(
+            [
+                {"DateTime": ep1_dts[7], "EventName": "Medication"},
+                {"DateTime": ep2_dts[1], "EventName": "Medication"},
+            ]
+        )
+
+        # 1. Full-buffer lookaround across x_range start boundary (ep2_dts[1]
+        # retains pre-event baseline bin ep2_dts[0] outside x_range)
+        res_zoom = DBSDataProcessor.compute_event_triggered_lfp_response(
+            mixed_plot_data,
+            ev_df,
+            x_range=(ep2_dts[1], ep2_dts[-1]),
+            regime_filter="all",
+        )
+        self.assertTrue(res_zoom["has_events"])
+        self.assertEqual(res_zoom["hemispheres"]["Left"]["n_events"], 1)
+        self.assertAlmostEqual(
+            res_zoom["hemispheres"]["Left"]["paired_median_amp_delta_ma"],
+            -0.7,
+            places=2,
+        )
+
+        # 2. All regimes (plus invalid regime fallback -> 'all') pools cDBS + aDBS
+        res_all = DBSDataProcessor.compute_event_triggered_lfp_response(
+            mixed_plot_data, ev_df, regime_filter="bogus_mode"
+        )
+        self.assertEqual(res_all["active_regime_filter"], "all")
+        self.assertEqual(res_all["regime_counts"], {"cdbs": 1, "adbs": 1})
+        self.assertTrue(res_all["hemispheres"]["Left"]["mixed_sensing_bands"])
+        self.assertEqual(
+            res_all["hemispheres"]["Left"]["sensing_band_hz_values"],
+            [16.6, 21.5],
+        )
+
+        # 3. Closed-Loop aDBS filter skips cDBS events (line 3043)
+        res_adbs = DBSDataProcessor.compute_event_triggered_lfp_response(
+            mixed_plot_data, ev_df, regime_filter="adbs"
+        )
+        self.assertTrue(res_adbs["has_events"])
+        self.assertEqual(res_adbs["hemispheres"]["Left"]["n_events"], 1)
+        self.assertEqual(res_adbs["regime_counts"], {"cdbs": 1, "adbs": 1})
+
+        # 4. Open-Loop cDBS filter skips aDBS events
+        res_cdbs = DBSDataProcessor.compute_event_triggered_lfp_response(
+            mixed_plot_data, ev_df, regime_filter="cdbs"
+        )
+        self.assertTrue(res_cdbs["has_events"])
+        self.assertEqual(res_cdbs["hemispheres"]["Left"]["n_events"], 1)
+
+        # 5. Pure cDBS cohort filtered by 'adbs' -> n_valid_events == 0
+        pure_cdbs_ev = pd.DataFrame(
+            [{"DateTime": ep1_dts[7], "EventName": "Medication"}]
+        )
+        res_none = DBSDataProcessor.compute_event_triggered_lfp_response(
+            mixed_plot_data, pure_cdbs_ev, regime_filter="adbs"
+        )
+        self.assertFalse(res_none["has_events"])
+        self.assertEqual(res_none["regime_counts"], {"cdbs": 1, "adbs": 0})
+
+    def test_circadian_distribution_shifts_all_regimes_and_tuning_codes(self):
+        """Saturate all branches of compute_circadian_distribution_shifts."""
+        # 1. Empty input -> available=False
+        self.assertEqual(
+            DBSDataProcessor.compute_circadian_distribution_shifts([]),
+            {
+                "available": False,
+                "hemispheres": {},
+                "window_hours": (
+                    DBSDataProcessor.DEFAULT_CIRCADIAN_WINDOW_HOURS
+                ),
+            },
+        )
+
+        # 2. < 2 valid samples after filtering -> available=False
+        too_short = [
+            {
+                "Hemisphere": "Left",
+                "DateTime": ["2025-06-01T10:00:00Z"],
+                "LFP": [120.0],
+                "Amplitude": [2.0],
+            }
+        ]
+        self.assertFalse(
+            DBSDataProcessor.compute_circadian_distribution_shifts(
+                too_short, allowed_dates=["2025-06-01"]
+            )["available"]
+        )
+
+        # 3. Scale reprogrammed (64-pt SINGLE_THRESHOLD -> 256-pt DUAL + Hz
+        # change), stray 1-sample sub-episode skipped, night-only episode
+        # (use_aw=False -> scope_used='all_hours'), empty channel/Hz fallback
+        reprog_data = [
+            {
+                "Hemisphere": "Left",
+                "Channel": "0–2",
+                "MonitorFrequencyHz": 17.5,
+                "DateTime": [
+                    "2025-06-01T02:00:00Z",
+                    "2025-06-01T02:10:00Z",
+                    "2025-06-03T10:00:00Z",
+                    "2025-06-06T09:00:00Z",
+                    "2025-06-06T14:00:00Z",
+                ],
+                "LFP": [100.0, 110.0, 150.0, 200.0, 220.0],
+                "Amplitude": [float("nan")] * 5,
+                "UpperLfpThresholdSequence": [
+                    180.0,
+                    180.0,
+                    180.0,
+                    260.0,
+                    260.0,
+                ],
+                "LowerLfpThresholdSequence": [80.0, 80.0, 80.0, 120.0, 120.0],
+                "AdaptiveModeSequence": [
+                    "SINGLE_THRESHOLD",
+                    "SINGLE_THRESHOLD",
+                    "DUAL_THRESHOLD",
+                    "DUAL_THRESHOLD",
+                    "DUAL_THRESHOLD",
+                ],
+                "SensingChannelSequence": ["", "", "", "1–3", "1–3"],
+                "MonitorFrequencySequence": [
+                    float("nan"),
+                    float("nan"),
+                    17.5,
+                    21.5,
+                    21.5,
+                ],
+            }
+        ]
+        res_rep = DBSDataProcessor.compute_circadian_distribution_shifts(
+            reprog_data
+        )
+        self.assertTrue(res_rep["available"])
+        lh_rep = res_rep["hemispheres"]["Left"]
+        self.assertFalse(lh_rep["scale_compatible"])
+        self.assertEqual(len(lh_rep["episodes"]), 2)
+        self.assertEqual(lh_rep["episodes"][0]["scope_used"], "all_hours")
+        self.assertEqual(lh_rep["episodes"][0]["fft_pts"], 64)
+        self.assertEqual(lh_rep["episodes"][1]["fft_pts"], 256)
+        self.assertIsNone(lh_rep["episodes"][0]["awake"]["amp_p50"])
+        self.assertEqual(
+            lh_rep["tuning_summary"]["tuning_code"], "scale_reprogrammed"
+        )
+
+        # 4. Closed-loop suppression (Left: LFP -30%, mA +0.5) &
+        # Downward baseline drift without mA increase (Right: LFP -35%, mA 0.0,
+        # cDBS with no thresholds)
+        bilat_supp = [
+            {
+                "Hemisphere": "Left",
+                "Channel": "1–3",
+                "MonitorFrequencyHz": 19.5,
+                "DateTime": [
+                    "2025-06-01T09:00:00Z",
+                    "2025-06-01T15:00:00Z",
+                    "2025-06-05T02:00:00Z",
+                    "2025-06-05T09:00:00Z",
+                    "2025-06-05T15:00:00Z",
+                ],
+                "LFP": [300.0, 320.0, 120.0, 200.0, 210.0],
+                "Amplitude": [1.5, 1.5, 1.2, 2.1, 2.2],
+                "UpperLfpThresholdSequence": [350.0] * 5,
+                "LowerLfpThresholdSequence": [150.0] * 5,
+                "AdaptiveModeSequence": ["DUAL_THRESHOLD"] * 5,
+            },
+            {
+                "Hemisphere": "Right",
+                "Channel": "9–11",
+                "MonitorFrequencyHz": 19.5,
+                "DateTime": [
+                    "2025-06-01T09:00:00Z",
+                    "2025-06-01T15:00:00Z",
+                    "2025-06-05T09:00:00Z",
+                    "2025-06-05T15:00:00Z",
+                ],
+                "LFP": [300.0, 320.0, 180.0, 190.0],
+                "Amplitude": [float("nan")] * 4,
+                "UpperLfpThresholdSequence": [float("nan")] * 4,
+                "LowerLfpThresholdSequence": [float("nan")] * 4,
+                "AdaptiveModeSequence": ["OFF"] * 4,
+            },
+        ]
+        res_supp = DBSDataProcessor.compute_circadian_distribution_shifts(
+            bilat_supp
+        )
+        self.assertEqual(
+            res_supp["hemispheres"]["Left"]["tuning_summary"]["tuning_code"],
+            "closed_loop_suppression",
+        )
+        self.assertEqual(
+            res_supp["hemispheres"]["Right"]["tuning_summary"]["tuning_code"],
+            "downward_baseline_drift",
+        )
+        self.assertEqual(
+            res_supp["hemispheres"]["Right"]["episodes"][0]["regime"], "cDBS"
+        )
+        self.assertIsNone(
+            res_supp["hemispheres"]["Right"]["latest_upper_threshold"]
+        )
+
+        # 5. Upward baseline drift (Left: +50%) & Compressed sleep-wake range
+        # (Right: 1 episode, sleep drop -2%)
+        drift_and_comp = [
+            {
+                "Hemisphere": "Left",
+                "Channel": "1–3",
+                "MonitorFrequencyHz": 19.5,
+                "DateTime": [
+                    "2025-06-01T09:00:00Z",
+                    "2025-06-01T15:00:00Z",
+                    "2025-06-05T09:00:00Z",
+                    "2025-06-05T15:00:00Z",
+                ],
+                "LFP": [200.0, 220.0, 310.0, 340.0],
+                "Amplitude": [2.0, 2.0, 2.1, 2.1],
+            },
+            {
+                "Hemisphere": "Right",
+                "Channel": "9–11",
+                "MonitorFrequencyHz": 19.5,
+                "DateTime": [
+                    "2025-06-01T02:00:00Z",
+                    "2025-06-01T09:00:00Z",
+                    "2025-06-01T15:00:00Z",
+                ],
+                "LFP": [198.0, 200.0, 202.0],
+                "Amplitude": [2.0, 2.0, 2.0],
+            },
+        ]
+        res_dc = DBSDataProcessor.compute_circadian_distribution_shifts(
+            drift_and_comp
+        )
+        self.assertEqual(
+            res_dc["hemispheres"]["Left"]["tuning_summary"]["tuning_code"],
+            "upward_baseline_drift",
+        )
+        self.assertEqual(
+            res_dc["hemispheres"]["Right"]["tuning_summary"]["tuning_code"],
+            "compressed_sleep_wake_range",
+        )
+
+        # 6. Afternoon wearing-off tail (Left: sleep -40%, aft/mor P90 >= 1.25)
+        # & Stable circadian separation (Right: sleep -40%, aft/mor ~1.0)
+        wear_and_stable = [
+            {
+                "Hemisphere": "Left",
+                "Channel": "1–3",
+                "MonitorFrequencyHz": 19.5,
+                "DateTime": [
+                    "2025-06-01T02:00:00Z",
+                    "2025-06-01T09:00:00Z",
+                    "2025-06-01T16:00:00Z",
+                ],
+                "LFP": [100.0, 180.0, 260.0],
+                "Amplitude": [1.5, 2.0, 2.2],
+            },
+            {
+                "Hemisphere": "Right",
+                "Channel": "9–11",
+                "MonitorFrequencyHz": 19.5,
+                "DateTime": [
+                    "2025-06-01T02:00:00Z",
+                    "2025-06-01T09:00:00Z",
+                    "2025-06-01T16:00:00Z",
+                ],
+                "LFP": [100.0, 200.0, 205.0],
+                "Amplitude": [1.5, 2.0, 2.0],
+            },
+        ]
+        res_ws = DBSDataProcessor.compute_circadian_distribution_shifts(
+            wear_and_stable
+        )
+        self.assertEqual(
+            res_ws["hemispheres"]["Left"]["tuning_summary"]["tuning_code"],
+            "afternoon_wearing_off_tail",
+        )
+        self.assertEqual(
+            res_ws["hemispheres"]["Right"]["tuning_summary"]["tuning_code"],
+            "stable_circadian_separation",
+        )
+
+        # 7. Custom window_hours override, >42 raindrop subsampling, & mixed
+        # cross-episode aDBS thresholds (suppressing circadian threshold lines)
+        dense_dts = [f"2025-06-01T19:{m:02d}:00Z" for m in range(50)] + [
+            "2025-06-05T19:00:00Z",
+            "2025-06-05T19:10:00Z",
+        ]
+        dense_lfps = [150.0 + float(i % 17) * 5.0 for i in range(50)] + [
+            220.0,
+            240.0,
+        ]
+        dense_amps = [1.5 + float(i % 5) * 0.3 for i in range(50)] + [
+            2.1,
+            2.4,
+        ]
+        dense_u = [260.0] * 50 + [340.0, 340.0]
+        dense_l = [120.0] * 50 + [180.0, 180.0]
+        res_cust = DBSDataProcessor.compute_circadian_distribution_shifts(
+            [
+                {
+                    "Hemisphere": "Left",
+                    "Channel": "1–3",
+                    "MonitorFrequencyHz": 19.5,
+                    "DateTime": dense_dts,
+                    "LFP": dense_lfps,
+                    "Amplitude": dense_amps,
+                    "UpperLfpThresholdSequence": dense_u,
+                    "LowerLfpThresholdSequence": dense_l,
+                    "AdaptiveModeSequence": ["DUAL_THRESHOLD"] * 52,
+                }
+            ],
+            window_hours={
+                "morning": (7, 12),
+                "evening": [18, 21],
+                "night": (21, 7),
+                "awake": "invalid",  # type: ignore[dict-item]
+            },
+        )
+        self.assertEqual(res_cust["window_hours"]["morning"], (7, 12))
+        self.assertEqual(res_cust["window_hours"]["evening"], (18, 21))
+        self.assertEqual(res_cust["window_hours"]["awake"], (6, 22))
+        ev_stats = res_cust["hemispheres"]["Left"]["circadian_windows"][
+            "evening"
+        ]
+        self.assertIsNotNone(ev_stats)
+        self.assertEqual(len(ev_stats["rain_y"]), 28)
+        self.assertIsNone(
+            res_cust["hemispheres"]["Left"]["circadian_upper_threshold"]
+        )
+        self.assertIsNone(
+            res_cust["hemispheres"]["Left"]["circadian_lower_threshold"]
+        )
+
+        # 8. Hardware 3,276,800 ms (16-bit * 50 ms) tick-wrap alignment in
+        # extract_paired_brainsense_lfp_for_channel (dsp/streaming.py:832)
+        wrap_td = {
+            "Channel": "ZERO_TWO_LEFT",
+            "SampleRateInHz": 250.0,
+            "FirstPacketDateTime": "2025-04-15T10:00:00.000Z",
+            "TicksInMses": "3277800,3278000",
+            "GlobalPacketSizes": "50,50",
+            "GlobalSequences": "1,2",
+            "TimeDomainData": [1.0] * 100,
+        }
+        wrap_lfp = {
+            "Channel": "ZERO_TWO_LEFT",
+            "SampleRateInHz": 2.0,
+            "FirstPacketDateTime": "2025-04-15T10:00:00.000Z",
+            "LfpData": [
+                {"TicksInMs": 1000, "Seq": 1, "Left": {"LFP": 120, "mA": 1.5}},
+                {"TicksInMs": 1500, "Seq": 2, "Left": {"LFP": 115, "mA": 1.5}},
+            ],
+        }
+        paired_wrap = (
+            DBSDataProcessor.extract_paired_brainsense_lfp_for_channel(
+                wrap_td, lfp_records=[wrap_lfp], ch_key="ZERO_TWO_LEFT"
+            )
+        )
+        self.assertIsInstance(paired_wrap, dict)
+        self.assertGreater(len(paired_wrap), 0)
 
 
 if __name__ == "__main__":

@@ -83,7 +83,8 @@ class _UIHarness:
         count = spec if isinstance(spec, int) else len(spec)
         return [self._ctx() for _ in range(max(1, count))]
 
-    def tabs(self, labels):
+    def tabs(self, labels, **kwargs):
+        del kwargs
         return [self._ctx() for _ in labels]
 
     def expander(self, *args, **kwargs):
@@ -283,6 +284,10 @@ class _UIHarness:
             self.session_state[key] = res
         return res
 
+    def data_editor(self, df, key=None, **kwargs):
+        del kwargs
+        return self._resolve(str(key or "data_editor"), key, df)
+
 
 class _UICtx:
     """Context-manager proxy forwarding widget calls to `_UIHarness`."""
@@ -349,6 +354,7 @@ def _patched_st(
         select_slider=ui.select_slider,
         number_input=ui.number_input,
         text_input=ui.text_input,
+        data_editor=ui.data_editor,
         rerun=ui.rerun,
     ):
         yield ui
@@ -621,6 +627,11 @@ class TestStreamingViewBranchSaturation(unittest.TestCase):
             self.view._render_streaming_dose_response_card(
                 dose_peak, hemi_label="Left", key_prefix="rec1"
             )
+            self.view._render_streaming_dose_response_card(
+                {**dose_peak, "titration_direction": "multi_pass"},
+                hemi_label="Left",
+                key_prefix="rec1_mp",
+            )
             self.assertGreaterEqual(len(ui_peak.figures), 2)
             all_dr_y = [
                 [float(v) for v in tr_obj.y if v is not None]
@@ -739,6 +750,40 @@ class TestStreamingViewBranchSaturation(unittest.TestCase):
             )
             self.assertGreaterEqual(len(ui_man2.figures), 2)
 
+        # Equal clinician Imin == Imax + is_ramp_bin=True + terminal cliff note
+        steps_with_ramp = [
+            dict(dose_man["steps"][0], is_ramp_bin=False),
+            dict(
+                dose_man["steps"][1],
+                is_ramp_bin=True,
+                is_brief_hold=True,
+            ),
+        ]
+        dose_man_eq = dict(
+            dose_man,
+            steps=steps_with_ramp,
+            context_blocks=[
+                {"ma": 0.0, "lfp": 1800.0, "t_sec": 3.0, "included": True},
+                {"ma": 0.5, "lfp": 1200.0, "t_sec": 12.0, "included": False},
+            ],
+            i_min_ma=1.0,
+            i_max_ma=1.0,
+            cliff_mode="terminal_cliff_bracket",
+        )
+        with _patched_st(
+            overrides={
+                "rec2c_dr_strategy": (
+                    "Manual Clinician Step Selection (Choose Tested mA)"
+                ),
+                "rec2c_manual_imin": 1.0,
+                "rec2c_manual_imax": 1.0,
+            }
+        ) as ui_man_eq:
+            self.view._render_streaming_dose_response_card(
+                dose_man_eq, hemi_label="Right", key_prefix="rec2c"
+            )
+            self.assertGreaterEqual(len(ui_man_eq.figures), 1)
+
         dose_landmarks = dict(
             dose_peak,
             freq_hz=19.53,
@@ -757,6 +802,100 @@ class TestStreamingViewBranchSaturation(unittest.TestCase):
                 dose_landmarks, hemi_label="Left", key_prefix="rec3"
             )
             self.assertEqual(len(ui_lm.figures), 1)
+
+        # Cover Tab 2 250 Hz FOI selector modes (Programmed / FOOOF Peak / Custom)
+        dose_foi = dict(
+            dose_man,
+            td_250hz=dict(
+                dose_man["td_250hz"],
+                foi_source_mode="programmed",
+                programmed_foi_hz=15.63,
+                fooof_peak_hz=22.4,
+                fooof_peak_pw_db=3.8,
+                center_hz=15.63,
+            ),
+        )
+        recomp_calls = []
+
+        def _fake_recomp(m_k, c_hz):
+            recomp_calls.append((m_k, c_hz))
+            if m_k == "fooof_peak":
+                return dict(
+                    dose_foi["td_250hz"],
+                    foi_source_mode="fooof_peak",
+                    band_label="FOOOF 22.40 Hz (19.9–24.9 Hz · 256-pt FFT)",
+                    center_hz=22.4,
+                    f_lo=19.9,
+                    f_hi=24.9,
+                )
+            if c_hz is not None and c_hz > 90.0:
+                return {"steps": [{"ma_level": 1.0}]}
+            return dict(
+                dose_foi["td_250hz"],
+                foi_source_mode="custom",
+                band_label="Custom FOI 24.50 Hz (22.0–27.0 Hz · 256-pt FFT)",
+                center_hz=float(c_hz or 24.5),
+                f_lo=22.0,
+                f_hi=27.0,
+            )
+
+        with _patched_st(
+            session_init={"rec_f1_td_tab_pinned": True},
+            overrides={"rec_f1_td_foi_mode": "FOOOF Peak (Auto)"},
+        ) as ui_foi_auto:
+            self.view._render_streaming_dose_response_card(
+                dose_foi,
+                hemi_label="Left",
+                key_prefix="rec_f1",
+                td_recompute_fn=_fake_recomp,
+            )
+            self.assertTrue(any("22.40 Hz" in c for c in ui_foi_auto.captions))
+        with _patched_st(
+            overrides={
+                "rec_f2_td_foi_mode": "Custom (Hz)",
+                "rec_f2_td_custom_foi_hz": 24.5,
+            }
+        ) as ui_foi_cust:
+            self.view._render_streaming_dose_response_card(
+                dose_foi,
+                hemi_label="Left",
+                key_prefix="rec_f2",
+                td_recompute_fn=_fake_recomp,
+            )
+            self.assertTrue(any("24.50 Hz" in c for c in ui_foi_cust.captions))
+        dose_foi_neg_pw = dict(
+            dose_foi,
+            freq_hz=None,
+            td_250hz=dict(
+                dose_foi["td_250hz"],
+                programmed_foi_hz=None,
+                fooof_peak_hz=None,
+                fooof_peak_pw_db=0.0,
+            ),
+        )
+        with _patched_st(overrides={"rec_f3_td_foi_mode": ""}):
+            self.view._render_streaming_dose_response_card(
+                dose_foi_neg_pw,
+                hemi_label="Left",
+                key_prefix="rec_f3",
+                td_recompute_fn=_fake_recomp,
+            )
+        with _patched_st(
+            overrides={
+                "rec_f4_td_foi_mode": "Custom (Hz)",
+                "rec_f4_td_custom_foi_hz": 99.0,
+            }
+        ):
+            self.view._render_streaming_dose_response_card(
+                dict(
+                    dose_foi,
+                    td_250hz=dict(dose_foi["td_250hz"], fooof_peak_pw_db=-0.5),
+                ),
+                hemi_label="Left",
+                key_prefix="rec_f4",
+                td_recompute_fn=_fake_recomp,
+            )
+        self.assertGreaterEqual(len(recomp_calls), 3)
 
     def test_signals_differ_and_decimate_waveform_minmax_edges(self):
         """Cover strided comparison fallback, exact divisibility & all-NaN."""
@@ -1134,6 +1273,11 @@ class TestStreamingViewBranchSaturation(unittest.TestCase):
         }
 
         with _patched_st(
+            session_init={
+                "bs_td_LongRec|ZeroTwoRight_0_dr_td_foi_mode": (
+                    "FOOOF Peak (Auto)"
+                )
+            },
             overrides={
                 "bs_td_unified_time_view_seg": "Zoomed window (First 8s)",
                 "Time span to display": "Zoomed window (First 8s)",
@@ -1141,7 +1285,7 @@ class TestStreamingViewBranchSaturation(unittest.TestCase):
                     "PARRM Step (Previous Step Output vs. Post-PARRM "
                     "Cumulative)"
                 ),
-            }
+            },
         ) as ui_parrm_tf:
             self.view.display_brainsense_streaming(
                 long_plot,
@@ -1152,6 +1296,15 @@ class TestStreamingViewBranchSaturation(unittest.TestCase):
                 key_prefix="bs_td",
             )
             self.assertGreaterEqual(len(ui_parrm_tf.figures), 3)
+        with _patched_st(
+            session_init={
+                "bs_td_LongRec|ZeroTwoRight_0_dr_td_foi_mode": "Custom (Hz)",
+                "bs_td_LongRec|ZeroTwoRight_0_dr_td_custom_foi_hz": 21.5,
+            }
+        ):
+            self.view.display_brainsense_streaming(
+                long_plot, "Long Custom FOI", key_prefix="bs_td"
+            )
 
         nan_psd = {
             "f": np.array([5.0, 20.0, 60.0]),
@@ -1630,6 +1783,112 @@ class TestStreamingViewBranchSaturation(unittest.TestCase):
         with _patched_st(overrides={"parrm_2_stim_freq_mode_seg": ""}):
             self.view.display_stim_artifact_removal(
                 "parrm_2", diagnostics=diag_zero_db
+            )
+
+        # Cover triage table filter pills, bulk buttons, checkbox edits & edges
+        with _patched_st(overrides={"ecg_g2_f_ecg_dec_filter": "Flagged Only"}):
+            self.view.display_ecg_clinical_decision(
+                "ecg_g2_f", gate_summaries=gates_two_fail
+            )
+        with _patched_st(
+            overrides={
+                "ecg_g2_m_ecg_dec_filter": "Flagged Only",
+                "ecg_g2_m_ecg_dec_table_flagged_v0": pd.DataFrame(
+                    {"Apply PATS": [False]}
+                ),
+            }
+        ) as ui_ecg_tog:
+            dec_tog = self.view.display_ecg_clinical_decision(
+                "ecg_g2_m", gate_summaries=gates_mixed
+            )
+            self.assertFalse(dec_tog["apply_subtraction"])
+            self.assertGreaterEqual(ui_ecg_tog.reruns, 1)
+        with _patched_st(
+            overrides={
+                "ecg_g2_short_ecg_dec_table_all_v0": pd.DataFrame(
+                    {"Apply PATS": [True]}
+                )
+            }
+        ):
+            self.view.display_ecg_clinical_decision(
+                "ecg_g2_short",
+                gate_summaries={
+                    "BareCh": {"gate_passed": True, "num_peaks": 5},
+                    "Rec1|Ch2": {"gate_passed": False, "num_peaks": 0},
+                },
+            )
+        with _patched_st(overrides={"ecg_g2_none_ecg_dec_table_all_v0": None}):
+            self.view.display_ecg_clinical_decision(
+                "ecg_g2_none", gate_summaries=gates_one
+            )
+        with _patched_st(
+            overrides={
+                "ecg_g0_sub_decision_radio": "Apply PATS ECG Subtraction"
+            }
+        ):
+            dec_0s = self.view.display_ecg_clinical_decision(
+                "ecg_g0_sub", gate_summaries={}
+            )
+            self.assertTrue(dec_0s["apply_subtraction"])
+
+        diag_parrm_rich = {
+            "BareCh": {
+                "artifact_suspected": True,
+                "applied": True,
+                "stim_freq_hz": 125.0,
+                "peak_atten_db": 8.5,
+                "detected_peaks": [{"label": "62.5 Hz", "freq_hz": 62.5}],
+            },
+            "Rec1|Ch2": {
+                "artifact_suspected": False,
+                "applied": False,
+                "stim_freq_hz": 125.0,
+                "candidate_peak_atten_db": 0.1,
+                "peak_atten_db": 0.0,
+                "detected_peaks": [],
+            },
+        }
+        for bulk_k in (
+            "parrm_b_parrm_bulk_gate",
+            "parrm_b_parrm_bulk_all",
+            "parrm_b_parrm_bulk_none",
+        ):
+            with _patched_st(overrides={bulk_k: True}) as ui_pb:
+                self.view.display_stim_artifact_removal(
+                    "parrm_b", diagnostics=diag_parrm_rich
+                )
+                self.assertGreaterEqual(ui_pb.reruns, 1)
+        with _patched_st(
+            overrides={"parrm_cf_parrm_dec_filter": "Flagged Only"}
+        ):
+            self.view.display_stim_artifact_removal(
+                "parrm_cf", diagnostics=diag_clean_one
+            )
+        with _patched_st(
+            overrides={
+                "parrm_ed_parrm_dec_filter": "Flagged Only",
+                "parrm_ed_parrm_dec_table_flagged_v0": pd.DataFrame(
+                    {"Apply PARRM": [False]}
+                ),
+            }
+        ):
+            cfg_ed = self.view.display_stim_artifact_removal(
+                "parrm_ed", diagnostics=diag_parrm_rich
+            )
+            self.assertFalse(cfg_ed["channel_decisions"]["BareCh"])
+        with _patched_st(
+            overrides={
+                "parrm_sh_parrm_dec_table_all_v0": pd.DataFrame(
+                    {"Apply PARRM": [False]}
+                )
+            }
+        ):
+            self.view.display_stim_artifact_removal(
+                "parrm_sh", diagnostics=diag_parrm_rich
+            )
+        with _patched_st(overrides={"parrm_nn_parrm_dec_table_all_v0": None}):
+            self.view.display_stim_artifact_removal(
+                "parrm_nn", diagnostics=diag_parrm_rich
             )
 
 
@@ -2178,7 +2437,7 @@ class TestTimelineViewBranchSaturation(unittest.TestCase):
                 "MonitorFrequencySequence": [18.0] * 8 + [24.0] * 4,
                 "AdaptiveModeSequence": ["Adaptive"] * 4
                 + ["Open-Loop"] * 4
-                + ["Adaptive"] * 4,
+                + ["Single Threshold (64-pt FFT)"] * 4,
             },
             {
                 "Hemisphere": "Right",
@@ -2331,7 +2590,11 @@ class TestTimelineViewBranchSaturation(unittest.TestCase):
                 ]
                 * 6,
                 "MonitorFrequencySequence": [18.0, 24.0] * 6,
-                "AdaptiveModeSequence": ["Adaptive", "Open-Loop"] * 6,
+                "AdaptiveModeSequence": [
+                    "Adaptive",
+                    "Fast Single Threshold",
+                ]
+                * 6,
             }
         ]
         with _patched_st() as ui_sbs_intra:
@@ -2889,11 +3152,16 @@ class TestTimelineViewBranchSaturation(unittest.TestCase):
                 )
             ):
                 mk = f"bm{idx_m}"
+                merged_init = {
+                    **init_st,
+                    f"{mk}_analysis_win_mode": w_mode,
+                }
                 with _patched_st(
-                    session_init=init_st,
+                    session_init=merged_init,
                     overrides={
-                        f"{mk}_analysis_win_mode": w_mode,
-                        f"{mk}_apply_pct_btn": idx_m == 0,
+                        f"{mk}_thr_src_mode": (
+                            "Custom Reference" if idx_m == 0 else "Hardware IPG"
+                        ),
                     },
                 ):
                     render_residency(
@@ -2902,6 +3170,46 @@ class TestTimelineViewBranchSaturation(unittest.TestCase):
                         all_events=ev_non_med,
                         key=mk,
                     )
+
+        # Single Adaptive ON bout (`len(bout_codes) == 1`) auto-selects bout_1
+        # + renders caption, and deselected `None` pill / stale sub-keys recover
+        with patch.object(
+            DataProcessor,
+            "extract_adaptive_therapy_bouts",
+            return_value=fake_bouts[:1],
+        ):
+            with _patched_st(
+                session_init={
+                    "sb1_win_scope_cat": "stale_cat",
+                    "sb1_win_bout_sel": "stale_bout",
+                    "_sb1_last_win_mode": "synced",
+                    "sb1_analysis_win_mode": "synced",
+                },
+                overrides={"sb1_win_scope_cat": "bouts"},
+            ) as ui_sb1:
+                render_residency(
+                    multi_res_data,
+                    selected_events=None,
+                    all_events=ev_non_med,
+                    key="sb1",
+                )
+                self.assertEqual(
+                    ui_sb1.session_state["sb1_analysis_win_mode"], "bout_1"
+                )
+                self.assertTrue(any("Bout 1" in c for c in ui_sb1.captions))
+            with _patched_st(
+                overrides={"sb_none_win_scope_cat": None}
+            ) as ui_sb_none:
+                render_residency(
+                    multi_res_data,
+                    selected_events=None,
+                    all_events=ev_non_med,
+                    key="sb_none",
+                )
+                self.assertEqual(
+                    ui_sb_none.session_state["sb_none_analysis_win_mode"],
+                    "synced",
+                )
 
         ev_mix = pd.DataFrame(
             [
@@ -2974,10 +3282,11 @@ class TestTimelineViewBranchSaturation(unittest.TestCase):
             ),
         ):
             with _patched_st(
+                session_init={"emp_analysis_win_mode": "custom"},
                 overrides={
-                    "emp_analysis_win_mode": "custom",
+                    "emp_thr_src_mode": "Custom Reference",
                     "emp_up_Left": 150.0,
-                }
+                },
             ):
                 self.view.display_adbs_threshold_residency_and_event_response(
                     multi_res_data,
@@ -2999,6 +3308,460 @@ class TestTimelineViewBranchSaturation(unittest.TestCase):
                     x_range=(multi_dts[2], multi_dts[20]),
                     key="emp2",
                 )
+
+        # Cover multi-episode residency Compare-mode isolation, full_timeline,
+        # single-point `hdr_win is None`, unconfigured cDBS card variants,
+        # `_extract_patient_hardware_thresholds` edge cases, and Threshold
+        # Source branches (`Patient aDBS Group`, empty `prop_hemis`, `up_in=0`,
+        # deselected `None` segmented_control, stale `src_mode_key`).
+        self.assertEqual(
+            self.view._extract_patient_hardware_thresholds(
+                [
+                    "not-a-dict",
+                    {"Hemisphere": "Other", "UpperLfpThresholdY": [100.0]},
+                    {"Hemisphere": "Left", "UpperLfpThresholdY": []},
+                    {"Hemisphere": "Right", "UpperLfpThresholdY": [120.0]},
+                ]
+            ),
+            {"Right": {"upper": 120.0, "lower": 78.0}},
+        )
+        html_cvd = self.view._build_unconfigured_cdbs_residency_html(
+            {
+                "Left": {
+                    "lower_threshold": 40.0,
+                    "upper_threshold": 80.0,
+                    "monitor_band_label": "",
+                    "daytime_awake": {"n_samples": 5},
+                    "all_24h": {"n_samples": 8},
+                    "night_sleep": {"n_samples": 3},
+                    "day_night_modulation": {},
+                },
+                "Right": {
+                    "lower_threshold": 45.0,
+                    "upper_threshold": 85.0,
+                    "monitor_band_label": "19.5 Hz",
+                    "daytime_awake": {"n_samples": 6},
+                    "all_24h": {"n_samples": 9},
+                    "night_sleep": {"n_samples": 3},
+                    "day_night_modulation": {
+                        "day_median": 65.0,
+                        "night_median": 50.0,
+                        "pct_delta": -23.1,
+                    },
+                },
+            },
+            {},
+            colorblind_safe=True,
+        )
+        self.assertIn("dbs-residency-bento--cvd", html_cvd)
+        self.assertIn("Night Median: —", html_cvd)
+        self.assertIn("-23.1% vs. Day", html_cvd)
+
+        # Same-minute 2-point timeline (`len(ts_unique) == 1` -> `hdr_win is None`)
+        single_pt_tl = [
+            {
+                "Hemisphere": "Left",
+                "DateTime": [
+                    "2025-01-01T08:00:05Z",
+                    "2025-01-01T08:00:35Z",
+                ],
+                "LFP": [100.0, 110.0],
+                "Amplitude": [1.5, 1.6],
+            }
+        ]
+        with _patched_st(
+            session_init={
+                "sp1_thr_src_mode": "StaleMode",
+                "sp1_main_expander": True,
+            },
+            overrides={"sp1_thr_src_mode": None},
+        ) as ui_sp1:
+            self.view._sync_residency_expander_state(
+                "sp1_main_expander", "_sp1_expanded_persist"
+            )
+            self.assertTrue(ui_sp1.session_state["_sp1_expanded_persist"])
+            self.view.display_adbs_threshold_residency_and_event_response(
+                single_pt_tl, key="sp1"
+            )
+        with (
+            patch.object(
+                DataProcessor,
+                "compute_adbs_threshold_proposal",
+                return_value=None,
+            ),
+            _patched_st(
+                session_init={"sp_noprop_thr_src_mode": "Awake Percentiles"},
+                overrides={"sp_noprop_thr_src_mode": "Not Configured"},
+            ) as ui_noprop,
+        ):
+            self.view.display_adbs_threshold_residency_and_event_response(
+                single_pt_tl, key="sp_noprop"
+            )
+            self.assertEqual(
+                ui_noprop.session_state["sp_noprop_thr_src_mode"],
+                "Not Configured",
+            )
+        with (
+            patch.object(
+                DataProcessor,
+                "compute_adbs_threshold_proposal",
+                return_value={"hemispheres": {}},
+            ),
+            _patched_st(overrides={"sp_ep_thr_src_mode": "Custom Reference"}),
+        ):
+            self.view.display_adbs_threshold_residency_and_event_response(
+                single_pt_tl, key="sp_ep"
+            )
+        with _patched_st(
+            session_init={"sp_z_up_Left": 0.0},
+            overrides={"sp_z_up_Left": 0.0},
+        ):
+            self.view.display_adbs_threshold_residency_and_event_response(
+                single_pt_tl, key="sp_z"
+            )
+
+        # Multi-episode (>= 1d and < 1d) Compare-mode transitions & Patient Ref
+        ep_a_dts = [
+            (t_start + timedelta(hours=6 * k)).isoformat() for k in range(6)
+        ]
+        ep_b_dts = [
+            (t_start + timedelta(days=5, hours=2 * k)).isoformat()
+            for k in range(4)
+        ]
+        two_ep_tl = [
+            {
+                "Hemisphere": "Left",
+                "DateTime": ep_a_dts + ep_b_dts,
+                "LFP": [90.0 + 4.0 * k for k in range(10)],
+                "Amplitude": [1.6] * 10,
+                "UpperLfpThresholdSequence": [float("nan")] * 6 + [130.0] * 4,
+                "LowerLfpThresholdSequence": [float("nan")] * 6 + [95.0] * 4,
+            }
+        ]
+        ep_list = self.view.extract_recording_sessions(two_ep_tl)
+        with _patched_st() as ui_cmp_trans:
+            # 1) Compare mode with None target -> falls back to episode_1
+            self.view.display_adbs_threshold_residency_and_event_response(
+                two_ep_tl,
+                key="cmp_tr",
+                is_compare_mode=True,
+                compare_target_session=None,
+            )
+            self.assertEqual(
+                ui_cmp_trans.session_state["cmp_tr_analysis_win_mode"],
+                "episode_1",
+            )
+            # 2) Compare target switches to episode_2 -> auto-updates
+            self.view.display_adbs_threshold_residency_and_event_response(
+                two_ep_tl,
+                key="cmp_tr",
+                is_compare_mode=True,
+                compare_target_session=ep_list[1],
+            )
+            self.assertEqual(
+                ui_cmp_trans.session_state["cmp_tr_analysis_win_mode"],
+                "episode_2",
+            )
+            # 3) User manually selects full_timeline during compare -> preserved
+            ui_cmp_trans.session_state["cmp_tr_analysis_win_mode"] = (
+                "full_timeline"
+            )
+            self.view.display_adbs_threshold_residency_and_event_response(
+                two_ep_tl,
+                key="cmp_tr",
+                is_compare_mode=True,
+                compare_target_session=ep_list[0],
+            )
+            self.assertEqual(
+                ui_cmp_trans.session_state["cmp_tr_analysis_win_mode"],
+                "full_timeline",
+            )
+            # 4) Exit Compare mode -> resets back to synced
+            self.view.display_adbs_threshold_residency_and_event_response(
+                two_ep_tl,
+                x_range=(ep_list[0]["start"], ep_list[0]["end"]),
+                key="cmp_tr",
+                is_compare_mode=False,
+            )
+            self.assertEqual(
+                ui_cmp_trans.session_state["cmp_tr_analysis_win_mode"],
+                "synced",
+            )
+            # 5) Select Patient aDBS Group + stale ep_sel_key recovery on Episode 1
+            ui_cmp_trans.session_state["cmp_tr_thr_src_mode"] = (
+                "Patient aDBS Group"
+            )
+            ui_cmp_trans.session_state["cmp_tr_win_episode_sel"] = "stale_ep"
+            ui_cmp_trans.session_state["cmp_tr_win_scope_cat"] = "episode"
+            self.view.display_adbs_threshold_residency_and_event_response(
+                two_ep_tl,
+                x_range=(ep_list[0]["start"], ep_list[0]["end"]),
+                key="cmp_tr",
+                is_compare_mode=False,
+            )
+            self.assertEqual(
+                ui_cmp_trans.session_state["cmp_tr_analysis_win_mode"],
+                "episode_1",
+            )
+
+        # 6) Standalone residency & peri-event lens panels + mixed-regime helpers
+        self.assertTrue(
+            self.view._has_mixed_timeline_regimes(
+                [
+                    {
+                        "Hemisphere": "Left",
+                        "DateTime": ["2025-01-01T08:00:00Z"],
+                        "LFP": [100.0],
+                        "UpperLfpThresholdY": [120.0, 120.0, None],
+                    },
+                    {
+                        "Hemisphere": "Right",
+                        "DateTime": ["2025-01-01T08:00:00Z"],
+                        "LFP": [95.0],
+                    },
+                    "not-a-dict",
+                ]
+            )
+        )
+        self.assertTrue(
+            self.view._has_mixed_timeline_regimes(
+                [
+                    {
+                        "Hemisphere": "Left",
+                        "DateTime": [
+                            "2025-01-01T08:00:00Z",
+                            "2025-01-01T08:10:00Z",
+                        ],
+                        "LFP": [100.0, 110.0],
+                        "UpperLfpThresholdSequence": [120.0, 120.0],
+                        "AdaptiveModeSequence": [False, "DUAL_THRESHOLD"],
+                    },
+                    {
+                        "adaptive_stamp": [
+                            "bad",
+                            {"other": 1},
+                            {"adaptive": True},
+                            {"adaptive": False},
+                        ]
+                    },
+                ]
+            )
+        )
+        self.assertIsNone(self.view.display_adbs_threshold_residency_panel([]))
+        with patch.object(
+            DataProcessor,
+            "compute_threshold_zone_residency",
+            return_value={"hemispheres": {}},
+        ):
+            self.assertIsNone(
+                self.view.display_adbs_threshold_residency_panel(two_ep_tl)
+            )
+        with _patched_st(
+            overrides={
+                "res_only_thr_src_mode": "Custom Reference",
+                "res_only_up_Left": 135.0,
+                "res_only_lo_Left": 85.0,
+            }
+        ):
+            res_out = self.view.display_adbs_threshold_residency_panel(
+                two_ep_tl, key="res_only"
+            )
+            self.assertIn("Left", res_out)
+
+        self.assertIsNone(self.view.display_peri_event_lfp_response_panel([]))
+        peri_dts_1 = [
+            (t_start + timedelta(minutes=10 * k)).isoformat() for k in range(16)
+        ]
+        peri_dts_2 = [
+            (t_start + timedelta(days=5, minutes=10 * k)).isoformat()
+            for k in range(16)
+        ]
+        peri_mix_tl = [
+            {
+                "Hemisphere": "Left",
+                "DateTime": peri_dts_1 + peri_dts_2,
+                "LFP": ([120.0] * 7 + [80.0] * 9 + [140.0] * 7 + [90.0] * 9),
+                "Amplitude": ([1.5] * 16 + [2.5] * 7 + [1.7] * 9),
+                "UpperLfpThresholdSequence": [float("nan")] * 16 + [155.0] * 16,
+                "LowerLfpThresholdSequence": [float("nan")] * 16 + [85.0] * 16,
+                "MonitorFrequencySequence": [16.6] * 16 + [21.5] * 16,
+            }
+        ]
+        peri_ev_df = pd.DataFrame(
+            [
+                {"DateTime": peri_dts_1[6], "EventName": "Medication"},
+                {"DateTime": peri_dts_2[6], "EventName": "Medication"},
+            ]
+        )
+        peri_ep_list = self.view.extract_recording_sessions(peri_mix_tl)
+        with _patched_st(
+            session_init={
+                "pe_st_ev_scope_mode": "stale_scope",
+                "pe_st_ev_regime_mode": "stale_regime",
+            },
+            overrides={
+                "pe_st_ev_scope_mode": None,
+                "pe_st_ev_regime_mode": None,
+            },
+        ):
+            pe_res = self.view.display_peri_event_lfp_response_panel(
+                peri_mix_tl,
+                selected_events=None,
+                all_events=peri_ev_df,
+                key="pe_st",
+                show_divider=False,
+                default_scope="all_dates",
+            )
+            self.assertTrue(pe_res["has_events"])
+
+        with _patched_st(
+            overrides={
+                "pe_cmp_ev_scope_mode": "synced_window",
+                "pe_cmp_ev_regime_mode": "adbs",
+            }
+        ):
+            self.view.display_peri_event_lfp_response_panel(
+                peri_mix_tl,
+                selected_events=None,
+                all_events=peri_ev_df,
+                key="pe_cmp",
+                is_compare_mode=True,
+                compare_target_session=peri_ep_list[1],
+            )
+            self.view.display_peri_event_lfp_response_panel(
+                peri_mix_tl,
+                selected_events=peri_ev_df.iloc[[1]],
+                all_events=peri_ev_df,
+                key="pe_cmp",
+                is_compare_mode=False,
+            )
+
+        # Circadian & Cross-Episode Distribution Shift UI branch saturation:
+        # 1. Unavailable / empty early exit & show_dist_shifts=False toggle
+        with _patched_st(overrides={"circ_off_dist_shifts": False}):
+            self.view._render_circadian_distribution_shifts([], None, "d_none")
+            self.view.display_circadian_actigraphy_heatmap(
+                peri_mix_tl, key="circ_off"
+            )
+
+        # 2. Multi-episode bilateral (single-day + multi-day labels, CVD palette,
+        # Follow-Up Episodes vs Circadian Windows, reprogrammed vs compatible)
+        dist_bilat = [
+            {
+                "Hemisphere": "Left",
+                "Channel": "1–3",
+                "MonitorFrequencyHz": 19.5,
+                "DateTime": [
+                    "2025-06-01T02:00:00Z",
+                    "2025-06-01T09:00:00Z",
+                    "2025-06-01T15:00:00Z",
+                    "2025-06-05T09:00:00Z",
+                    "2025-06-06T15:00:00Z",
+                ],
+                "LFP": [90.0, 180.0, 200.0, 260.0, 290.0],
+                "Amplitude": [1.4, 2.0, 2.1, 2.4, 2.5],
+                "UpperLfpThresholdSequence": [280.0] * 5,
+                "LowerLfpThresholdSequence": [120.0] * 5,
+                "AdaptiveModeSequence": ["DUAL_THRESHOLD"] * 5,
+            },
+            {
+                "Hemisphere": "Right",
+                "Channel": "9–11",
+                "MonitorFrequencyHz": 19.5,
+                "DateTime": [
+                    "2025-06-01T10:00:00Z",
+                    "2025-06-01T11:00:00Z",
+                    "2025-06-05T10:00:00Z",
+                    "2025-06-05T11:00:00Z",
+                ],
+                "LFP": [150.0, 150.0, 200.0, 200.0],
+                "Amplitude": [float("nan")] * 4,
+                "MonitorFrequencySequence": [16.6, 16.6, 21.5, 21.5],
+            },
+        ]
+        with patch(
+            "views.timeline_view.is_colorblind_safe_active", return_value=True
+        ):
+            with _patched_st(
+                overrides={
+                    "d_ep_dist_axis_mode": "Follow-Up Episodes (Awake)",
+                    "d_cw_dist_axis_mode": (
+                        "Circadian Windows (24h Phases & Awake)"
+                    ),
+                }
+            ) as ui_dist:
+                self.view._render_circadian_distribution_shifts(
+                    dist_bilat, None, "d_ep"
+                )
+                self.view._render_circadian_distribution_shifts(
+                    dist_bilat, None, "d_cw"
+                )
+                self.assertEqual(len(ui_dist.figures), 2)
+
+        # 3. Single-episode unilateral custom windows:
+        # - late_only (23:00–23:20 with Night 00–06 -> empty windows)
+        # - awake_only (15:00–15:20 with narrow phases -> idx==4 first item)
+        # - cross-year multi-episode unilateral
+        late_only = [
+            {
+                "Hemisphere": "Left",
+                "DateTime": [
+                    "2025-06-01T23:00:00Z",
+                    "2025-06-01T23:20:00Z",
+                ],
+                "LFP": [130.0, 140.0],
+                "Amplitude": [float("nan"), float("nan")],
+            }
+        ]
+        awake_only = [
+            {
+                "Hemisphere": "Left",
+                "DateTime": [
+                    "2025-06-01T15:00:00Z",
+                    "2025-06-01T15:20:00Z",
+                ],
+                "LFP": [170.0, 190.0],
+                "Amplitude": [2.0, 2.2],
+            }
+        ]
+        unilat_xyear = [
+            {
+                "Hemisphere": "Left",
+                "Channel": "1–3",
+                "MonitorFrequencyHz": 19.5,
+                "DateTime": [
+                    "2025-06-01T09:00:00Z",
+                    "2025-06-01T15:00:00Z",
+                    "2025-12-31T09:00:00Z",
+                    "2026-01-01T15:00:00Z",
+                ],
+                "LFP": [160.0, 160.0, 210.0, 230.0],
+                "Amplitude": [1.8, 1.8, 2.2, 2.4],
+                "UpperLfpThresholdSequence": [260.0] * 4,
+                "LowerLfpThresholdSequence": [120.0] * 4,
+                "AdaptiveModeSequence": ["DUAL_THRESHOLD"] * 4,
+            }
+        ]
+        with _patched_st(
+            overrides={
+                "d_late_win_night_s": 0,
+                "d_aw_win_morning_e": 7,
+                "d_aw_win_afternoon_s": 7,
+                "d_aw_win_afternoon_e": 8,
+                "d_aw_win_evening_s": 8,
+                "d_aw_win_evening_e": 9,
+            }
+        ) as ui_late:
+            self.view._render_circadian_distribution_shifts(
+                late_only, None, "d_late"
+            )
+            self.view._render_circadian_distribution_shifts(
+                awake_only, None, "d_aw"
+            )
+            self.view._render_circadian_distribution_shifts(
+                unilat_xyear, None, "d_xy"
+            )
+            self.assertEqual(len(ui_late.figures), 3)
 
 
 if __name__ == "__main__":

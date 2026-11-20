@@ -836,10 +836,12 @@ _cached_load_and_process_data(b'{{')
             captured_figures=[{"section": "BrainSense Streaming", "fig": fig}],
             ui_state={i18n.KEY_UI_LANG: "en"},
         )
+        self.assertEqual(fig.layout.title.text, "Linke Hemisphäre")
+        html_text = html_bytes.decode("utf-8")
+        self.assertNotIn(json.dumps("Linke Hemisphäre")[1:-1], html_text)
+        self.assertIn("Left Hemisphere", html_text)
+        i18n.localize_plotly_figure(fig, "en")
         self.assertEqual(fig.layout.title.text, "Left Hemisphere")
-        self.assertNotIn(
-            json.dumps("Linke Hemisphäre")[1:-1], html_bytes.decode("utf-8")
-        )
         self.assertEqual(len(live_others), 320)
 
     def test_unused_helpers_removed(self) -> None:

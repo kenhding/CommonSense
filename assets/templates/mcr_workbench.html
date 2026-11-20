@@ -41,7 +41,7 @@ $mcr_css
 
         <div class="mcr-bar-row">
           <div class="mcr-bar-lbl">
-            <span>FOOOF Periodic Power (1/f Removed)<span class="mcr-qhelp" data-tip="Pure oscillatory Beta power strictly above the fitted 1/f^χ background slope. Eliminates contact surface-area and impedance baseline bias.">?</span></span>
+            <span>FOOOF Periodic Power (1/f Removed)<span class="mcr-qhelp" data-tip="Separates the fitted aperiodic background from periodic spectral components; contact geometry and sensing differences may still affect estimates.">?</span></span>
             <span id="${dom_id}_fooof_val">${d0_fooof}%</span>
           </div>
           <div class="mcr-bar-track">
@@ -61,7 +61,7 @@ $mcr_css
 
         <div class="mcr-kv-grid">
           <div class="mcr-kv-box">
-            <div class="mcr-kv-k">1/f Impedance Bias Shift<span class="mcr-qhelp" data-tip="Rank change after FOOOF removed the 1/f impedance floor. E.g. 'Raw #1 (-1)' means Raw power ranked this contact #1 due to a higher 1/f floor, whereas FOOOF ranked it #2.">?</span></div>
+            <div class="mcr-kv-k">1/f Impedance Bias Shift<span class="mcr-qhelp" data-tip="Separates the fitted aperiodic background from periodic spectral components; contact geometry and sensing differences may still affect estimates.">?</span></div>
             <div class="mcr-kv-v" id="${dom_id}_shift">$d0_shift_html</div>
           </div>
           <div class="mcr-kv-box">

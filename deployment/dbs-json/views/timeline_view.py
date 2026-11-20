@@ -17,8 +17,13 @@ import plotly.graph_objects as go
 import streamlit as st
 from core.asset_loader import load_html_fragments, render_html_template
 from core.config import (
+    PATIENT_CLINICAL_CONTEXT_TAGS,
     PLOTLY_CONFIG,
     ViewMixinHost,
+    append_note_to_clinician_notes,
+    finite_float_val,
+    format_utc_badge,
+    parse_awake_hours_pair,
     resolve_biomarker_band_spec,
 )
 from core.i18n import restore_plotly_english_base, tr_text
@@ -28,10 +33,17 @@ from core.plot_style import (
     resolve_seeded_colorscale_index,
 )
 from core.session_store import (
+    KEY_CLINICIAN_NOTES,
+    KEY_DISPLAY_TZ_LABEL,
+    KEY_DISPLAY_TZ_OFFSET_MIN,
     KEY_LFP_CACHED_BASE_FIG,
     KEY_LFP_DATA_CACHE_KEY,
     KEY_LFP_FIG_CACHE_KEY,
     KEY_LFP_LAST_X_RANGE,
+    KEY_PATIENT_CLINICAL_NOTE,
+    KEY_PATIENT_CLINICAL_TAGS,
+    KEY_RESIDENCY_AWAKE_HOURS,
+    KEY_RESIDENCY_SLEEP_SOURCE,
     SessionStateStore,
 )
 from matplotlib.colors import to_rgb
@@ -488,6 +500,17 @@ class TimelineViewMixin(ViewMixinHost):
                         "Displays the average 24-hour day–night LFP and "
                         "stimulation profile (median ± IQR) across all "
                         "recorded days."
+                    ),
+                )
+                show_dist_shifts = st.checkbox(
+                    "Show Circadian & Episode LFP Distribution Shifts",
+                    value=True,
+                    key=key + "_dist_shifts",
+                    help=(
+                        "Compares paired LFP (P10–P90) and stimulation (mA) "
+                        "quantile distributions across follow-up episodes and "
+                        "circadian windows to guide threshold and amplitude "
+                        "recalibration."
                     ),
                 )
                 med_schedule_str = st.text_input(
@@ -1380,6 +1403,890 @@ class TimelineViewMixin(ViewMixinHost):
                 config=PLOTLY_CONFIG,
             )
 
+        if show_dist_shifts:
+            self._render_circadian_distribution_shifts(
+                plotting_data, dates_to_plot, key
+            )
+
+    _DIST_TUNING_NOTES: dict[str, str] = {
+        "scale_reprogrammed": (
+            "Sensing band, montage, or FFT scale changed across episodes — "
+            "amplitudes are not directly comparable across this boundary."
+        ),
+        "closed_loop_suppression": (
+            "Awake LFP median decreased alongside higher closed-loop mA "
+            "delivery across episodes."
+        ),
+        "upward_baseline_drift": (
+            "Awake LFP distribution shifted upward across episodes relative "
+            "to earlier baseline."
+        ),
+        "downward_baseline_drift": (
+            "Awake LFP distribution shifted downward across episodes without "
+            "an increase in delivered mA."
+        ),
+        "compressed_sleep_wake_range": (
+            "Small sleep–wake LFP separation (<10% nocturnal median drop "
+            "relative to daytime)."
+        ),
+        "afternoon_wearing_off_tail": (
+            "Afternoon/evening P90 LFP upper tail exceeds morning P90 by ≥25%."
+        ),
+        "stable_circadian_separation": (
+            "Preserved circadian sleep–wake separation and stable awake "
+            "LFP distribution relative to active thresholds."
+        ),
+    }
+
+    def _render_circadian_distribution_shifts(
+        self, plotting_data, dates_to_plot, key: str
+    ) -> None:
+        """Render Google Health raincloud LFP & rail-residency `mA` shifts."""
+        base_res = DataProcessor.compute_circadian_distribution_shifts(
+            plotting_data, allowed_dates=dates_to_plot
+        )
+        if not base_res.get("available"):
+            return
+
+        max_ep_cnt = max(
+            len(h["episodes"]) for h in base_res["hemispheres"].values()
+        )
+        ep_opt = "Follow-Up Episodes (Awake)"
+        circ_opt = "Circadian Windows (24h Phases & Awake)"
+        hdr_md = (
+            "###### :material/equalizer: Circadian & Cross-Episode "
+            "LFP / Stimulation Distribution Shifts"
+        )
+        win_meta = (
+            ("morning", "Morning"),
+            ("afternoon", "Afternoon"),
+            ("evening", "Evening"),
+            ("night", "Night"),
+            ("awake", "Awake"),
+        )
+
+        with st.container(border=True):
+            if max_ep_cnt >= 2:
+                hdr_c1, hdr_c2, pop_col = st.columns(
+                    [4.4, 5.3, 2.3], vertical_alignment="center"
+                )
+                with hdr_c2:
+                    axis_choice = st.radio(
+                        "Distribution Partition:",
+                        [ep_opt, circ_opt],
+                        index=0,
+                        horizontal=True,
+                        key=key + "_dist_axis_mode",
+                        help=(
+                            "Compare awake LFP and concurrent stimulation "
+                            "quantiles across contiguous follow-up episodes "
+                            "or across 24-hour circadian windows."
+                        ),
+                    )
+                use_episodes = axis_choice == ep_opt
+            else:
+                hdr_c1, pop_col = st.columns(
+                    [9.4, 2.6], vertical_alignment="center"
+                )
+                use_episodes = False
+            with hdr_c1:
+                st.markdown(hdr_md)
+            with pop_col:
+                with self._popover_or_expander(
+                    ":material/schedule: Time Windows"
+                ):
+                    st.caption(
+                        "Customize 24-hour clock windows (0–24h; Night "
+                        "supports overnight wrap such as 22 to 6)."
+                    )
+                    custom_win_hrs: dict[str, tuple[int, int]] = {}
+                    for w_k, w_title in win_meta:
+                        d_s, d_e = DataProcessor.DEFAULT_CIRCADIAN_WINDOW_HOURS[
+                            w_k
+                        ]
+                        wc1, wc2 = st.columns(2)
+                        with wc1:
+                            s_val = int(
+                                st.number_input(
+                                    f"{w_title} Start (h)",
+                                    min_value=0,
+                                    max_value=23,
+                                    value=d_s,
+                                    step=1,
+                                    key=f"{key}_win_{w_k}_s",
+                                )
+                            )
+                        with wc2:
+                            e_val = int(
+                                st.number_input(
+                                    f"{w_title} End (h)",
+                                    min_value=0,
+                                    max_value=24,
+                                    value=d_e,
+                                    step=1,
+                                    key=f"{key}_win_{w_k}_e",
+                                )
+                            )
+                        custom_win_hrs[w_k] = (s_val, e_val)
+
+            if custom_win_hrs != DataProcessor.DEFAULT_CIRCADIAN_WINDOW_HOURS:
+                dist_res = DataProcessor.compute_circadian_distribution_shifts(
+                    plotting_data,
+                    allowed_dates=dates_to_plot,
+                    window_hours=custom_win_hrs,
+                )
+                win_badge = " · ".join(
+                    f"{w_title} ({s_h:02d}:00–{e_h:02d}:00)"
+                    for w_k, w_title in win_meta
+                    for s_h, e_h in [dist_res["window_hours"][w_k]]
+                )
+                st.caption(
+                    f":material/filter_alt: **Active Time Windows:** "
+                    f"{win_badge}"
+                )
+            else:
+                dist_res = base_res
+
+            hemi_map = dist_res["hemispheres"]
+            win_hrs = dist_res["window_hours"]
+            circ_defs = [
+                (
+                    w_k,
+                    f"<b>{w_title}</b><br>{win_hrs[w_k][0]:02d}:00–"
+                    f"{win_hrs[w_k][1]:02d}:00",
+                    f"{w_title} ({win_hrs[w_k][0]:02d}:00–"
+                    f"{win_hrs[w_k][1]:02d}:00)",
+                )
+                for w_k, w_title in win_meta
+            ]
+            if use_episodes:
+                ref_eps = max(
+                    (h["episodes"] for h in hemi_map.values()), key=len
+                )
+                cat_tick_labels: list[str] = []
+                cat_hover_labels: list[str] = []
+                for ep in ref_eps:
+                    ep_i = ep["episode_index"]
+                    s_d, e_d = ep["start_date"], ep["end_date"]
+                    if s_d == e_d:
+                        cat_tick_labels.append(
+                            f"<b>Episode {ep_i}</b><br>{s_d}"
+                        )
+                        cat_hover_labels.append(f"Episode {ep_i} ({s_d})")
+                    else:
+                        span_s = (
+                            f"{s_d[:4]} · {s_d[5:]}–{e_d[5:]}"
+                            if s_d[:4] == e_d[:4]
+                            else f"{s_d}–{e_d}"
+                        )
+                        cat_tick_labels.append(
+                            f"<b>Episode {ep_i}</b><br>{span_s}"
+                        )
+                        cat_hover_labels.append(
+                            f"Episode {ep_i} ({s_d} – {e_d})"
+                        )
+            else:
+                cat_tick_labels = [t_lbl for _, t_lbl, _ in circ_defs]
+                cat_hover_labels = [h_lbl for _, _, h_lbl in circ_defs]
+
+            if is_colorblind_safe_active():
+                hemi_styles = {
+                    "Left": {
+                        "ink": "#0072B2",
+                        "v_fill": "rgba(0, 114, 178, 0.28)",
+                        "v_edge": "rgba(0, 114, 178, 0.72)",
+                        "rain": "rgba(0, 114, 178, 0.44)",
+                        "b_fl": "rgba(86, 180, 233, 0.20)",
+                        "b_mo": "rgba(0, 114, 178, 0.46)",
+                        "b_ce": "rgba(0, 114, 178, 0.80)",
+                    },
+                    "Right": {
+                        "ink": "#D55E00",
+                        "v_fill": "rgba(213, 94, 0, 0.26)",
+                        "v_edge": "rgba(213, 94, 0, 0.70)",
+                        "rain": "rgba(213, 94, 0, 0.42)",
+                        "b_fl": "rgba(230, 159, 0, 0.20)",
+                        "b_mo": "rgba(213, 94, 0, 0.44)",
+                        "b_ce": "rgba(213, 94, 0, 0.78)",
+                    },
+                }
+            else:
+                hemi_styles = {
+                    "Left": {
+                        "ink": "#0B57D0",
+                        "v_fill": "rgba(26, 115, 232, 0.26)",
+                        "v_edge": "rgba(11, 87, 208, 0.70)",
+                        "rain": "rgba(26, 115, 232, 0.42)",
+                        "b_fl": "rgba(26, 115, 232, 0.16)",
+                        "b_mo": "rgba(26, 115, 232, 0.42)",
+                        "b_ce": "rgba(11, 87, 208, 0.78)",
+                    },
+                    "Right": {
+                        "ink": "#BE123C",
+                        "v_fill": "rgba(225, 29, 72, 0.22)",
+                        "v_edge": "rgba(190, 18, 60, 0.68)",
+                        "rain": "rgba(225, 29, 72, 0.40)",
+                        "b_fl": "rgba(225, 29, 72, 0.14)",
+                        "b_mo": "rgba(225, 29, 72, 0.38)",
+                        "b_ce": "rgba(190, 18, 60, 0.74)",
+                    },
+                }
+
+            active_hemis = [h for h in ("Left", "Right") if h in hemi_map]
+            is_bilat = len(active_hemis) == 2
+            n_cats = len(cat_tick_labels)
+            v_width = (0.155 if n_cats >= 4 else 0.18) if is_bilat else 0.21
+            bar_w = (0.23 if n_cats >= 4 else 0.26) if is_bilat else 0.32
+
+            hemi_stat_items: dict[str, list[tuple]] = {}
+            for hemi_name in active_hemis:
+                h_info = hemi_map[hemi_name]
+                if use_episodes:
+                    hemi_stat_items[hemi_name] = [
+                        (
+                            idx,
+                            cat_hover_labels[idx],
+                            ep["awake"],
+                            ep["upper_threshold"],
+                            ep["lower_threshold"],
+                        )
+                        for idx, ep in enumerate(h_info["episodes"])
+                    ]
+                else:
+                    cu_thr = h_info["circadian_upper_threshold"]
+                    cl_thr = h_info["circadian_lower_threshold"]
+                    hemi_stat_items[hemi_name] = [
+                        (
+                            idx,
+                            h_lbl,
+                            h_info["circadian_windows"][w_key],
+                            cu_thr,
+                            cl_thr,
+                        )
+                        for idx, (w_key, _, h_lbl) in enumerate(circ_defs)
+                        if h_info["circadian_windows"][w_key] is not None
+                    ]
+
+            any_amp_bars = any(
+                s["amp_pct_floor"] is not None
+                for items in hemi_stat_items.values()
+                for _, _, s, _, _ in items
+            )
+            col2_title = (
+                "<b>aDBS Limit Occupancy & Stim (mA)</b>"
+                if any_amp_bars
+                else "<b>Stimulation Amplitude (mA)</b>"
+            )
+            fig_dist = make_subplots(
+                rows=1,
+                cols=2,
+                specs=[[{"secondary_y": False}, {"secondary_y": any_amp_bars}]],
+                subplot_titles=[
+                    "<b>LFP Power Distribution (a.u.)</b>",
+                    col2_title,
+                ],
+                horizontal_spacing=0.11,
+            )
+
+            lfp_ht = (
+                "<b>%{customdata[0]} · %{customdata[1]}</b><br>"
+                "Median (P50): %{y:.1f} a.u. · "
+                "IQR: %{customdata[2]:.1f}–%{customdata[3]:.1f} a.u.<br>"
+                "Tail (P10–P90): %{customdata[4]:.1f}–%{customdata[5]:.1f} "
+                "a.u. (n = %{customdata[6]})<extra></extra>"
+            )
+            res_ht = (
+                "<b>%{customdata[0]} · %{customdata[1]}</b><br>"
+                "At Imax: %{customdata[2]:.1f}% · "
+                "Ramping: %{customdata[3]:.1f}% · "
+                "At Imin: %{customdata[4]:.1f}%<br>"
+                "Median: %{customdata[5]:.2f} mA · "
+                "aDBS Limits: %{customdata[6]:.2f}–%{customdata[7]:.2f} mA"
+                "<extra></extra>"
+            )
+            amp_ht = (
+                "<b>%{customdata[0]} · %{customdata[1]}</b><br>"
+                "%{customdata[2]} · Median (P50): %{y:.2f} mA<br>"
+                "IQR: %{customdata[3]:.2f}–%{customdata[4]:.2f} mA · "
+                "Range (P10–P90): %{customdata[5]:.2f}–%{customdata[6]:.2f} mA"
+                "<extra></extra>"
+            )
+            thr_ht = (
+                "<b>%{customdata[0]} · %{customdata[1]}</b><br>"
+                "%{customdata[2]}: %{y:.1f} a.u.<extra></extra>"
+            )
+
+            thr_legend_added = False
+
+            for h_pos, hemi_name in enumerate(active_hemis):
+                sp_off = (-0.165 if h_pos == 0 else 0.165) if is_bilat else 0.0
+                bar_off = (-0.145 if h_pos == 0 else 0.145) if is_bilat else 0.0
+                st_pal = hemi_styles[hemi_name]
+                line_col = st_pal["ink"]
+                leg_rank = 10 if hemi_name == "Left" else 20
+                stat_items = hemi_stat_items[hemi_name]
+
+                if stat_items:
+                    rain_xs: list[float] = []
+                    rain_ys: list[float] = []
+                    iqr_xs: list[float | None] = []
+                    iqr_ys: list[float | None] = []
+                    q_guide_xs: list[float | None] = []
+                    q_guide_ys: list[float | None] = []
+
+                    for idx, h_lbl, s, ep_u, ep_l in stat_items:
+                        x_sp = idx + sp_off
+                        ky = s["kde_y"]
+                        kd = s["kde_d"]
+                        if len(ky) > 2:
+                            fig_dist.add_trace(
+                                go.Scatter(
+                                    x=[
+                                        x_sp,
+                                        *(x_sp - v_width * d for d in kd),
+                                        x_sp,
+                                    ],
+                                    y=[ky[0], *ky, ky[-1]],
+                                    mode="lines",
+                                    fill="toself",
+                                    fillcolor=st_pal["v_fill"],
+                                    line=dict(
+                                        color=st_pal["v_edge"], width=1.25
+                                    ),
+                                    legendgroup=hemi_name,
+                                    showlegend=False,
+                                    hoverinfo="skip",
+                                ),
+                                row=1,
+                                col=1,
+                            )
+                            ky_arr = np.asarray(ky, dtype=float)
+                            kd_arr = np.asarray(kd, dtype=float)
+                            for q_v in (s["p25"], s["p75"]):
+                                d_q = float(np.interp(q_v, ky_arr, kd_arr))
+                                q_guide_xs.extend(
+                                    [x_sp - v_width * d_q, x_sp, None]
+                                )
+                                q_guide_ys.extend([q_v, q_v, None])
+
+                        for ry, rj, rd in zip(
+                            s["rain_y"], s["rain_j"], s["rain_d"]
+                        ):
+                            rain_xs.append(
+                                x_sp + 0.018 + rj * (0.018 + 0.044 * rd)
+                            )
+                            rain_ys.append(ry)
+
+                        iqr_xs.extend([x_sp, x_sp, None])
+                        iqr_ys.extend([s["p25"], s["p75"], None])
+
+                        for thr_v, thr_lbl, thr_dash in (
+                            (ep_u, "Upper Threshold", "dash"),
+                            (ep_l, "Lower Threshold", "dot"),
+                        ):
+                            if thr_v is not None:
+                                show_tl = not thr_legend_added
+                                thr_legend_added = True
+                                tx_seg = [x_sp - v_width * 0.92, x_sp + 0.072]
+                                fig_dist.add_trace(
+                                    go.Scatter(
+                                        x=tx_seg,
+                                        y=[thr_v, thr_v],
+                                        mode="lines",
+                                        line=dict(
+                                            color="rgba(255, 255, 255, 0.90)",
+                                            width=3.2,
+                                        ),
+                                        legendgroup="adbs_thr",
+                                        showlegend=False,
+                                        hoverinfo="skip",
+                                    ),
+                                    row=1,
+                                    col=1,
+                                )
+                                fig_dist.add_trace(
+                                    go.Scatter(
+                                        x=tx_seg,
+                                        y=[thr_v, thr_v],
+                                        mode="lines",
+                                        line=dict(
+                                            color=(
+                                                line_col
+                                                if is_bilat
+                                                else "#047857"
+                                            ),
+                                            width=1.6,
+                                            dash=thr_dash,
+                                        ),
+                                        opacity=0.88,
+                                        name="Episode aDBS Thresholds",
+                                        legendgroup="adbs_thr",
+                                        legendrank=30,
+                                        showlegend=show_tl,
+                                        customdata=[[hemi_name, h_lbl, thr_lbl]]
+                                        * 2,
+                                        hovertemplate=thr_ht,
+                                    ),
+                                    row=1,
+                                    col=1,
+                                )
+
+                    if q_guide_xs:
+                        fig_dist.add_trace(
+                            go.Scatter(
+                                x=q_guide_xs,
+                                y=q_guide_ys,
+                                mode="lines",
+                                line=dict(
+                                    color=st_pal["v_edge"],
+                                    width=1.0,
+                                    dash="dash",
+                                ),
+                                opacity=0.55,
+                                legendgroup=hemi_name,
+                                showlegend=False,
+                                hoverinfo="skip",
+                            ),
+                            row=1,
+                            col=1,
+                        )
+
+                    fig_dist.add_trace(
+                        go.Scatter(
+                            x=rain_xs,
+                            y=rain_ys,
+                            mode="markers",
+                            marker=dict(
+                                size=6.0,
+                                color=st_pal["rain"],
+                                line=dict(
+                                    color="rgba(255, 255, 255, 0.72)",
+                                    width=0.6,
+                                ),
+                            ),
+                            legendgroup=hemi_name,
+                            showlegend=False,
+                            hoverinfo="skip",
+                        ),
+                        row=1,
+                        col=1,
+                    )
+                    fig_dist.add_trace(
+                        go.Scatter(
+                            x=iqr_xs,
+                            y=iqr_ys,
+                            mode="lines",
+                            line=dict(color=line_col, width=5.0),
+                            legendgroup=hemi_name,
+                            showlegend=False,
+                            hoverinfo="skip",
+                        ),
+                        row=1,
+                        col=1,
+                    )
+                    x_pos = [idx + sp_off for idx, _, _, _, _ in stat_items]
+                    y_pos = [s["p50"] for _, _, s, _, _ in stat_items]
+                    conn_x: list[float | None] = []
+                    conn_y: list[float | None] = []
+                    for (idx, _, _, _, _), xp, yp in zip(
+                        stat_items, x_pos, y_pos
+                    ):
+                        if not use_episodes and idx == 4 and conn_x:
+                            conn_x.append(None)
+                            conn_y.append(None)
+                        conn_x.append(xp)
+                        conn_y.append(yp)
+                    fig_dist.add_trace(
+                        go.Scatter(
+                            x=conn_x,
+                            y=conn_y,
+                            mode="lines",
+                            line=dict(color=line_col, width=1.4, dash="dot"),
+                            legendgroup=hemi_name,
+                            showlegend=False,
+                            hoverinfo="skip",
+                        ),
+                        row=1,
+                        col=1,
+                    )
+                    fig_dist.add_trace(
+                        go.Scatter(
+                            x=x_pos,
+                            y=y_pos,
+                            mode="markers",
+                            marker=dict(
+                                size=10.0,
+                                symbol="circle",
+                                color="#FFFFFF",
+                                line=dict(color=line_col, width=2.7),
+                            ),
+                            name=f"{hemi_name} Hemisphere",
+                            legendgroup=hemi_name,
+                            legendrank=leg_rank,
+                            showlegend=True,
+                            customdata=[
+                                [
+                                    hemi_name,
+                                    lbl,
+                                    s["p25"],
+                                    s["p75"],
+                                    s["p10"],
+                                    s["p90"],
+                                    s["n"],
+                                ]
+                                for _, lbl, s, _, _ in stat_items
+                            ],
+                            hovertemplate=lfp_ht,
+                        ),
+                        row=1,
+                        col=1,
+                    )
+
+                amp_items = [
+                    (idx, lbl, s)
+                    for idx, lbl, s, _, _ in stat_items
+                    if s["amp_p50"] is not None
+                ]
+                if amp_items:
+                    adbs_amp_items = [
+                        (idx, lbl, s)
+                        for idx, lbl, s in amp_items
+                        if s["amp_pct_floor"] is not None
+                    ]
+                    if adbs_amp_items:
+                        abx_pos = [
+                            idx + bar_off for idx, _, _ in adbs_amp_items
+                        ]
+                        fl_v = [
+                            s["amp_pct_floor"] for _, _, s in adbs_amp_items
+                        ]
+                        mo_v = [s["amp_pct_mod"] for _, _, s in adbs_amp_items]
+                        ce_v = [s["amp_pct_ceil"] for _, _, s in adbs_amp_items]
+                        b_cd = [
+                            [
+                                hemi_name,
+                                lbl,
+                                s["amp_pct_ceil"],
+                                s["amp_pct_mod"],
+                                s["amp_pct_floor"],
+                                s["amp_p50"],
+                                s["amp_rail_min"],
+                                s["amp_rail_max"],
+                            ]
+                            for _, lbl, s in adbs_amp_items
+                        ]
+                        for seg_y, seg_base, seg_col in (
+                            (fl_v, [0.0] * len(adbs_amp_items), st_pal["b_fl"]),
+                            (mo_v, fl_v, st_pal["b_mo"]),
+                            (
+                                ce_v,
+                                [f + m for f, m in zip(fl_v, mo_v)],
+                                st_pal["b_ce"],
+                            ),
+                        ):
+                            fig_dist.add_trace(
+                                go.Bar(
+                                    x=abx_pos,
+                                    y=seg_y,
+                                    base=seg_base,
+                                    width=bar_w,
+                                    marker=dict(
+                                        color=seg_col,
+                                        line=dict(
+                                            color=st_pal["v_edge"], width=0.9
+                                        ),
+                                    ),
+                                    legendgroup=hemi_name,
+                                    showlegend=False,
+                                    customdata=b_cd,
+                                    hovertemplate=res_ht,
+                                ),
+                                row=1,
+                                col=2,
+                                secondary_y=False,
+                            )
+
+                    bx_pos = [idx + bar_off for idx, _, _ in amp_items]
+                    by_pos = [s["amp_p50"] for _, _, s in amp_items]
+                    bconn_x: list[float | None] = []
+                    bconn_y: list[float | None] = []
+                    a_rng_x: list[float | None] = []
+                    a_rng_y: list[float | None] = []
+                    a_iqr_x: list[float | None] = []
+                    a_iqr_y: list[float | None] = []
+                    for (idx, _, s), bxp, byp in zip(amp_items, bx_pos, by_pos):
+                        if not use_episodes and idx == 4 and bconn_x:
+                            bconn_x.append(None)
+                            bconn_y.append(None)
+                        bconn_x.append(bxp)
+                        bconn_y.append(byp)
+                        a_rng_x.extend([bxp, bxp, None])
+                        a_rng_y.extend([s["amp_p10"], s["amp_p90"], None])
+                        a_iqr_x.extend([bxp, bxp, None])
+                        a_iqr_y.extend([s["amp_p25"], s["amp_p75"], None])
+
+                    for rx_seq, ry_seq, w_halo, w_ink in (
+                        (a_rng_x, a_rng_y, 3.4, 1.4),
+                        (a_iqr_x, a_iqr_y, 6.2, 3.8),
+                    ):
+                        fig_dist.add_trace(
+                            go.Scatter(
+                                x=rx_seq,
+                                y=ry_seq,
+                                mode="lines",
+                                line=dict(
+                                    color="rgba(255, 255, 255, 0.90)",
+                                    width=w_halo,
+                                ),
+                                legendgroup=hemi_name,
+                                showlegend=False,
+                                hoverinfo="skip",
+                            ),
+                            row=1,
+                            col=2,
+                            secondary_y=any_amp_bars,
+                        )
+                        fig_dist.add_trace(
+                            go.Scatter(
+                                x=rx_seq,
+                                y=ry_seq,
+                                mode="lines",
+                                line=dict(color=line_col, width=w_ink),
+                                legendgroup=hemi_name,
+                                showlegend=False,
+                                hoverinfo="skip",
+                            ),
+                            row=1,
+                            col=2,
+                            secondary_y=any_amp_bars,
+                        )
+                    fig_dist.add_trace(
+                        go.Scatter(
+                            x=bconn_x,
+                            y=bconn_y,
+                            mode="lines",
+                            line=dict(
+                                color="rgba(255, 255, 255, 0.88)", width=4.0
+                            ),
+                            legendgroup=hemi_name,
+                            showlegend=False,
+                            hoverinfo="skip",
+                        ),
+                        row=1,
+                        col=2,
+                        secondary_y=any_amp_bars,
+                    )
+                    fig_dist.add_trace(
+                        go.Scatter(
+                            x=bconn_x,
+                            y=bconn_y,
+                            mode="lines",
+                            line=dict(color=line_col, width=1.8, dash="dot"),
+                            legendgroup=hemi_name,
+                            showlegend=False,
+                            hoverinfo="skip",
+                        ),
+                        row=1,
+                        col=2,
+                        secondary_y=any_amp_bars,
+                    )
+                    a_cd = [
+                        [
+                            hemi_name,
+                            lbl,
+                            (
+                                "Closed-Loop aDBS"
+                                if s["amp_pct_floor"] is not None
+                                else "Open-Loop cDBS"
+                            ),
+                            s["amp_p25"],
+                            s["amp_p75"],
+                            s["amp_p10"],
+                            s["amp_p90"],
+                        ]
+                        for _, lbl, s in amp_items
+                    ]
+                    fig_dist.add_trace(
+                        go.Scatter(
+                            x=bx_pos,
+                            y=by_pos,
+                            mode="markers",
+                            marker=dict(
+                                size=9.0,
+                                symbol="circle",
+                                color="#FFFFFF",
+                                line=dict(color=line_col, width=2.5),
+                            ),
+                            name=f"_{hemi_name}_amp_med",
+                            legendgroup=hemi_name,
+                            showlegend=False,
+                            customdata=a_cd,
+                            hovertemplate=amp_ht,
+                        ),
+                        row=1,
+                        col=2,
+                        secondary_y=any_amp_bars,
+                    )
+
+            if any_amp_bars:
+                for sw_lbl, sw_fill, sw_rank in (
+                    ("At Imin", "rgba(100, 116, 139, 0.18)", 40),
+                    ("Ramping", "rgba(100, 116, 139, 0.46)", 41),
+                    ("At Imax", "rgba(51, 65, 85, 0.82)", 42),
+                ):
+                    fig_dist.add_trace(
+                        go.Scatter(
+                            x=[None],
+                            y=[None],
+                            mode="markers",
+                            marker=dict(
+                                size=9,
+                                symbol="square",
+                                color=sw_fill,
+                                line=dict(color="#475569", width=0.9),
+                            ),
+                            name=sw_lbl,
+                            legendrank=sw_rank,
+                            showlegend=True,
+                            hoverinfo="skip",
+                        ),
+                        row=1,
+                        col=2,
+                        secondary_y=False,
+                    )
+
+            tick_vals = list(range(n_cats))
+            for col_i in (1, 2):
+                if not use_episodes:
+                    fig_dist.add_vline(
+                        x=3.5,
+                        line_width=1.2,
+                        line_dash="dash",
+                        line_color="#CBD5E1",
+                        row=1,
+                        col=col_i,
+                    )
+                fig_dist.update_xaxes(
+                    tickmode="array",
+                    tickvals=tick_vals,
+                    ticktext=cat_tick_labels,
+                    tickangle=0,
+                    range=[-0.48, n_cats - 0.52],
+                    showgrid=False,
+                    zeroline=False,
+                    showline=True,
+                    linecolor="#CBD5E1",
+                    tickfont=dict(size=11, color="#0F172A"),
+                    row=1,
+                    col=col_i,
+                )
+            fig_dist.update_yaxes(
+                title_text="LFP Power (a.u.)",
+                gridcolor="#EEF2F6",
+                gridwidth=1,
+                zeroline=False,
+                showline=True,
+                linecolor="#CBD5E1",
+                title_font=dict(size=12, color="#475569"),
+                tickfont=dict(size=11, color="#334155"),
+                row=1,
+                col=1,
+            )
+            if any_amp_bars:
+                fig_dist.update_yaxes(
+                    title_text="aDBS Limit Occupancy (%)",
+                    range=[0.0, 106.0],
+                    tickvals=[0, 25, 50, 75, 100],
+                    gridcolor="#EEF2F6",
+                    gridwidth=1,
+                    zeroline=False,
+                    showline=True,
+                    linecolor="#CBD5E1",
+                    title_font=dict(size=12, color="#475569"),
+                    tickfont=dict(size=11, color="#334155"),
+                    row=1,
+                    col=2,
+                    secondary_y=False,
+                )
+                fig_dist.update_yaxes(
+                    title_text="Stimulation Amplitude (mA)",
+                    showgrid=False,
+                    zeroline=False,
+                    showline=True,
+                    linecolor="#CBD5E1",
+                    title_font=dict(size=12, color="#475569"),
+                    tickfont=dict(size=11, color="#334155"),
+                    row=1,
+                    col=2,
+                    secondary_y=True,
+                )
+            else:
+                fig_dist.update_yaxes(
+                    title_text="Stimulation Amplitude (mA)",
+                    gridcolor="#EEF2F6",
+                    gridwidth=1,
+                    zeroline=False,
+                    showline=True,
+                    linecolor="#CBD5E1",
+                    title_font=dict(size=12, color="#475569"),
+                    tickfont=dict(size=11, color="#334155"),
+                    row=1,
+                    col=2,
+                    secondary_y=False,
+                )
+            for ann in fig_dist.layout.annotations:
+                ann.font = dict(size=13, color="#0F172A")
+                ann.y = 1.04
+            fig_dist.update_layout(
+                height=390,
+                barmode="overlay",
+                plot_bgcolor="#FFFFFF",
+                paper_bgcolor="#FFFFFF",
+                margin=dict(t=76, b=54, l=64, r=62),
+                hoverlabel=dict(namelength=-1),
+                legend=dict(
+                    orientation="h",
+                    yanchor="bottom",
+                    y=1.15,
+                    xanchor="center",
+                    x=0.5,
+                    bgcolor="rgba(0, 0, 0, 0)",
+                    borderwidth=0,
+                    font=dict(size=12, color="#0F172A"),
+                ),
+            )
+            self._render_and_capture_plotly(
+                fig_dist,
+                width="stretch",
+                key=key + "_dist_shift_chart",
+                config=PLOTLY_CONFIG,
+            )
+
+            for hemi_name in active_hemis:
+                h_info = hemi_map[hemi_name]
+                ts = h_info["tuning_summary"]
+                chips = [f"n = {h_info['n_samples']} bins"]
+                if ts["sleep_drop_pct"] is not None:
+                    chips.append(f"Night ΔP50 {ts['sleep_drop_pct']:+.1f}%")
+                if ts["delta_awake_p50_pct"] is not None:
+                    chips.append(
+                        f"Episode Awake ΔP50 {ts['delta_awake_p50_pct']:+.1f}%"
+                    )
+                if ts["delta_awake_amp_p50"] is not None:
+                    chips.append(
+                        f"Episode ΔmA {ts['delta_awake_amp_p50']:+.2f} mA"
+                    )
+                if ts["afternoon_tail_ratio"] is not None:
+                    chips.append(
+                        "Afternoon/Morning P90 "
+                        f"{ts['afternoon_tail_ratio']:.2f}×"
+                    )
+                note_en = self._DIST_TUNING_NOTES[ts["tuning_code"]]
+                chips_str = " · ".join(chips)
+                st.caption(
+                    f":material/tune: **{hemi_name}** ({chips_str}) — {note_en}"
+                )
+
     @staticmethod
     def extract_recording_sessions(
         plotting_data, gap_threshold_hours=24.0, min_points=2
@@ -1504,7 +2411,39 @@ class TimelineViewMixin(ViewMixinHost):
         )
 
     @staticmethod
-    def _compute_amp_axis_params(hemi_data, x_range=None):
+    def _collect_window_amp_limit_values(hemi_data, x_range=None) -> list:
+        """Collect finite programmed aDBS Imin/Imax values within x_range."""
+        vals: list[float] = []
+        x_bounds = None
+        if x_range is not None:
+            t0 = pd.to_datetime(x_range[0], utc=True, errors="coerce")
+            t1 = pd.to_datetime(x_range[1], utc=True, errors="coerce")
+            if pd.notna(t0) and pd.notna(t1):
+                x_bounds = (t0, t1)
+        for x_key, y_key in (
+            ("UpperAmpLimitX", "UpperAmpLimitY"),
+            ("LowerAmpLimitX", "LowerAmpLimitY"),
+        ):
+            xs = hemi_data.get(x_key) or []
+            ys = hemi_data.get(y_key) or []
+            for dt, v in zip(xs, ys):
+                if v is None or (isinstance(v, float) and np.isnan(v)):
+                    continue
+                if x_bounds is not None and dt is not None:
+                    pdt = (
+                        dt
+                        if hasattr(dt, "tzinfo") and dt.tzinfo is not None
+                        else pd.to_datetime(dt, utc=True)
+                    )
+                    if not x_bounds[0] <= pdt <= x_bounds[1]:
+                        continue
+                vals.append(float(v))
+        return vals
+
+    @staticmethod
+    def _compute_amp_axis_params(
+        hemi_data, x_range=None, show_amp_limits: bool = False
+    ):
         """
         Compute dynamic amplitude Y-axis scaling for the presented time window.
         If no 0.0 mA is present in the presented window, frames tightly around
@@ -1557,10 +2496,19 @@ class TimelineViewMixin(ViewMixinHost):
                 if a is not None and not (isinstance(a, float) and np.isnan(a))
             ]
 
+        if show_amp_limits:
+            presented_amps.extend(
+                TimelineViewMixin._collect_window_amp_limit_values(
+                    hemi_data, x_range
+                )
+            )
+
         return TimelineViewMixin._amp_axis_params_from_values(presented_amps)
 
     @staticmethod
-    def _compute_combined_amp_axis_params(plotting_data, x_range=None):
+    def _compute_combined_amp_axis_params(
+        plotting_data, x_range=None, show_amp_limits: bool = False
+    ):
         all_presented = []
         for h in plotting_data:
             amps = h.get("Amplitude", [])
@@ -1600,6 +2548,12 @@ class TimelineViewMixin(ViewMixinHost):
                         if a is not None
                         and not (isinstance(a, float) and np.isnan(a))
                     ]
+                )
+            if show_amp_limits:
+                all_presented.extend(
+                    TimelineViewMixin._collect_window_amp_limit_values(
+                        h, x_range
+                    )
                 )
 
         if not all_presented:
@@ -2181,6 +3135,7 @@ class TimelineViewMixin(ViewMixinHost):
         present_hemis=None,
         show_rolling_trend=True,
         show_thresholds=True,
+        show_amp_limits=False,
         has_adaptive=False,
         smooth_window="24h",
         smooth_method="median",
@@ -2265,6 +3220,24 @@ class TimelineViewMixin(ViewMixinHost):
                     stroke_color=lo_leg_col,
                     dasharray="2.5,2.5",
                     item_label="Lower Threshold",
+                )
+            )
+
+        if show_amp_limits:
+            legend_items.append(
+                render_html_template(
+                    ui_frags["tl_legend_line_item"],
+                    stroke_color="#334155",
+                    dasharray="5,3",
+                    item_label="Imax Limit",
+                )
+            )
+            legend_items.append(
+                render_html_template(
+                    ui_frags["tl_legend_line_item"],
+                    stroke_color="#64748B",
+                    dasharray="2.5,2.5",
+                    item_label="Imin Limit",
                 )
             )
 
@@ -2547,6 +3520,7 @@ class TimelineViewMixin(ViewMixinHost):
         selected_events=None,
         use_subplots=True,
         show_thresholds=True,
+        show_amp_limits=False,
         show_rolling_trend=True,
         smooth_window="24h",
         smooth_method="median",
@@ -2712,7 +3686,7 @@ class TimelineViewMixin(ViewMixinHost):
         stats_a = compute_stats(session_a)
         stats_b = compute_stats(session_b)
 
-        # ── Automatic Sensing Mode / Frequency / Contact Consistency Audit ──
+        # ── Automatic Integration Scale / Frequency / Contact Audit ──
         mismatch_messages = []
         hemi_consistency_badge = {}
         for h_name in sorted(set(stats_a.keys()) | set(stats_b.keys())):
@@ -2721,6 +3695,12 @@ class TimelineViewMixin(ViewMixinHost):
             chs_a, chs_b = sa.get("channels", []), sb.get("channels", [])
             fqs_a, fqs_b = sa.get("frequencies", []), sb.get("frequencies", [])
             mds_a, mds_b = sa.get("modes", []), sb.get("modes", [])
+            scale_a = list(
+                dict.fromkeys(self._canonical_lfp_scale_mode(m) for m in mds_a)
+            )
+            scale_b = list(
+                dict.fromkeys(self._canonical_lfp_scale_mode(m) for m in mds_b)
+            )
             diffs = []
             if chs_a and chs_b and set(chs_a) != set(chs_b):
                 diffs.append(
@@ -2758,19 +3738,20 @@ class TimelineViewMixin(ViewMixinHost):
                         "`)"
                     )
                 )
-            if mds_a and mds_b and set(mds_a) != set(mds_b):
+            if scale_a and scale_b and set(scale_a) != set(scale_b):
                 diffs.append(
                     (
-                        "Adaptive / FFT Mode (`"
-                        f"{'/'.join(mds_a)}"
+                        "On-Chip Integration Scale (`"
+                        f"{' · '.join(tr_text(s) for s in scale_a)}"
                         "` → `"
-                        f"{'/'.join(mds_b)}"
+                        f"{' · '.join(tr_text(s) for s in scale_b)}"
                         "`)"
                     )
                 )
-            elif len(mds_a) > 1 or len(mds_b) > 1:
+            elif len(scale_a) > 1 or len(scale_b) > 1:
                 diffs.append(
-                    f"Intra-Episode Mode Switch (`{'/'.join(mds_a or mds_b)}`)"
+                    "Intra-Episode Integration Scale Switch (`"
+                    f"{' · '.join(tr_text(s) for s in (scale_a or scale_b))}`)"
                 )
             if diffs:
                 mismatch_messages.append(
@@ -2789,19 +3770,20 @@ class TimelineViewMixin(ViewMixinHost):
             st.warning(
                 (
                     "**:material/warning: Cross-Episode LFP Scale Warning "
-                    "(Sensing Mode / Frequency / Contact Mismatch Detected)**  "
-                    "\n"
+                    "(Integration Scale / Frequency / Contact Mismatch "
+                    "Detected)**  \n"
                 )
                 + "  \n".join(f"- {m}" for m in mismatch_messages)
                 + (
                     "  \n"
-                    "*Per Medtronic Percept™ PC/RC technical specifications, "
-                    "raw `a.u.` LFP power values across different Threshold "
-                    "Modes (`256-pt` vs. `64-pt` FFT bin width), different "
-                    "center frequencies (`FrequencyInHertz`), or different "
-                    "sensing contact pairs integrate different spectral bins "
-                    "and are not directly comparable on an absolute `a.u.` "
-                    "scale.*"
+                    "*Although Timeline `LFPTrendLogs` exports 10-minute "
+                    "scalar `a.u.` values rather than full spectra, the "
+                    "implanted Percept™ ASIC accumulates those scalars using "
+                    "different on-chip bin widths (`256-pt` Standard/Dual vs. "
+                    "`64-pt` Fast Single-Threshold), center frequencies "
+                    "(`FrequencyInHertz`), or sensing contact pairs — making "
+                    "raw `a.u.` amplitudes not directly comparable across "
+                    "mismatched configurations.*"
                 )
             )
         else:
@@ -2810,7 +3792,7 @@ class TimelineViewMixin(ViewMixinHost):
                     ":green-badge[✓ Matched Sensing Configuration] Both "
                     "compared episodes share identical Sensing Contacts, "
                     "Configured Center Frequency (`FrequencyInHertz`), and "
-                    "On-Chip FFT Mode."
+                    "On-Chip Integration Scale."
                 )
             )
 
@@ -2826,6 +3808,7 @@ class TimelineViewMixin(ViewMixinHost):
             present_hemis=list(stats_a.keys()) or ["Left", "Right"],
             show_rolling_trend=show_rolling_trend,
             show_thresholds=show_thresholds,
+            show_amp_limits=show_amp_limits,
             has_adaptive=has_adaptive,
             smooth_window=smooth_window,
             smooth_method=smooth_method,
@@ -2897,6 +3880,7 @@ class TimelineViewMixin(ViewMixinHost):
                 events=selected_events,
                 use_subplots=use_subplots,
                 show_thresholds=show_thresholds,
+                show_amp_limits=show_amp_limits,
                 x_range=range_a,
                 show_rangeslider=False,
                 show_rolling_trend=show_rolling_trend,
@@ -2955,6 +3939,7 @@ class TimelineViewMixin(ViewMixinHost):
                 events=selected_events,
                 use_subplots=use_subplots,
                 show_thresholds=show_thresholds,
+                show_amp_limits=show_amp_limits,
                 x_range=range_b,
                 show_rangeslider=False,
                 show_rolling_trend=show_rolling_trend,
@@ -3064,12 +4049,98 @@ class TimelineViewMixin(ViewMixinHost):
                 pd.DataFrame(delta_rows), key=f"{key}_episode_delta"
             )
 
+    @staticmethod
+    def _add_amp_limit_traces(
+        fig,
+        hemisphere_data: dict,
+        hemi_cap: str,
+        row_amp: int | None,
+        legend_state: list[bool],
+        use_subplots: bool,
+    ) -> None:
+        """Overlay programmed aDBS Imax/Imin dashed rails on Amplitude axis."""
+        specs = (
+            (
+                "UpperAmpLimitX",
+                "UpperAmpLimitY",
+                "Imax Limit",
+                "upper_amp_limit",
+                45,
+                "#334155",
+                "6px,4px",
+                0,
+            ),
+            (
+                "LowerAmpLimitX",
+                "LowerAmpLimitY",
+                "Imin Limit",
+                "lower_amp_limit",
+                95,
+                "#64748B",
+                "dot",
+                1,
+            ),
+        )
+        for xk, yk, lbl, lgrp, lrank, col, dash_s, st_idx in specs:
+            x_raw = hemisphere_data.get(xk)
+            y_raw = hemisphere_data.get(yk)
+            if not x_raw or not y_raw:
+                continue
+            x_arr = np.array(
+                [
+                    dt.isoformat() if hasattr(dt, "isoformat") else dt
+                    for dt in x_raw
+                ],
+                dtype=object,
+            )
+            y_arr = pd.to_numeric(pd.Series(y_raw), errors="coerce").to_numpy(
+                dtype=np.float64
+            )
+            trace_kw: dict = {} if use_subplots else {"yaxis": "y2"}
+            add_kw: dict = {"row": row_amp, "col": 1} if use_subplots else {}
+            fig.add_trace(
+                go.Scatter(
+                    x=x_arr,
+                    y=y_arr,
+                    mode="lines",
+                    name=f"_{hemi_cap}_{lgrp}_halo",
+                    showlegend=False,
+                    hoverinfo="skip",
+                    line=dict(color="rgba(255, 255, 255, 0.90)", width=4.2),
+                    connectgaps=False,
+                    **trace_kw,
+                ),
+                **add_kw,
+            )
+            fig.add_trace(
+                go.Scatter(
+                    x=x_arr,
+                    y=y_arr,
+                    mode="lines",
+                    name=lbl if use_subplots else f"{hemi_cap} - {lbl}",
+                    legendgroup=lgrp,
+                    legendrank=lrank,
+                    showlegend=(not legend_state[st_idx])
+                    if use_subplots
+                    else True,
+                    line=dict(color=col, width=2.0, dash=dash_s),
+                    connectgaps=False,
+                    hovertemplate=(
+                        f"<b>{hemi_cap} {lbl}</b>: %{{y:.2f}} mA<extra></extra>"
+                    ),
+                    **trace_kw,
+                ),
+                **add_kw,
+            )
+            legend_state[st_idx] = True
+
     def display_lfp_trend_logs(
         self,
         plotting_data,
         events=None,
         use_subplots=False,
         show_thresholds=True,
+        show_amp_limits=False,
         x_range=None,
         show_rangeslider=False,
         show_rolling_trend=True,
@@ -3268,11 +4339,12 @@ class TimelineViewMixin(ViewMixinHost):
         active_style = get_active_plot_style(st.session_state)
         cb_safe_cache = is_colorblind_safe_active()
         fig_cache_key = (
-            "v14_clinical_timeline_palette",
+            "v16_clinical_timeline_palette",
             base_data_key,
             len(plotting_data),
             use_subplots,
             show_thresholds,
+            bool(show_amp_limits),
             show_rangeslider,
             show_rolling_trend,
             smooth_window,
@@ -3358,7 +4430,7 @@ class TimelineViewMixin(ViewMixinHost):
                             hemi_name, hemi_data, x_range=x_range
                         )
                     amp_axis_params = self._compute_amp_axis_params(
-                        hemi_data, x_range
+                        hemi_data, x_range, show_amp_limits=show_amp_limits
                     )
                     fig.update_yaxes(**amp_axis_params, row=amp_row, col=1)
             else:
@@ -3367,7 +4439,7 @@ class TimelineViewMixin(ViewMixinHost):
                 )
                 fig.update_yaxes(**lfp_axis_params)
                 amp_axis_params = self._compute_combined_amp_axis_params(
-                    plotting_data, x_range
+                    plotting_data, x_range, show_amp_limits=show_amp_limits
                 )
                 fig.update_layout(
                     yaxis2=dict(
@@ -3461,6 +4533,7 @@ class TimelineViewMixin(ViewMixinHost):
         )
         upper_thresh_legend_added = False
         lower_thresh_legend_added = False
+        amp_lim_legend_state = [False, False]
         # collected for high-performance batch addition to fig.layout.shapes
         adaptive_shapes = []
         src_label_cache = {}
@@ -3766,6 +4839,15 @@ class TimelineViewMixin(ViewMixinHost):
                 if rolling_trace is not None:
                     fig.add_trace(rolling_trace, row=row_lfp, col=1)
                 fig.add_trace(amp_trace, row=row_amp, col=1)
+                if show_amp_limits:
+                    self._add_amp_limit_traces(
+                        fig,
+                        hemisphere_data,
+                        hemi_cap,
+                        row_amp,
+                        amp_lim_legend_state,
+                        use_subplots=True,
+                    )
 
                 # Add dynamic Upper/Lower threshold line segments if enabled and
                 # available (with white under-halo so they remain visible over
@@ -4119,6 +5201,15 @@ class TimelineViewMixin(ViewMixinHost):
                         showlegend=False,
                     )
                 fig.add_trace(amp_trace)
+                if show_amp_limits:
+                    self._add_amp_limit_traces(
+                        fig,
+                        hemisphere_data,
+                        hemi_cap,
+                        None,
+                        amp_lim_legend_state,
+                        use_subplots=False,
+                    )
                 # Collect and merge contiguous adaptive intervals if present
                 # (merged plot)
                 if hemisphere_data.get("adaptive_stamp"):
@@ -4167,7 +5258,7 @@ class TimelineViewMixin(ViewMixinHost):
                             dict(
                                 type="rect",
                                 xref="x",
-                                yref="paper",
+                                yref="y domain",
                                 x0=s_dt,
                                 x1=e_dt,
                                 y0=0,
@@ -4205,44 +5296,51 @@ class TimelineViewMixin(ViewMixinHost):
             rangebreaks_list, gap_spans = self._compute_collapsed_gap_breaks(
                 plotting_data, all_datetimes
             )
-            div_xref = (
-                f"x{len(present_hemis) * 2}"
-                if (use_subplots and len(present_hemis) * 2 > 1)
-                else "x"
+            gap_row_refs: list[tuple[str, str]] = (
+                [
+                    (
+                        "x" if r_i == 1 else f"x{r_i}",
+                        "y domain" if r_i == 1 else f"y{r_i} domain",
+                    )
+                    for r_i in range(1, len(present_hemis) * 2 + 1)
+                ]
+                if use_subplots
+                else [("x", "y domain")]
             )
             for g_start_iso, g_end_iso in gap_spans:
-                adaptive_shapes.append(
-                    dict(
-                        type="rect",
-                        xref=div_xref,
-                        yref="paper",
-                        x0=g_start_iso,
-                        x1=g_end_iso,
-                        y0=0.0,
-                        y1=1.0,
-                        layer="below",
-                        fillcolor="rgba(241, 245, 249, 0.86)",
-                        line=dict(width=0),
-                    )
-                )
-                for b_iso in (g_start_iso, g_end_iso):
+                for g_xref, g_yref in gap_row_refs:
                     adaptive_shapes.append(
                         dict(
-                            type="line",
-                            xref=div_xref,
-                            yref="paper",
-                            x0=b_iso,
-                            x1=b_iso,
+                            type="rect",
+                            xref=g_xref,
+                            yref=g_yref,
+                            x0=g_start_iso,
+                            x1=g_end_iso,
                             y0=0.0,
                             y1=1.0,
-                            layer="above",
-                            line=dict(
-                                color="rgba(148, 163, 184, 0.78)",
-                                width=1.25,
-                                dash="dash",
-                            ),
+                            layer="below",
+                            fillcolor="rgba(241, 245, 249, 0.86)",
+                            line=dict(width=0),
                         )
                     )
+                    for b_iso in (g_start_iso, g_end_iso):
+                        adaptive_shapes.append(
+                            dict(
+                                type="line",
+                                xref=g_xref,
+                                yref=g_yref,
+                                x0=b_iso,
+                                x1=b_iso,
+                                y0=0.0,
+                                y1=1.0,
+                                layer="below",
+                                line=dict(
+                                    color="rgba(148, 163, 184, 0.72)",
+                                    width=1.2,
+                                    dash="dash",
+                                ),
+                            )
+                        )
             if gap_spans and show_legend:
                 gap_legend_trace = go.Scatter(
                     x=[None],
@@ -4360,7 +5458,7 @@ class TimelineViewMixin(ViewMixinHost):
                 # Resolve amplitude axis parameters dynamically for the
                 # presented episode / window
                 amp_axis_params = self._compute_amp_axis_params(
-                    hemi_data, x_range
+                    hemi_data, x_range, show_amp_limits=show_amp_limits
                 )
 
                 amp_y_kwargs = dict(
@@ -4471,7 +5569,7 @@ class TimelineViewMixin(ViewMixinHost):
             )
 
             amp_axis_params = self._compute_combined_amp_axis_params(
-                plotting_data, x_range
+                plotting_data, x_range, show_amp_limits=show_amp_limits
             )
             yaxis2_kwargs = dict(
                 title=dict(text="Amplitude (mA)", font=dict(color="black")),
@@ -4727,9 +5825,288 @@ class TimelineViewMixin(ViewMixinHost):
         }
 
     @staticmethod
+    def _build_amp_coupling_html(h_info: dict, ui_frags: dict[str, str]) -> str:
+        """Render the 3-metric Stimulation Output Coupling (mA) strip."""
+        raw_ac = h_info.get("amp_coupling")
+        amp_c = raw_ac if isinstance(raw_ac, dict) else {}
+        if not amp_c.get("available"):
+            return ""
+
+        amp_hdr_txt = html.escape(tr_text("Stimulation Output Coupling (mA)"))
+        lim_src = str(amp_c.get("limits_source") or "none")
+        lo_lim = amp_c.get("lower_limit_ma")
+        up_lim = amp_c.get("upper_limit_ma")
+        limit_epochs = amp_c.get("limit_epochs") or []
+        is_reprog_lim = bool(
+            amp_c.get("limits_reprogrammed") and len(limit_epochs) >= 2
+        )
+        if (
+            lim_src == "hardware_limits"
+            and lo_lim is not None
+            and up_lim is not None
+        ):
+            lim_badge_cls = "dbs-residency-amp-lim-badge"
+            if is_reprog_lim:
+                lo_seq: list[float] = []
+                hi_seq: list[float] = []
+                for ep in limit_epochs:
+                    ev_lo = float(ep["lower_limit_ma"])
+                    ev_hi = float(ep["upper_limit_ma"])
+                    if not lo_seq or lo_seq[-1] != ev_lo:
+                        lo_seq.append(ev_lo)
+                    if not hi_seq or hi_seq[-1] != ev_hi:
+                        hi_seq.append(ev_hi)
+                lo_s = " → ".join(f"{v:.2f}" for v in lo_seq)
+                hi_s = " → ".join(f"{v:.2f}" for v in hi_seq)
+                lim_raw = f"Imin {lo_s} · Imax {hi_s} mA"
+            else:
+                lim_raw = (
+                    f"Imin {float(lo_lim):.2f} – Imax {float(up_lim):.2f} mA"
+                )
+            lim_badge_html = (
+                html.escape(tr_text(lim_raw))
+                .replace("Imin", "I<sub>min</sub>")
+                .replace("Imax", "I<sub>max</sub>")
+            )
+        else:
+            lim_badge_cls = (
+                "dbs-residency-amp-lim-badge "
+                "dbs-residency-amp-lim-badge--neutral"
+            )
+            lim_badge_html = (
+                html.escape(tr_text("No Imin / Imax Configured"))
+                .replace("Imin", "I<sub>min</sub>")
+                .replace("Imax", "I<sub>max</sub>")
+            )
+
+        aw_mean = amp_c.get("awake_mean_ma")
+        aw_med = amp_c.get("awake_median_ma")
+        adbs_aw = amp_c.get("adbs_awake_mean_ma")
+        cdbs_aw = amp_c.get("cdbs_awake_mean_ma")
+        all_mean = float(amp_c.get("all_24h_mean_ma") or 0.0)
+        m1_lbl = html.escape(tr_text("Mean Awake mA"))
+        if aw_mean is not None and aw_med is not None:
+            m1_val = html.escape(f"{float(aw_mean):.2f} mA")
+            if adbs_aw is not None and cdbs_aw is not None:
+                m1_sub = html.escape(
+                    tr_text(
+                        f"aDBS {float(adbs_aw):.2f} · "
+                        f"cDBS {float(cdbs_aw):.2f} mA"
+                    )
+                )
+            else:
+                m1_sub = html.escape(
+                    tr_text(
+                        f"Median {float(aw_med):.2f} · 24h {all_mean:.2f} mA"
+                    )
+                )
+        else:
+            m1_val = "—"
+            m1_sub = html.escape(tr_text(f"24h Mean {all_mean:.2f} mA"))
+
+        if lim_src == "hardware_limits":
+            m2_lbl = (
+                html.escape(tr_text("Imax / Imin Pinning"))
+                .replace("Imin", "I<sub>min</sub>")
+                .replace("Imax", "I<sub>max</sub>")
+            )
+            aw_imax = amp_c.get("awake_pct_at_imax")
+            aw_imin = amp_c.get("awake_pct_at_imin")
+            aw_mod = amp_c.get("awake_pct_modulating")
+            if (
+                aw_imax is not None
+                and aw_imin is not None
+                and aw_mod is not None
+            ):
+                m2_val = html.escape(
+                    f"{float(aw_imax):.1f}% / {float(aw_imin):.1f}%"
+                )
+                aw_span_m2 = finite_float_val(amp_c.get("awake_span_ma"))
+                n_aw_m2 = int(finite_float_val(amp_c.get("n_amp_awake")) or 0)
+                if (
+                    n_aw_m2 >= 2
+                    and aw_span_m2 is not None
+                    and aw_span_m2 >= 0.25
+                ):
+                    m2_sub_raw = f"{float(aw_mod):.1f}% actively modulating"
+                else:
+                    span_disp = 0.0 if aw_span_m2 is None else aw_span_m2
+                    m2_sub_raw = (
+                        f"{float(aw_mod):.1f}% between limits "
+                        f"(Δ {span_disp:.2f} mA)"
+                    )
+                m2_sub = html.escape(tr_text(m2_sub_raw))
+            else:
+                all_imax = float(amp_c.get("all_24h_pct_at_imax") or 0.0)
+                all_imin = float(amp_c.get("all_24h_pct_at_imin") or 0.0)
+                m2_val = "—"
+                m2_sub = (
+                    html.escape(
+                        tr_text(
+                            f"24h: {all_imax:.1f}% Imax · {all_imin:.1f}% Imin"
+                        )
+                    )
+                    .replace("Imin", "I<sub>min</sub>")
+                    .replace("Imax", "I<sub>max</sub>")
+                )
+        else:
+            m2_lbl = html.escape(tr_text("Awake mA Range"))
+            aw_min = amp_c.get("awake_min_ma")
+            aw_max = amp_c.get("awake_max_ma")
+            aw_span = amp_c.get("awake_span_ma")
+            if (
+                aw_min is not None
+                and aw_max is not None
+                and aw_span is not None
+            ):
+                m2_val = html.escape(
+                    f"{float(aw_min):.2f}–{float(aw_max):.2f} mA"
+                )
+                m2_sub = html.escape(tr_text(f"Span Δ {float(aw_span):.2f} mA"))
+            else:
+                m2_val = "—"
+                m2_sub = html.escape(tr_text("No awake mA bins"))
+
+        raw_ah = h_info.get("awake_hours")
+        hr_lo = (
+            int(raw_ah[0]) % 24
+            if isinstance(raw_ah, (tuple, list)) and len(raw_ah) >= 2
+            else 8
+        )
+        hr_hi = (
+            int(raw_ah[1]) % 24
+            if isinstance(raw_ah, (tuple, list)) and len(raw_ah) >= 2
+            else 22
+        )
+        m3_lbl = html.escape(tr_text(f"Sleep mA Δ ({hr_hi:02d}–{hr_lo:02d}h)"))
+        slp_red = amp_c.get("sleep_reduction_pct")
+        slp_mean = amp_c.get("sleep_mean_ma")
+        if slp_red is not None and slp_mean is not None:
+            red_f = float(slp_red)
+            m3_val = html.escape(f"{red_f:+.1f}%")
+            m3_val_cls = (
+                "dbs-residency-amp-val--saving"
+                if red_f <= -5.0
+                else "dbs-residency-amp-val--neutral"
+            )
+            m3_sub = html.escape(
+                tr_text(f"Night Mean {float(slp_mean):.2f} mA")
+            )
+        else:
+            m3_val = "—"
+            m3_val_cls = "dbs-residency-amp-val--neutral"
+            m3_sub = html.escape(
+                tr_text(f"Night Mean {float(slp_mean):.2f} mA")
+                if slp_mean is not None
+                else tr_text("No night mA bins")
+            )
+
+        epoch_split_html = ""
+        if is_reprog_lim:
+            ep_parts: list[str] = []
+            for ep in limit_epochs:
+                ep_lo = float(ep["lower_limit_ma"])
+                ep_hi = float(ep["upper_limit_ma"])
+                p_hi = ep.get("pct_at_imax_awake")
+                if p_hi is not None:
+                    seg_txt = tr_text(
+                        f"{ep_lo:.2f}–{ep_hi:.2f} mA "
+                        f"({float(p_hi):.1f}% At Imax, "
+                        f"{int(ep['n_bins_awake'])} bins)"
+                    )
+                else:
+                    seg_txt = tr_text(
+                        f"{ep_lo:.2f}–{ep_hi:.2f} mA "
+                        f"({int(ep['n_bins_24h'])} bins)"
+                    )
+                ep_parts.append(
+                    html.escape(seg_txt).replace("Imax", "I<sub>max</sub>")
+                )
+            ep_lbl = html.escape(tr_text("Limit reprogrammed:"))
+            epoch_split_html = (
+                '<div class="dbs-residency-epoch-note">'
+                f"<b>{ep_lbl}</b> {' → '.join(ep_parts)}"
+                "</div>"
+            )
+
+        prov_raw = str(amp_c.get("limit_provenance_note") or "").strip()
+        if prov_raw:
+            prov_lbl = html.escape(tr_text("Limit Provenance:"))
+            prov_loc = (
+                html.escape(tr_text(prov_raw))
+                .replace("Imin", "I<sub>min</sub>")
+                .replace("Imax", "I<sub>max</sub>")
+            )
+            prov_note_html = (
+                '<div class="dbs-residency-prov-note">'
+                f"<b>{prov_lbl}</b> {prov_loc}"
+                "</div>"
+            )
+        else:
+            prov_note_html = ""
+
+        c_note = str(amp_c.get("coupling_note") or "").strip()
+        if c_note:
+            latch_lbl = html.escape(tr_text("Output Coupling Pattern:"))
+            c_note_loc = (
+                html.escape(tr_text(c_note))
+                .replace("Imin", "I<sub>min</sub>")
+                .replace("Imax", "I<sub>max</sub>")
+            )
+            latch_alert_html = (
+                '<div class="dbs-residency-latch-alert">'
+                f"<b>{latch_lbl}</b> {c_note_loc}"
+                "</div>"
+            )
+        else:
+            latch_alert_html = ""
+
+        return render_html_template(
+            ui_frags["residency_amp_coupling_strip"],
+            amp_hdr_txt=amp_hdr_txt,
+            lim_badge_cls=lim_badge_cls,
+            lim_badge_html=lim_badge_html,
+            m1_lbl=m1_lbl,
+            m1_val=m1_val,
+            m1_sub=m1_sub,
+            m2_lbl=m2_lbl,
+            m2_val=m2_val,
+            m2_sub=m2_sub,
+            m3_lbl=m3_lbl,
+            m3_val=m3_val,
+            m3_val_cls=m3_val_cls,
+            m3_sub=m3_sub,
+            epoch_split_html=epoch_split_html,
+            prov_note_html=prov_note_html,
+            latch_alert_html=latch_alert_html,
+        )
+
+    @staticmethod
+    def _build_guidance_html(h_info: dict) -> str:
+        """Render exception-only Signal Pattern footer when non-empty."""
+        guidance_raw = (
+            str(h_info.get("clinical_guidance") or "").replace("✓", "").strip()
+        )
+        if not guidance_raw:
+            return ""
+        cal_note_lbl = html.escape(tr_text("Signal Pattern:"))
+        guidance_loc = (
+            html.escape(tr_text(guidance_raw))
+            .replace("Imin", "I<sub>min</sub>")
+            .replace("Imax", "I<sub>max</sub>")
+        )
+        return (
+            '<div class="dbs-residency-guidance">'
+            f"<b>{cal_note_lbl}</b> {guidance_loc}"
+            "</div>"
+        )
+
+    @classmethod
     def _build_bilateral_residency_html(
+        cls,
         hemi_map: dict,
         colorblind_safe: bool | None = None,
+        prop_hemis: dict | None = None,
     ) -> str:
         """Render side-by-side bilateral threshold zone residency cards."""
         cb_safe = (
@@ -4743,14 +6120,25 @@ class TimelineViewMixin(ViewMixinHost):
         )
         regime_labels = {
             "closed_loop_adbs": "Observed Closed-Loop aDBS",
-            "simulated_custom_on_adbs": "Simulated Candidate Bounds",
-            "reprogrammed_closed_loop_adbs": "Multi-Epoch aDBS Projection",
-            "mixed_cdbs_adbs": "Mixed cDBS + aDBS Projection",
-            "counterfactual_cdbs": "Open-Loop cDBS Projection",
+            "simulated_custom_on_adbs": "Static Reference Overlay",
+            "reprogrammed_closed_loop_adbs": "Multi-Epoch Reference Overlay",
+            "mixed_cdbs_adbs": "Mixed cDBS + aDBS Overlay",
+            "counterfactual_cdbs": "Open-Loop Reference Overlay",
         }
+        ui_frags = load_html_fragments("templates/ui_components.html")
+        prop_map = prop_hemis if isinstance(prop_hemis, dict) else {}
         cards: list[str] = []
         for hemi in ordered_keys:
             h_info = hemi_map[hemi]
+            if not isinstance(h_info, dict):
+                continue
+            if bool(h_info.get("is_unconfigured_baseline")):
+                cards.append(
+                    cls._build_unconfigured_cdbs_card_html(
+                        hemi, h_info, prop_map.get(hemi, {}), ui_frags
+                    )
+                )
+                continue
             is_left = str(hemi).lower().startswith("l")
             hemi_mod = "left" if is_left else "right"
             hemi_short = "L" if is_left else "R"
@@ -4765,7 +6153,7 @@ class TimelineViewMixin(ViewMixinHost):
             )
             regime_raw = regime_labels.get(
                 regime,
-                "Open-Loop cDBS Projection"
+                "Static Reference Overlay"
                 if is_sim
                 else "Observed Closed-Loop aDBS",
             )
@@ -4784,9 +6172,16 @@ class TimelineViewMixin(ViewMixinHost):
             mon_lbl = tr_text(
                 str(h_info.get("monitor_band_label") or "").strip()
             )
+            tz_lbl = str(
+                h_info.get("utc_offset_label")
+                or st.session_state.get(KEY_DISPLAY_TZ_LABEL)
+                or ""
+            ).strip()
             meta_txt = tr_text(f"Lower {lo_t:.1f} · Upper {up_t:.1f} a.u.")
             if mon_lbl:
                 meta_txt += f" · {mon_lbl}"
+            if tz_lbl:
+                meta_txt += f" · {tz_lbl}"
             meta_esc = html.escape(meta_txt)
 
             has_awake = int(awake_d.get("n_samples", 0) or 0) > 0
@@ -4814,15 +6209,53 @@ class TimelineViewMixin(ViewMixinHost):
             val_abv_txt = f"{p_abv:.1f}%" if has_awake else "—"
 
             contemp_d = h_info.get("contemporaneous_24h") or {}
+            contemp_aw = h_info.get("contemporaneous_awake") or {}
             n_contemp = int(contemp_d.get("n_samples", 0) or 0)
+            n_contemp_aw = int(contemp_aw.get("n_samples", 0) or 0)
             n_cl_bins = int(
                 h_info.get("n_closed_loop_bins", n_contemp) or n_contemp
             )
+            n_ol_bins = int(h_info.get("n_open_loop_bins", 0) or 0)
             contemp_html = ""
-            if (
-                regime in ("reprogrammed_closed_loop_adbs", "mixed_cdbs_adbs")
-                and n_contemp > 0
-            ):
+            if regime == "mixed_cdbs_adbs" and n_contemp > 0:
+                duty_pct = float(
+                    h_info.get(
+                        "adbs_duty_cycle_pct",
+                        100.0 * n_cl_bins / max(1, n_cl_bins + n_ol_bins),
+                    )
+                )
+                cdbs_pct = max(0.0, 100.0 - duty_pct)
+                duty_line = tr_text(
+                    f"Mixed window split: Adaptive ON {duty_pct:.1f}% "
+                    f"({n_cl_bins} bins) · Open-Loop cDBS {cdbs_pct:.1f}% "
+                    f"({n_ol_bins} bins)."
+                )
+                if n_contemp_aw > 0:
+                    ca_blw = float(contemp_aw.get("pct_below", 0.0))
+                    ca_btw = float(contemp_aw.get("pct_between", 0.0))
+                    ca_abv = float(contemp_aw.get("pct_above", 0.0))
+                    sub_line = tr_text(
+                        f"Awake closed-loop aDBS residency: {ca_blw:.1f}% "
+                        f"below · {ca_btw:.1f}% hold · {ca_abv:.1f}% above "
+                        f"({n_contemp_aw} awake bins). Select an Adaptive ON "
+                        "Bout above to isolate pure closed-loop residency."
+                    )
+                else:
+                    c_blw = float(contemp_d.get("pct_below", 0.0))
+                    c_btw = float(contemp_d.get("pct_between", 0.0))
+                    c_abv = float(contemp_d.get("pct_above", 0.0))
+                    sub_line = tr_text(
+                        "Contemporaneous per-epoch hardware residency: "
+                        f"{c_blw:.1f}% below · {c_btw:.1f}% hold · "
+                        f"{c_abv:.1f}% above ({n_cl_bins} closed-loop bins)."
+                    )
+                contemp_html = (
+                    '<div class="dbs-residency-contemp-note">'
+                    f"<b>{html.escape(duty_line)}</b><br/>"
+                    f"{html.escape(sub_line)}"
+                    "</div>"
+                )
+            elif regime == "reprogrammed_closed_loop_adbs" and n_contemp > 0:
                 c_blw = float(contemp_d.get("pct_below", 0.0))
                 c_btw = float(contemp_d.get("pct_between", 0.0))
                 c_abv = float(contemp_d.get("pct_above", 0.0))
@@ -4837,49 +6270,109 @@ class TimelineViewMixin(ViewMixinHost):
                     "</div>"
                 )
 
-            guidance_raw = (
-                str(h_info.get("clinical_guidance") or "")
-                .replace("✓", "")
-                .strip()
-            )
-            cal_note_lbl = html.escape(tr_text("Calibration Note:"))
-            guidance_loc = (
-                html.escape(tr_text(guidance_raw))
-                .replace("Imin", "I<sub>min</sub>")
-                .replace("Imax", "I<sub>max</sub>")
-            )
-            guidance_html = (
-                (
-                    '<div class="dbs-residency-guidance">'
-                    f"<b>{cal_note_lbl}</b> {guidance_loc}"
-                    "</div>"
-                )
-                if guidance_raw
-                else ""
-            )
+            guidance_html = cls._build_guidance_html(h_info)
 
             hemi_hdr_txt = html.escape(tr_text(f"{hemi} Hemisphere"))
-            awake_hdr_txt = html.escape(
-                tr_text("Daytime Awake Distribution (08:00–22:00)")
+            raw_ah = h_info.get("awake_hours")
+            hr_lo = (
+                int(raw_ah[0]) % 24
+                if isinstance(raw_ah, (tuple, list)) and len(raw_ah) >= 2
+                else 8
+            )
+            hr_hi = (
+                int(raw_ah[1]) % 24
+                if isinstance(raw_ah, (tuple, list)) and len(raw_ah) >= 2
+                else 22
+            )
+            day_row_lbl = html.escape(tr_text(f"Day {hr_lo:02d}–{hr_hi:02d}h"))
+            night_row_lbl = html.escape(
+                tr_text(f"Night {hr_hi:02d}–{hr_lo:02d}h")
             )
             awake_n_txt = html.escape(
-                tr_text(f"n = {int(awake_d.get('n_samples', 0))} bins")
+                tr_text(f"n = {int(awake_d.get('n_samples', 0))}")
             )
             if is_sim:
                 blw_hdr_txt = html.escape(tr_text("Below Lower"))
-                hld_hdr_txt = html.escape(tr_text("Hold Band"))
+                hld_hdr_txt = html.escape(tr_text("Between Bounds"))
                 abv_hdr_txt = html.escape(tr_text("Above Upper"))
             else:
                 blw_hdr_txt = html.escape(tr_text("Below · Ramp ↓"))
                 hld_hdr_txt = html.escape(tr_text("Target Hold"))
                 abv_hdr_txt = html.escape(tr_text("Above · Ramp ↑"))
-            slp_hdr_txt = html.escape(tr_text("Nocturnal Sleep"))
-            slp_pct = float(sleep_d.get("pct_below", 0.0))
-            slp_blw_txt = html.escape(tr_text(f"{slp_pct:.1f}% Below Lower"))
-            slp_n_txt = html.escape(
-                tr_text(f"{int(sleep_d.get('n_samples', 0))} night bins")
+            n_slp = int(sleep_d.get("n_samples", 0) or 0)
+            has_sleep = n_slp > 0
+            sp_blw = (
+                max(0.0, float(sleep_d.get("pct_below", 0.0)))
+                if has_sleep
+                else 0.0
             )
-            ui_frags = load_html_fragments("templates/ui_components.html")
+            sp_btw = (
+                max(0.0, float(sleep_d.get("pct_between", 0.0)))
+                if has_sleep
+                else 0.0
+            )
+            sp_abv = (
+                max(0.0, float(sleep_d.get("pct_above", 0.0)))
+                if has_sleep
+                else 0.0
+            )
+            s_tot = max(1e-6, sp_blw + sp_btw + sp_abv)
+            sw_blw = (100.0 * sp_blw / s_tot) if has_sleep else 0.0
+            sw_btw = (100.0 * sp_btw / s_tot) if has_sleep else 0.0
+            sw_abv = (100.0 * sp_abv / s_tot) if has_sleep else 0.0
+            d_blw_cls = (
+                " dbs-residency-seg--zero"
+                if (not has_awake or round(w_blw, 1) <= 0.0)
+                else ""
+            )
+            d_btw_cls = (
+                " dbs-residency-seg--zero"
+                if (not has_awake or round(w_btw, 1) <= 0.0)
+                else ""
+            )
+            d_abv_cls = (
+                " dbs-residency-seg--zero"
+                if (not has_awake or round(w_abv, 1) <= 0.0)
+                else ""
+            )
+            s_blw_cls = (
+                " dbs-residency-seg--zero"
+                if (not has_sleep or round(sw_blw, 1) <= 0.0)
+                else ""
+            )
+            s_btw_cls = (
+                " dbs-residency-seg--zero"
+                if (not has_sleep or round(sw_btw, 1) <= 0.0)
+                else ""
+            )
+            s_abv_cls = (
+                " dbs-residency-seg--zero"
+                if (not has_sleep or round(sw_abv, 1) <= 0.0)
+                else ""
+            )
+            day_bar_cls = "" if has_awake else " dbs-residency-bar--empty"
+            night_bar_cls = "" if has_sleep else " dbs-residency-bar--empty"
+            slp_n_txt = (
+                html.escape(tr_text(f"n = {n_slp}"))
+                if has_sleep
+                else html.escape(tr_text("No night bins"))
+            )
+            night_blw_txt = (
+                html.escape(tr_text(f"Night {sp_blw:.1f}%"))
+                if has_sleep
+                else html.escape(tr_text("Night —"))
+            )
+            night_btw_txt = (
+                html.escape(tr_text(f"Night {sp_btw:.1f}%"))
+                if has_sleep
+                else html.escape(tr_text("Night —"))
+            )
+            night_abv_txt = (
+                html.escape(tr_text(f"Night {sp_abv:.1f}%"))
+                if has_sleep
+                else html.escape(tr_text("Night —"))
+            )
+            amp_coupling_html = cls._build_amp_coupling_html(h_info, ui_frags)
             cards.append(
                 render_html_template(
                     ui_frags["residency_hemi_card"],
@@ -4890,29 +6383,260 @@ class TimelineViewMixin(ViewMixinHost):
                     regime_lbl=regime_lbl,
                     src_lbl=src_lbl,
                     meta_esc=meta_esc,
-                    awake_hdr_txt=awake_hdr_txt,
+                    day_row_lbl=day_row_lbl,
+                    night_row_lbl=night_row_lbl,
                     awake_n_txt=awake_n_txt,
+                    day_bar_cls=day_bar_cls,
                     w_blw=f"{w_blw:.2f}",
                     w_btw=f"{w_btw:.2f}",
                     w_abv=f"{w_abv:.2f}",
+                    d_blw_cls=d_blw_cls,
+                    d_btw_cls=d_btw_cls,
+                    d_abv_cls=d_abv_cls,
+                    night_bar_cls=night_bar_cls,
+                    sw_blw=f"{sw_blw:.2f}",
+                    sw_btw=f"{sw_btw:.2f}",
+                    sw_abv=f"{sw_abv:.2f}",
+                    s_blw_cls=s_blw_cls,
+                    s_btw_cls=s_btw_cls,
+                    s_abv_cls=s_abv_cls,
                     blw_hdr_txt=blw_hdr_txt,
                     val_blw_txt=val_blw_txt,
+                    night_blw_txt=night_blw_txt,
                     pct_blw_24h=f"{float(all_d.get('pct_below', 0.0)):.1f}",
                     lo_t_int=f"{lo_t:.0f}",
                     hld_hdr_txt=hld_hdr_txt,
                     val_btw_txt=val_btw_txt,
+                    night_btw_txt=night_btw_txt,
                     pct_btw_24h=f"{float(all_d.get('pct_between', 0.0)):.1f}",
                     up_t_int=f"{up_t:.0f}",
                     abv_hdr_txt=abv_hdr_txt,
                     val_abv_txt=val_abv_txt,
+                    night_abv_txt=night_abv_txt,
                     pct_abv_24h=f"{float(all_d.get('pct_above', 0.0)):.1f}",
-                    slp_hdr_txt=slp_hdr_txt,
-                    slp_blw_txt=slp_blw_txt,
                     slp_n_txt=slp_n_txt,
+                    amp_coupling_html=amp_coupling_html,
                     contemp_html=contemp_html,
                     guidance_html=guidance_html,
                 )
             )
+        bento_cls = (
+            "dbs-residency-bento dbs-residency-bento--cvd"
+            if cb_safe
+            else "dbs-residency-bento"
+        )
+        return f'<div class="{bento_cls}">{"".join(cards)}</div>'
+
+    @staticmethod
+    def _canonical_lfp_scale_mode(raw_mode: object) -> str:
+        """Map raw adaptive/sensing mode strings to on-chip LFP scale tier."""
+        up = str(raw_mode or "").strip().upper()
+        if "64" in up or (
+            "SINGLE" in up and "INVERSE" not in up and "256" not in up
+        ):
+            return "64-pt Fast Single-Threshold"
+        return "256-pt Standard / Dual-Mode"
+
+    @staticmethod
+    def _extract_patient_hardware_thresholds(
+        plotting_data: list,
+    ) -> dict[str, dict[str, float]]:
+        """Extract latest valid IPG hardware thresholds across full timeline."""
+        refs: dict[str, dict[str, float]] = {}
+        for h_dict in plotting_data:
+            if not isinstance(h_dict, dict):
+                continue
+            hemi = str(h_dict.get("Hemisphere") or "").strip().capitalize()
+            if hemi not in ("Left", "Right"):
+                continue
+            ups, los = DataProcessor.extract_active_hw_thresholds(h_dict)
+            if ups:
+                up_v = round(float(ups[-1]), 2)
+                lo_v = (
+                    round(min(float(los[-1]), up_v), 2)
+                    if los
+                    else round(0.65 * up_v, 2)
+                )
+                refs[hemi] = {"upper": up_v, "lower": lo_v}
+        return refs
+
+    @classmethod
+    def _build_unconfigured_cdbs_card_html(
+        cls,
+        hemi: str,
+        h_info: dict,
+        p_info: dict,
+        ui_frags: dict,
+    ) -> str:
+        """Render one descriptive Open-Loop cDBS baseline card."""
+        p_map = p_info if isinstance(p_info, dict) else {}
+        is_left = str(hemi).lower().startswith("l")
+        hemi_mod = "left" if is_left else "right"
+        hemi_short = "L" if is_left else "R"
+        raw_aw = h_info.get("daytime_awake")
+        awake_d: dict = raw_aw if isinstance(raw_aw, dict) else {}
+        raw_all = h_info.get("all_24h")
+        all_d: dict = raw_all if isinstance(raw_all, dict) else {}
+        raw_slp = h_info.get("night_sleep")
+        sleep_d: dict = raw_slp if isinstance(raw_slp, dict) else {}
+        raw_dn = h_info.get("day_night_modulation")
+        dn_mod: dict = raw_dn if isinstance(raw_dn, dict) else {}
+
+        is_true_uncfg = bool(h_info.get("is_unconfigured_baseline", True))
+        p25_cand = finite_float_val(p_map.get("proposed_lower_au"))
+        if p25_cand is None:
+            p25_cand = finite_float_val(h_info.get("baseline_p25"))
+        if p25_cand is None and is_true_uncfg:
+            p25_cand = finite_float_val(h_info.get("lower_threshold"))
+        p25_v = 0.0 if p25_cand is None else p25_cand
+
+        p75_cand = finite_float_val(p_map.get("proposed_upper_au"))
+        if p75_cand is None:
+            p75_cand = finite_float_val(h_info.get("baseline_p75"))
+        if p75_cand is None and is_true_uncfg:
+            p75_cand = finite_float_val(h_info.get("upper_threshold"))
+        p75_v = 0.0 if p75_cand is None else p75_cand
+
+        day_med = finite_float_val(dn_mod.get("day_median"))
+        night_med = finite_float_val(dn_mod.get("night_median"))
+        p50_cand = finite_float_val(p_map.get("proposed_single_median_au"))
+        if p50_cand is None:
+            p50_cand = finite_float_val(h_info.get("baseline_p50"))
+        if p50_cand is None:
+            p50_cand = day_med
+        p50_v = 0.5 * (p25_v + p75_v) if p50_cand is None else p50_cand
+
+        iqr_cand = finite_float_val(p_map.get("iqr_au"))
+        if iqr_cand is None:
+            iqr_cand = finite_float_val(h_info.get("baseline_iqr"))
+        iqr_v = max(0.0, p75_v - p25_v) if iqr_cand is None else iqr_cand
+
+        mon_lbl = tr_text(str(h_info.get("monitor_band_label") or "").strip())
+        hr_lo, hr_hi = parse_awake_hours_pair(h_info.get("awake_hours"))
+        tz_lbl = str(
+            h_info.get("utc_offset_label")
+            or st.session_state.get(KEY_DISPLAY_TZ_LABEL)
+            or ""
+        ).strip()
+        awake_win_lbl = tr_text(
+            f"Daytime Awake ({hr_lo:02d}:00–{hr_hi:02d}:00)"
+        )
+        slp_win_lbl = f"{hr_hi:02d}:00–{hr_lo:02d}:00"
+        meta_txt = f"{mon_lbl} · {awake_win_lbl}" if mon_lbl else awake_win_lbl
+        if tz_lbl:
+            meta_txt += f" · {tz_lbl}"
+
+        if (
+            night_med is not None
+            and day_med is not None
+            and abs(day_med) > 1e-6
+        ):
+            night_vs_day_pct = round(
+                100.0 * (night_med - day_med) / abs(day_med),
+                1,
+            )
+            slp_mod_raw = (
+                f"Night Median: {night_med:.1f} a.u. "
+                f"({night_vs_day_pct:+.1f}% vs. Day)"
+            )
+        elif night_med is not None:
+            slp_mod_raw = f"Night Median: {night_med:.1f} a.u."
+        else:
+            slp_mod_raw = "Night Median: —"
+
+        n_awake = int(finite_float_val(awake_d.get("n_samples")) or 0)
+        n_24h = int(finite_float_val(all_d.get("n_samples")) or 0)
+        n_sleep = int(finite_float_val(sleep_d.get("n_samples")) or 0)
+        b_scope = str(h_info.get("baseline_scope") or "").strip().lower()
+        if b_scope not in ("awake", "nocturnal", "all_24h"):
+            b_scope = (
+                "awake"
+                if n_awake >= 4
+                else ("nocturnal" if n_awake == 0 else "all_24h")
+            )
+        if b_scope == "nocturnal":
+            p25_lbl, p50_lbl, p75_lbl = (
+                "Nocturnal P25",
+                "Nocturnal Median (P50)",
+                "Nocturnal P75",
+            )
+            iqr_lbl = f"Nocturnal IQR: {iqr_v:.1f} a.u."
+        elif b_scope == "all_24h":
+            p25_lbl, p50_lbl, p75_lbl = (
+                "24h P25",
+                "24h Median (P50)",
+                "24h P75",
+            )
+            iqr_lbl = f"24h IQR: {iqr_v:.1f} a.u."
+        else:
+            p25_lbl, p50_lbl, p75_lbl = (
+                "Awake P25",
+                "Awake Median (P50)",
+                "Awake P75",
+            )
+            iqr_lbl = f"Awake IQR: {iqr_v:.1f} a.u."
+
+        amp_coupling_html = cls._build_amp_coupling_html(h_info, ui_frags)
+        guidance_html = cls._build_guidance_html(h_info)
+        return render_html_template(
+            ui_frags["residency_unconfigured_cdbs_card"],
+            hemi_mod=hemi_mod,
+            hemi_short=hemi_short,
+            hemi_hdr_txt=html.escape(tr_text(f"{hemi} Hemisphere")),
+            status_lbl=html.escape(tr_text("Open-Loop cDBS")),
+            not_cfg_lbl=html.escape(tr_text("Thresholds Not Configured")),
+            meta_esc=html.escape(meta_txt),
+            unconfigured_note_esc=html.escape(
+                tr_text(
+                    "No adaptive Upper / Lower LFP thresholds are "
+                    "configured in this Open-Loop cDBS episode. "
+                    "Summary below shows descriptive baseline LFP "
+                    "quantiles only."
+                )
+            ),
+            p25_hdr_txt=html.escape(tr_text(p25_lbl)),
+            p25_val_txt=html.escape(f"{p25_v:.1f} a.u."),
+            awake_n_txt=html.escape(tr_text(f"n = {n_awake} awake bins")),
+            p50_hdr_txt=html.escape(tr_text(p50_lbl)),
+            p50_val_txt=html.escape(f"{p50_v:.1f} a.u."),
+            iqr_sub_txt=html.escape(tr_text(iqr_lbl)),
+            p75_hdr_txt=html.escape(tr_text(p75_lbl)),
+            p75_val_txt=html.escape(f"{p75_v:.1f} a.u."),
+            day_med_sub_txt=html.escape(tr_text(f"24h: n = {n_24h} bins")),
+            slp_hdr_txt=html.escape(tr_text("Nocturnal Sleep")),
+            slp_win_lbl=html.escape(slp_win_lbl),
+            slp_mod_txt=html.escape(tr_text(slp_mod_raw)),
+            slp_n_txt=html.escape(tr_text(f"{n_sleep} night bins")),
+            amp_coupling_html=amp_coupling_html,
+            guidance_html=guidance_html,
+        )
+
+    @classmethod
+    def _build_unconfigured_cdbs_residency_html(
+        cls,
+        hemi_map: dict,
+        prop_hemis: dict,
+        colorblind_safe: bool | None = None,
+    ) -> str:
+        """Render Google Health baseline card when cDBS has no thresholds."""
+        cb_safe = (
+            is_colorblind_safe_active()
+            if colorblind_safe is None
+            else bool(colorblind_safe)
+        )
+        ordered_keys = sorted(
+            hemi_map.keys(),
+            key=lambda h_k: (0 if str(h_k).lower().startswith("l") else 1, h_k),
+        )
+        ui_frags = load_html_fragments("templates/ui_components.html")
+        prop_map = prop_hemis if isinstance(prop_hemis, dict) else {}
+        cards = [
+            cls._build_unconfigured_cdbs_card_html(
+                hemi, hemi_map[hemi], prop_map.get(hemi, {}), ui_frags
+            )
+            for hemi in ordered_keys
+            if isinstance(hemi_map[hemi], dict)
+        ]
         bento_cls = (
             "dbs-residency-bento dbs-residency-bento--cvd"
             if cb_safe
@@ -5149,8 +6873,10 @@ class TimelineViewMixin(ViewMixinHost):
                                     " ("
                                     f"{hemi}"
                                     ")</b><br>Date: "
-                                    f"{d.get('DateTime', '')}"
-                                    " | ID: "
+                                    + self._format_iso_timestamp_display(
+                                        d.get("DateTime", "")
+                                    )
+                                    + " | ID: "
                                     f"{d.get('EventID', '')}"
                                     "<br>Freq: %{x:.2f} Hz | Amplitude: "
                                     "%{y:.3f} a.u.<extra></extra>"
@@ -5268,7 +6994,10 @@ class TimelineViewMixin(ViewMixinHost):
         else:
             use_area_fill = len(filtered_data) <= 4
             for d in filtered_data:
-                hemi = str(d.get("Hemisphere", "Left")).capitalize()
+                hemi = (
+                    str(d.get("Hemisphere") or "").strip().capitalize()
+                    or "Left"
+                )
                 col_idx = (
                     present_hemis.index(hemi) + 1
                     if hemi in present_hemis
@@ -5278,13 +7007,16 @@ class TimelineViewMixin(ViewMixinHost):
                     (d["EventName"], d["EventID"], hemi), "#2563EB"
                 )
                 src_tag = f" [{d['SourceFile']}]" if d.get("SourceFile") else ""
+                dt_disp_lbl = self._format_iso_timestamp_display(
+                    d.get("DateTime", "")
+                )
                 fig.add_trace(
                     go.Scatter(
                         x=d["Frequency"],
                         y=d["FFTBinData"],
                         mode="lines",
                         name=(
-                            f"{d['DateTime']}"
+                            f"{dt_disp_lbl}"
                             " | #"
                             f"{d['EventID']}"
                             " | "
@@ -5306,7 +7038,7 @@ class TimelineViewMixin(ViewMixinHost):
                             " ("
                             f"{hemi}"
                             ")</b><br>Date: "
-                            f"{d.get('DateTime', '')}"
+                            f"{dt_disp_lbl}"
                             " | Event #"
                             f"{d.get('EventID', '')}"
                             f"{src_tag}"
@@ -5384,6 +7116,19 @@ class TimelineViewMixin(ViewMixinHost):
             "Show sensing threshold lines on plot",
             value=True,
             key=key + "_lfp_threshold_toggle",
+        )
+
+    def display_lfp_amp_limits_toggle(self, key: str) -> bool:
+        """Toggle programmed aDBS Imin/Imax lines on Amplitude subplots."""
+        return st.checkbox(
+            "Show adaptive amplitude limits (Imin / Imax)",
+            value=False,
+            key=key + "_lfp_amp_limits_toggle",
+            help=(
+                "Overlay clinician-programmed aDBS ceiling (Imax) and floor "
+                "(Imin) lines on the Stim Amplitude (mA) subplot during "
+                "active closed-loop intervals."
+            ),
         )
 
     def display_lfp_rolling_trend_toggle(self, key: str) -> bool:
@@ -5514,371 +7259,979 @@ class TimelineViewMixin(ViewMixinHost):
                 font=dict(size=10, color=color),
             )
 
-    def display_adbs_threshold_residency_and_event_response(
+    @staticmethod
+    def _sync_residency_expander_state(exp_key: str, persist_key: str) -> None:
+        """Persist user open/close choice across scope and language reruns."""
+        st.session_state[persist_key] = bool(
+            st.session_state.get(exp_key, False)
+        )
+
+    @staticmethod
+    def _has_mixed_timeline_regimes(plotting_data: list) -> bool:
+        """Return True when plotting_data spans both Open-Loop cDBS and aDBS."""
+        return DataProcessor.has_mixed_timeline_regimes(plotting_data)
+
+    @staticmethod
+    def _resolve_active_awake_hours() -> tuple[int, int]:
+        """Return validated `(wake_hour, bedtime_hour)` from session state."""
+        return parse_awake_hours_pair(
+            st.session_state.get(KEY_RESIDENCY_AWAKE_HOURS)
+        )
+
+    def _render_sleep_schedule_popover(
         self,
         plotting_data: list,
-        selected_events: pd.DataFrame = None,
-        all_events=None,
+        key: str,
         x_range=None,
-        key: str = "lfp_adbs_res",
-    ):
-        """
+        allowed_intervals=None,
+    ) -> tuple[int, int]:
+        """Render editable Wake/Bedtime hours + guarded LFP trough fit."""
+        wake_k = f"{key}_wake_hour"
+        bed_k = f"{key}_bedtime_hour"
+        fit_msg_k = f"_{key}_sleep_fit_msg"
+        fit_ok_k = f"_{key}_sleep_fit_ok"
+        fit_tz_k = f"_{key}_sleep_fit_tz"
+        cur_tz_lbl = str(st.session_state.get(KEY_DISPLAY_TZ_LABEL) or "UTC")
+        if (
+            fit_tz_k in st.session_state
+            and st.session_state.get(fit_tz_k) != cur_tz_lbl
+        ):
+            st.session_state.pop(fit_msg_k, None)
+            st.session_state.pop(fit_ok_k, None)
+            st.session_state.pop(fit_tz_k, None)
+        cur_w, cur_b = self._resolve_active_awake_hours()
+        raw_w = st.session_state.get(wake_k)
+        if (
+            isinstance(raw_w, bool)
+            or not isinstance(raw_w, int)
+            or not (0 <= raw_w < 24)
+        ):
+            st.session_state[wake_k] = cur_w
+        raw_b = st.session_state.get(bed_k)
+        if (
+            isinstance(raw_b, bool)
+            or not isinstance(raw_b, int)
+            or not (0 <= raw_b < 24)
+        ):
+            st.session_state[bed_k] = cur_b
 
-        Adaptive DBS Threshold Zone Residency (% Time Above / Between / Below)
-        & Medication Event-Triggered LFP Response Curve (-30 min to +180 min).
+        def _on_estimate_sleep() -> None:
+            est = DataProcessor.estimate_circadian_sleep_window(
+                plotting_data,
+                x_range=x_range,
+                allowed_intervals=allowed_intervals,
+            )
+            st.session_state[fit_msg_k] = str(est.get("reason") or "")
+            st.session_state[fit_ok_k] = bool(est.get("reliable"))
+            st.session_state[fit_tz_k] = str(
+                st.session_state.get(KEY_DISPLAY_TZ_LABEL) or "UTC"
+            )
+            if est.get("reliable"):
+                w_est = int(est["wake_hour"]) % 24
+                b_est = int(est["sleep_start_hour"]) % 24
+                st.session_state[wake_k] = w_est
+                st.session_state[bed_k] = b_est
+                st.session_state[KEY_RESIDENCY_AWAKE_HOURS] = (w_est, b_est)
+                st.session_state[KEY_RESIDENCY_SLEEP_SOURCE] = "lfp_fit"
 
-        """
-        if not plotting_data:
-            return None
+        def _on_reset_sleep() -> None:
+            st.session_state[wake_k] = 8
+            st.session_state[bed_k] = 22
+            st.session_state[KEY_RESIDENCY_AWAKE_HOURS] = (8, 22)
+            st.session_state[KEY_RESIDENCY_SLEEP_SOURCE] = "default"
+            st.session_state.pop(fit_msg_k, None)
+            st.session_state.pop(fit_ok_k, None)
+            st.session_state.pop(fit_tz_k, None)
 
-        res_default = DataProcessor.compute_threshold_zone_residency(
-            plotting_data, x_range=x_range
+        with self._popover_or_expander(":material/bedtime: Sleep Schedule"):
+            sc1, sc2 = st.columns(2)
+            with sc1:
+                sel_w = int(
+                    st.selectbox(
+                        "Wake Hour",
+                        options=list(range(24)),
+                        format_func=lambda h: f"{int(h):02d}:00",
+                        key=wake_k,
+                    )
+                )
+            with sc2:
+                sel_b = int(
+                    st.selectbox(
+                        "Bedtime Hour",
+                        options=list(range(24)),
+                        format_func=lambda h: f"{int(h):02d}:00",
+                        key=bed_k,
+                    )
+                )
+            if sel_w == sel_b:
+                eff_w, eff_b = sel_w, (sel_w + 14) % 24
+                st.caption(
+                    ":material/info: Wake and Bedtime hours must differ "
+                    f"— using {eff_w:02d}:00–{eff_b:02d}:00."
+                )
+            else:
+                eff_w, eff_b = sel_w, sel_b
+            prev_pair = self._resolve_active_awake_hours()
+            if (eff_w, eff_b) != prev_pair:
+                st.session_state[KEY_RESIDENCY_AWAKE_HOURS] = (eff_w, eff_b)
+                st.session_state[KEY_RESIDENCY_SLEEP_SOURCE] = "manual"
+            bc1, bc2 = st.columns(2)
+            with bc1:
+                st.button(
+                    ":material/auto_graph: Estimate from LFP",
+                    key=f"{key}_est_sleep_btn",
+                    on_click=_on_estimate_sleep,
+                    width="stretch",
+                    help=(
+                        "Fits a 6–8 h circular 2-state low-LFP trough to the "
+                        "24h median profile (requires >= 3 days and clear "
+                        "nocturnal drop)."
+                    ),
+                )
+            with bc2:
+                st.button(
+                    ":material/restart_alt: Reset (08–22h)",
+                    key=f"{key}_rst_sleep_btn",
+                    on_click=_on_reset_sleep,
+                    width="stretch",
+                )
+            fit_msg = str(st.session_state.get(fit_msg_k) or "").strip()
+            if fit_msg:
+                if st.session_state.get(fit_ok_k):
+                    st.caption(f":material/check_circle: {fit_msg}")
+                else:
+                    st.caption(f":material/info: {fit_msg}")
+        return (eff_w, eff_b)
+
+    @staticmethod
+    def _render_patient_clinical_context_note(
+        key_prefix: str = "lfp_adbs_res",
+    ) -> None:
+        """Render optional human-in-the-loop symptom & context note panel."""
+        existing_note = str(
+            st.session_state.get(KEY_PATIENT_CLINICAL_NOTE) or ""
+        ).strip()
+        existing_tags = list(
+            st.session_state.get(KEY_PATIENT_CLINICAL_TAGS) or []
         )
-        hemi_map = res_default.get("hemispheres", {})
-        if not hemi_map:
-            return None
+        w_tags_k = f"{key_prefix}_patient_ctx_tags"
+        w_note_k = f"{key_prefix}_patient_ctx_note"
+        w_flash_k = f"{key_prefix}_patient_ctx_flash"
+        if w_tags_k not in st.session_state:
+            st.session_state[w_tags_k] = list(existing_tags)
+        if w_note_k not in st.session_state:
+            st.session_state[w_note_k] = existing_note
+
+        def _sync_ctx_tags() -> None:
+            st.session_state[KEY_PATIENT_CLINICAL_TAGS] = list(
+                st.session_state.get(w_tags_k) or []
+            )
+            st.session_state.pop(w_flash_k, None)
+
+        def _sync_ctx_note() -> None:
+            st.session_state[KEY_PATIENT_CLINICAL_NOTE] = str(
+                st.session_state.get(w_note_k) or ""
+            )
+            st.session_state.pop(w_flash_k, None)
+
+        def _append_ctx_to_summary() -> None:
+            tags_now = [
+                str(t).strip()
+                for t in (st.session_state.get(w_tags_k) or [])
+                if str(t).strip()
+            ]
+            note_now = str(st.session_state.get(w_note_k) or "").strip()
+            parts: list[str] = []
+            if tags_now:
+                loc_tags = ", ".join(tr_text(t) for t in tags_now)
+                parts.append(f"{tr_text('Status')}: {loc_tags}")
+            if note_now:
+                parts.append(note_now)
+            if not parts:
+                st.session_state[w_flash_k] = "empty"
+                return
+            w_h, b_h = parse_awake_hours_pair(
+                st.session_state.get(KEY_RESIDENCY_AWAKE_HOURS)
+            )
+            entry_line = (
+                f"[{tr_text('LFP Timeline')} · {tr_text('Awake')} "
+                f"{w_h:02d}:00–{b_h:02d}:00] " + " — ".join(parts)
+            )
+            st.session_state[KEY_CLINICIAN_NOTES] = (
+                append_note_to_clinician_notes(
+                    str(st.session_state.get(KEY_CLINICIAN_NOTES) or ""),
+                    entry_line,
+                )
+            )
+            st.session_state[w_tags_k] = []
+            st.session_state[w_note_k] = ""
+            st.session_state[KEY_PATIENT_CLINICAL_TAGS] = []
+            st.session_state[KEY_PATIENT_CLINICAL_NOTE] = ""
+            st.session_state[w_flash_k] = "appended"
 
         with st.expander(
-            (
-                ":material/speed: Adaptive Stimulation Threshold Zone "
-                "Residency & Medication / Event Response"
+            tr_text(
+                ":material/clinical_notes: Patient & Clinical Context Note"
             ),
-            expanded=False,
+            expanded=bool(
+                existing_note
+                or existing_tags
+                or st.session_state.get(w_flash_k)
+            ),
         ):
-            adbs_bouts = DataProcessor.extract_adaptive_therapy_bouts(
-                plotting_data, x_range=x_range
+            st.pills(
+                tr_text("Observed Patient Status (Optional)"),
+                options=list(PATIENT_CLINICAL_CONTEXT_TAGS),
+                selection_mode="multi",
+                format_func=tr_text,
+                key=w_tags_k,
+                on_change=_sync_ctx_tags,
             )
-            ts_raw = self._extract_finite_timeline_timestamps(
-                plotting_data, None
+            st.text_area(
+                tr_text("Patient-Reported Feeling & Clinical Context"),
+                key=w_note_k,
+                on_change=_sync_ctx_note,
+                height=84,
+                placeholder=tr_text(
+                    "Document patient-reported feeling, symptom control, side "
+                    "effects, sleep habits, or travel context (saved in "
+                    "Session Snapshot & Summary Report; avoid personal "
+                    "identifiers)."
+                ),
             )
-            if isinstance(x_range, (list, tuple)) and len(x_range) >= 2:
-                x0_u = pd.to_datetime(x_range[0], errors="coerce", utc=True)
-                x1_u = pd.to_datetime(x_range[1], errors="coerce", utc=True)
-                if pd.notna(x0_u) and pd.notna(x1_u):
-                    ts_sub = [t for t in ts_raw if x0_u <= t <= x1_u]
-                    if len(ts_sub) >= 2:
-                        ts_raw = ts_sub
-            seen_mins: set[str] = set()
-            ts_unique: list[pd.Timestamp] = []
-            for t_u in ts_raw:
-                m_str = t_u.strftime("%Y-%m-%d %H:%M")
-                if m_str not in seen_mins:
-                    seen_mins.add(m_str)
-                    ts_unique.append(t_u)
-            if len(ts_unique) > 400:
-                idx_grid = np.unique(
-                    np.linspace(0, len(ts_unique) - 1, 400).round().astype(int)
+            ac1, ac2 = st.columns([4, 8])
+            with ac1:
+                st.button(
+                    tr_text(":material/playlist_add: Append to Data Summary"),
+                    key=f"{key_prefix}_patient_ctx_append_btn",
+                    on_click=_append_ctx_to_summary,
+                    width="stretch",
                 )
-                ts_unique = [ts_unique[int(idx_v)] for idx_v in idx_grid]
-
-            win_opts: list[tuple[str, str]] = [
-                ("synced", tr_text("Synced with Timeline Scope"))
-            ]
-            if len(adbs_bouts) >= 2:
-                win_opts.append(
-                    (
-                        "all_bouts",
-                        tr_text(
-                            "All Adaptive ON Bouts Combined ("
-                            f"{len(adbs_bouts)} Bouts)"
-                        ),
-                    )
-                )
-            bout_lookup: dict[str, dict] = {}
-            for b_it in adbs_bouts:
-                b_code = f"bout_{b_it['bout_index']}"
-                bout_lookup[b_code] = b_it
-                win_opts.append((b_code, tr_text(str(b_it["label"]))))
-            if len(ts_unique) >= 2:
-                win_opts.append(("custom", tr_text("Custom Time Interval")))
-
-            win_label_map = dict(win_opts)
-            win_codes = [c for c, _ in win_opts]
-            win_mode_key = f"{key}_analysis_win_mode"
-            if (
-                win_mode_key in st.session_state
-                and st.session_state.get(win_mode_key) not in win_codes
-            ):
-                st.session_state[win_mode_key] = "synced"
-
-            eff_x_range = x_range
-            eff_intervals = None
-            is_explicit_win = False
-            scope_prefix_lbl = "Synced with Timeline Scope"
-            scope_badge_color = "blue"
-
-            hdr_top_slot = st.container()
-            if len(win_codes) > 1:
-                try:
-                    hdr_win, hdr_c2 = st.columns(
-                        [6.5, 5.5], vertical_alignment="bottom"
-                    )
-                except TypeError:
-                    hdr_win, hdr_c2 = st.columns([6.5, 5.5])
-            else:
-                hdr_win = None
-                hdr_c2 = st.container()
-
-            custom_slider_slot = st.container()
-
-            if hdr_win is not None:
-                with hdr_win:
-                    sel_win_mode = st.selectbox(
-                        ":material/date_range: Analysis Time Window",
-                        options=win_codes,
-                        format_func=lambda c: win_label_map.get(c, c),
-                        key=win_mode_key,
-                        help=(
-                            "Analyze the full timeline scope, isolate active "
-                            "Adaptive ON bouts when stimulation toggled ON/OFF "
-                            "repeatedly, or inspect any custom time interval."
-                        ),
-                    )
-                if sel_win_mode == "all_bouts" and adbs_bouts:
-                    eff_intervals = [
-                        (b_it["start"], b_it["end"]) for b_it in adbs_bouts
-                    ]
-                    is_explicit_win = True
-                    scope_prefix_lbl = "Adaptive ON Bouts"
-                    scope_badge_color = "green"
-                elif sel_win_mode in bout_lookup:
-                    b_sel = bout_lookup[sel_win_mode]
-                    eff_x_range = (b_sel["start"], b_sel["end"])
-                    is_explicit_win = True
-                    scope_prefix_lbl = f"Adaptive ON Bout {b_sel['bout_index']}"
-                    scope_badge_color = "green"
-                elif sel_win_mode == "custom" and len(ts_unique) >= 2:
-                    n_ts = len(ts_unique)
-                    sl_key = f"{key}_custom_ts_idx"
-                    prev_pair = st.session_state.get(sl_key)
-                    if (
-                        isinstance(prev_pair, (tuple, list))
-                        and len(prev_pair) == 2
-                    ):
-                        i0 = min(max(0, int(prev_pair[0])), n_ts - 2)
-                        i1 = min(max(i0 + 1, int(prev_pair[1])), n_ts - 1)
-                        if (i0, i1) != tuple(prev_pair):
-                            st.session_state[sl_key] = (i0, i1)
-                    with custom_slider_slot:
-                        c_i0, c_i1 = st.select_slider(
-                            "Custom Start → End Timestamp",
-                            options=list(range(n_ts)),
-                            value=(0, n_ts - 1),
-                            format_func=lambda idx: ts_unique[
-                                int(idx)
-                            ].strftime("%Y-%m-%d %H:%M"),
-                            key=sl_key,
-                        )
-                    t_c0 = ts_unique[int(c_i0)].tz_localize(None)
-                    t_c1 = ts_unique[int(c_i1)].tz_localize(None)
-                    eff_x_range = (t_c0, t_c1)
-                    is_explicit_win = True
-                    scope_prefix_lbl = "Custom Window"
-                    scope_badge_color = "violet"
-
-            if is_explicit_win:
-                res_windowed = DataProcessor.compute_threshold_zone_residency(
-                    plotting_data,
-                    x_range=eff_x_range,
-                    allowed_intervals=eff_intervals,
-                    explicit_window=True,
-                )
-                if res_windowed.get("hemispheres"):
-                    res_default = res_windowed
-                    hemi_map = res_windowed["hemispheres"]
-
-            custom_thresholds = {}
-            with hdr_c2:
-                with self._popover_or_expander(
-                    ":material/tune: Adjust Adaptive Thresholds"
-                ):
+            with ac2:
+                flash_st = str(st.session_state.get(w_flash_k) or "")
+                if flash_st == "appended":
                     st.caption(
-                        (
-                            "When Upper / Lower LFP Thresholds are not "
-                            "configured in the JSON, defaults to **Daytime "
-                            "Awake (`08:00–22:00`) `P75` (Upper) and `P25` "
-                            "(Lower)** so nocturnal sleep beta drop does not "
-                            "skew daytime aDBS calibration."
+                        tr_text(
+                            ":material/check_circle: Appended to Data Summary "
+                            "at bottom."
                         )
                     )
-                    st.markdown(
-                        (
-                            "**:material/calculate: Data-Driven Percentile "
-                            "Calculator**"
+                elif flash_st == "empty":
+                    st.caption(
+                        tr_text(
+                            ":material/info: Select a status tag or enter a "
+                            "note before appending."
                         )
                     )
-                    pct_c1, pct_c2 = st.columns(2)
-                    with pct_c1:
-                        calc_lo_pct = st.slider(
-                            "Lower Percentile (%)",
-                            min_value=10,
-                            max_value=45,
-                            value=25,
-                            step=5,
-                            key=f"{key}_calc_lo_pct",
-                        )
-                    with pct_c2:
-                        calc_hi_pct = st.slider(
-                            "Upper Percentile (%)",
-                            min_value=55,
-                            max_value=90,
-                            value=75,
-                            step=5,
-                            key=f"{key}_calc_hi_pct",
-                        )
-                    calc_waking = st.checkbox(
-                        (
-                            "Daytime Waking Only (`08:00–22:00`, exclude "
-                            "nocturnal sleep beta drop)"
-                        ),
-                        value=True,
-                        key=f"{key}_calc_waking",
-                    )
-                    prop_bundle = DataProcessor.compute_adbs_threshold_proposal(
-                        plotting_data,
-                        lower_pct=float(calc_lo_pct),
-                        upper_pct=float(calc_hi_pct),
-                        waking_only=bool(calc_waking),
-                        x_range=eff_x_range,
-                        allowed_intervals=eff_intervals,
-                        explicit_window=is_explicit_win,
-                    )
-                    prop_hemis = (
-                        prop_bundle.get("hemispheres", {})
-                        if isinstance(prop_bundle, dict)
-                        else {}
-                    )
-                    if prop_hemis:
-                        prop_parts = [
-                            (
-                                "**"
-                                f"{h_nm}"
-                                "**: `P"
-                                f"{calc_lo_pct}"
-                                "="
-                                f"{p_info['proposed_lower_au']:.1f}"
-                                "` · `P50="
-                                f"{p_info['proposed_single_median_au']:.1f}"
-                                "` · `P"
-                                f"{calc_hi_pct}"
-                                "="
-                                f"{p_info['proposed_upper_au']:.1f}"
-                                " a.u.` *(n="
-                                f"{p_info['n_reference_samples']}"
-                                ")*"
-                            )
-                            for h_nm, p_info in prop_hemis.items()
-                        ]
-                        st.caption(" · ".join(prop_parts))
 
-                        def _apply_proposed_percentiles(
-                            props=prop_hemis, k_pfx=key
-                        ):
-                            for h_k, p_inf in props.items():
-                                st.session_state[f"{k_pfx}_up_{h_k}"] = round(
-                                    float(p_inf["proposed_upper_au"]), 2
-                                )
-                                st.session_state[f"{k_pfx}_lo_{h_k}"] = round(
-                                    float(p_inf["proposed_lower_au"]), 2
-                                )
+    def display_adbs_threshold_residency_panel(
+        self,
+        plotting_data: list | None,
+        x_range=None,
+        key: str = "lfp_adbs_res",
+        is_compare_mode: bool = False,
+        compare_target_session: dict | None = None,
+    ) -> dict | None:
+        """Render standalone Adaptive Threshold Zone Residency lens."""
+        if not plotting_data:
+            return None
+        init_awake = self._resolve_active_awake_hours()
+        res_default = DataProcessor.compute_threshold_zone_residency(
+            plotting_data, x_range=x_range, awake_hours=init_awake
+        )
+        if not res_default.get("hemispheres"):
+            return None
+        return self._render_adbs_threshold_residency_body(
+            plotting_data,
+            res_default=res_default,
+            x_range=x_range,
+            key=key,
+            is_compare_mode=is_compare_mode,
+            compare_target_session=compare_target_session,
+        )
 
-                        st.button(
-                            (
-                                ":material/auto_fix_high: Apply P"
-                                f"{calc_lo_pct}"
-                                " / P"
-                                f"{calc_hi_pct}"
-                                " Thresholds"
-                            ),
-                            key=f"{key}_apply_pct_btn",
-                            on_click=_apply_proposed_percentiles,
-                            width="stretch",
-                        )
-                    st.divider()
-                    sim_cols = st.columns(max(1, len(hemi_map)))
-                    for idx_h, (hemi, h_info) in enumerate(hemi_map.items()):
-                        with sim_cols[idx_h]:
-                            def_up = float(h_info.get("upper_threshold", 100.0))
-                            def_lo = float(h_info.get("lower_threshold", 50.0))
-                            up_in = st.number_input(
-                                f"{hemi} Upper Threshold (a.u.)",
-                                min_value=0.0,
-                                value=round(def_up, 2),
-                                step=5.0,
-                                key=f"{key}_up_{hemi}",
-                            )
-                            lo_in = st.number_input(
-                                f"{hemi} Lower Threshold (a.u.)",
-                                min_value=0.0,
-                                max_value=max(0.0, float(up_in)),
-                                value=round(min(def_lo, float(up_in)), 2),
-                                step=5.0,
-                                key=f"{key}_lo_{hemi}",
-                            )
-                            if (
-                                abs(up_in - def_up) > 1e-3
-                                or abs(lo_in - def_lo) > 1e-3
-                            ):
-                                custom_thresholds[hemi] = {
-                                    "upper": float(up_in),
-                                    "lower": float(lo_in),
-                                }
-
-            active_res_bundle = res_default
-            if custom_thresholds:
-                res_active = DataProcessor.compute_threshold_zone_residency(
-                    plotting_data,
-                    custom_thresholds=custom_thresholds,
-                    x_range=eff_x_range,
-                    allowed_intervals=eff_intervals,
-                    explicit_window=is_explicit_win,
+    def _render_adbs_threshold_residency_body(
+        self,
+        plotting_data: list,
+        res_default: dict,
+        x_range=None,
+        key: str = "lfp_adbs_res",
+        is_compare_mode: bool = False,
+        compare_target_session: dict | None = None,
+    ) -> dict:
+        """Render the Dual-Threshold Zone Residency & mA Output body."""
+        hemi_map = res_default["hemispheres"]
+        gap_h = float(st.session_state.get("cfg_episode_gap_hours", 24.0))
+        ep_sessions = self.extract_recording_sessions(
+            plotting_data, gap_threshold_hours=gap_h
+        )
+        episode_lookup: dict[str, dict] = {}
+        episode_opts: list[tuple[str, str]] = []
+        if len(ep_sessions) >= 2:
+            for ep_s in ep_sessions:
+                ep_idx = int(ep_s.get("index", 1))
+                ep_code = f"episode_{ep_idx}"
+                s_dt = pd.to_datetime(ep_s["start"]).strftime("%Y-%m-%d")
+                e_dt = pd.to_datetime(ep_s["end"]).strftime("%Y-%m-%d")
+                dur_d = float(ep_s.get("duration_days", 0.0))
+                dur_lbl = (
+                    f"{dur_d:.1f}d" if dur_d >= 1.0 else f"{dur_d * 24:.0f}h"
                 )
-                if res_active.get("hemispheres"):
-                    active_res_bundle = res_active
-                    hemi_map = res_active["hemispheres"]
-
-            scope_span_lbl = active_res_bundle.get("scope_span_label", "")
-            scope_badge_str = (
-                (
-                    f" &nbsp; :{scope_badge_color}-badge[{scope_prefix_lbl}: "
-                    f"{scope_span_lbl}"
-                    "]"
+                ep_lbl = tr_text(
+                    f"Episode {ep_idx}: {s_dt} → {e_dt} ({dur_lbl})"
                 )
-                if scope_span_lbl
-                else ""
+                episode_lookup[ep_code] = ep_s
+                episode_opts.append((ep_code, ep_lbl))
+
+        adbs_bouts = DataProcessor.extract_adaptive_therapy_bouts(
+            plotting_data,
+            x_range=None if is_compare_mode else x_range,
+        )
+        ts_raw = self._extract_finite_timeline_timestamps(plotting_data, None)
+        if (
+            not is_compare_mode
+            and isinstance(x_range, (list, tuple))
+            and len(x_range) >= 2
+        ):
+            x0_u = pd.to_datetime(x_range[0], errors="coerce", utc=True)
+            x1_u = pd.to_datetime(x_range[1], errors="coerce", utc=True)
+            if pd.notna(x0_u) and pd.notna(x1_u):
+                ts_sub = [t for t in ts_raw if x0_u <= t <= x1_u]
+                if len(ts_sub) >= 2:
+                    ts_raw = ts_sub
+        seen_mins: set[str] = set()
+        ts_unique: list[pd.Timestamp] = []
+        for t_u in ts_raw:
+            m_str = t_u.strftime("%Y-%m-%d %H:%M")
+            if m_str not in seen_mins:
+                seen_mins.add(m_str)
+                ts_unique.append(t_u)
+        if len(ts_unique) > 400:
+            idx_grid = np.unique(
+                np.linspace(0, len(ts_unique) - 1, 400).round().astype(int)
             )
-            any_simulated = any(
-                bool(h_d.get("is_simulated"))
-                or str(h_d.get("operating_regime") or "closed_loop_adbs")
-                != "closed_loop_adbs"
-                for h_d in hemi_map.values()
-                if isinstance(h_d, dict)
+            ts_unique = [ts_unique[int(idx_v)] for idx_v in idx_grid]
+
+        is_cmp_scoped = bool(is_compare_mode and episode_lookup)
+        ep_label_map = dict(episode_opts)
+        ep_codes = [c for c, _ in episode_opts]
+
+        bout_opts: list[tuple[str, str]] = []
+        if len(adbs_bouts) >= 2:
+            bout_opts.append(
+                (
+                    "all_bouts",
+                    tr_text(
+                        "All Adaptive ON Bouts Combined "
+                        f"({len(adbs_bouts)} Bouts)"
+                    ),
+                )
+            )
+        bout_lookup: dict[str, dict] = {}
+        for b_it in adbs_bouts:
+            b_code = f"bout_{b_it['bout_index']}"
+            bout_lookup[b_code] = b_it
+            bout_opts.append((b_code, tr_text(str(b_it["label"]))))
+        bout_label_map = dict(bout_opts)
+        bout_codes = [c for c, _ in bout_opts]
+
+        if is_cmp_scoped:
+            cat_opts: list[tuple[str, str]] = [
+                ("episode", tr_text("Episode")),
+                ("full_timeline", tr_text("Full Timeline")),
+            ]
+            tgt_idx = (
+                int(compare_target_session.get("index", 0))
+                if isinstance(compare_target_session, dict)
+                else 0
+            )
+            tgt_code = f"episode_{tgt_idx}"
+            default_ep_code = (
+                tgt_code if tgt_code in episode_lookup else ep_codes[0]
+            )
+            default_win_code = default_ep_code
+        else:
+            cat_opts = [("synced", tr_text("Match Timeline"))]
+            if ep_codes:
+                cat_opts.append(("episode", tr_text("Episode")))
+            default_ep_code = ep_codes[0] if ep_codes else ""
+            default_win_code = "synced"
+
+        if bout_codes:
+            cat_opts.append(("bouts", tr_text("aDBS Bouts")))
+        if len(ts_unique) >= 2:
+            cat_opts.append(("custom", tr_text("Custom")))
+
+        cat_label_map = dict(cat_opts)
+        cat_codes = [c for c, _ in cat_opts]
+        valid_win_codes = {
+            *(["full_timeline"] if is_cmp_scoped else ["synced"]),
+            *ep_codes,
+            *bout_codes,
+            *(["custom"] if len(ts_unique) >= 2 else []),
+        }
+
+        win_mode_key = f"{key}_analysis_win_mode"
+        cat_key = f"{key}_win_scope_cat"
+        ep_sel_key = f"{key}_win_episode_sel"
+        bout_sel_key = f"{key}_win_bout_sel"
+        last_win_key = f"_{key}_last_win_mode"
+        was_cmp_key = f"_{key}_was_cmp"
+        last_tgt_key = f"_{key}_last_cmp_target"
+        prev_cmp = bool(st.session_state.get(was_cmp_key, False))
+        prev_tgt = st.session_state.get(last_tgt_key)
+        if prev_cmp and not is_cmp_scoped:
+            st.session_state[win_mode_key] = "synced"
+        elif is_cmp_scoped and (
+            not prev_cmp
+            or (
+                default_win_code != prev_tgt
+                and st.session_state.get(win_mode_key) == prev_tgt
+            )
+        ):
+            st.session_state[win_mode_key] = default_win_code
+        st.session_state[was_cmp_key] = is_cmp_scoped
+        st.session_state[last_tgt_key] = (
+            default_win_code if is_cmp_scoped else None
+        )
+        cur_wm_raw = st.session_state.get(win_mode_key)
+        if not isinstance(cur_wm_raw, str) or cur_wm_raw not in valid_win_codes:
+            st.session_state[win_mode_key] = default_win_code
+
+        cur_win_seed = str(st.session_state[win_mode_key])
+        if (
+            cat_key not in st.session_state
+            or cur_win_seed != st.session_state.get(last_win_key)
+        ):
+            if cur_win_seed in episode_lookup:
+                st.session_state[cat_key] = "episode"
+                st.session_state[ep_sel_key] = cur_win_seed
+            elif cur_win_seed in bout_label_map:
+                st.session_state[cat_key] = "bouts"
+                st.session_state[bout_sel_key] = cur_win_seed
+            else:
+                st.session_state[cat_key] = cur_win_seed
+
+        default_cat = "episode" if is_cmp_scoped else "synced"
+        if st.session_state.get(cat_key) not in cat_codes:
+            st.session_state[cat_key] = default_cat
+        if ep_codes and st.session_state.get(ep_sel_key) not in ep_codes:
+            st.session_state[ep_sel_key] = default_ep_code
+        if bout_codes and st.session_state.get(bout_sel_key) not in bout_codes:
+            st.session_state[bout_sel_key] = bout_codes[0]
+
+        eff_x_range = x_range
+        eff_intervals = None
+        is_explicit_win = False
+        scope_prefix_lbl = "Synced with Timeline Scope"
+        scope_badge_color = "blue"
+
+        init_awake = self._resolve_active_awake_hours()
+        hdr_top_slot = st.container()
+        col_spec = [4.7, 5.1, 2.2] if len(cat_codes) > 1 else [9.6, 2.4]
+        try:
+            hdr_cols = st.columns(col_spec, vertical_alignment="bottom")
+        except TypeError:
+            hdr_cols = st.columns(col_spec)
+        if len(cat_codes) > 1:
+            hdr_win, hdr_c2, hdr_slp = hdr_cols
+        else:
+            hdr_win = None
+            hdr_c2, hdr_slp = hdr_cols
+
+        sub_win_slot = st.container()
+        thr_ctrl_slot = st.container()
+
+        if hdr_win is not None:
+            with hdr_win:
+                sel_cat = st.segmented_control(
+                    ":material/date_range: Analysis Time Window",
+                    options=cat_codes,
+                    format_func=cat_label_map.__getitem__,
+                    key=cat_key,
+                    help=(
+                        "Isolate an individual recording episode, inspect "
+                        "active Adaptive ON bouts, or select any custom "
+                        "time interval."
+                    ),
+                )
+            if sel_cat not in cat_codes:
+                sel_cat = default_cat
+            if sel_cat == "episode":
+                with sub_win_slot:
+                    sel_win_mode = st.selectbox(
+                        ":material/event_note: Recording Episode",
+                        options=ep_codes,
+                        format_func=ep_label_map.__getitem__,
+                        key=ep_sel_key,
+                        help=(
+                            "Select a single chronic recording episode to "
+                            "inspect."
+                        ),
+                    )
+            elif sel_cat == "bouts":
+                if len(bout_codes) > 1:
+                    with sub_win_slot:
+                        sel_win_mode = st.selectbox(
+                            ":material/autorenew: Adaptive ON Bout",
+                            options=bout_codes,
+                            format_func=bout_label_map.__getitem__,
+                            key=bout_sel_key,
+                            help=(
+                                "Pool all closed-loop Adaptive ON bouts or "
+                                "isolate an individual bout."
+                            ),
+                        )
+                else:
+                    sel_win_mode = bout_codes[0]
+                    b_lbl = bout_label_map[sel_win_mode]
+                    with sub_win_slot:
+                        st.caption(f":material/autorenew: {b_lbl}")
+            else:
+                sel_win_mode = sel_cat
+            if sel_win_mode in episode_lookup:
+                ep_sel = episode_lookup[sel_win_mode]
+                eff_x_range = (ep_sel["start"], ep_sel["end"])
+                is_explicit_win = True
+                scope_prefix_lbl = f"Isolated Episode {ep_sel['index']}"
+                scope_badge_color = "blue"
+            elif sel_win_mode == "full_timeline":
+                eff_x_range = None
+                is_explicit_win = True
+                scope_prefix_lbl = "Full Timeline"
+                scope_badge_color = "violet"
+            elif sel_win_mode == "all_bouts":
+                eff_intervals = [
+                    (b_it["start"], b_it["end"]) for b_it in adbs_bouts
+                ]
+                is_explicit_win = True
+                scope_prefix_lbl = "Adaptive ON Bouts"
+                scope_badge_color = "green"
+            elif sel_win_mode in bout_lookup:
+                b_sel = bout_lookup[sel_win_mode]
+                eff_x_range = (b_sel["start"], b_sel["end"])
+                is_explicit_win = True
+                scope_prefix_lbl = f"Adaptive ON Bout {b_sel['bout_index']}"
+                scope_badge_color = "green"
+            elif sel_win_mode == "custom":
+                n_ts = len(ts_unique)
+                sl_key = f"{key}_custom_ts_idx"
+                if sl_key in st.session_state:
+                    prev_pair = st.session_state.get(sl_key)
+                    i0_f = (
+                        finite_float_val(prev_pair[0])
+                        if isinstance(prev_pair, (tuple, list))
+                        and len(prev_pair) == 2
+                        else None
+                    )
+                    i1_f = (
+                        finite_float_val(prev_pair[1])
+                        if isinstance(prev_pair, (tuple, list))
+                        and len(prev_pair) == 2
+                        else None
+                    )
+                    if i0_f is None or i1_f is None:
+                        st.session_state[sl_key] = (0, n_ts - 1)
+                    else:
+                        i0 = min(max(0, int(i0_f)), n_ts - 2)
+                        i1 = min(max(i0 + 1, int(i1_f)), n_ts - 1)
+                        if (
+                            not isinstance(prev_pair, tuple)
+                            or (i0, i1) != prev_pair
+                        ):
+                            st.session_state[sl_key] = (i0, i1)
+                with sub_win_slot:
+                    c_i0, c_i1 = st.select_slider(
+                        "Custom Start → End Timestamp",
+                        options=list(range(n_ts)),
+                        value=(0, n_ts - 1),
+                        format_func=lambda idx: ts_unique[int(idx)].strftime(
+                            "%Y-%m-%d %H:%M"
+                        ),
+                        key=sl_key,
+                    )
+                t_c0 = ts_unique[int(c_i0)].tz_localize(None)
+                t_c1 = ts_unique[int(c_i1)].tz_localize(None)
+                eff_x_range = (t_c0, t_c1)
+                is_explicit_win = True
+                scope_prefix_lbl = "Custom Window"
+                scope_badge_color = "violet"
+        else:
+            sel_win_mode = default_win_code
+        st.session_state[win_mode_key] = sel_win_mode
+        st.session_state[last_win_key] = sel_win_mode
+
+        with hdr_slp:
+            eff_awake = self._render_sleep_schedule_popover(
+                plotting_data,
+                key=key,
+                x_range=eff_x_range,
+                allowed_intervals=eff_intervals,
+            )
+
+        if is_explicit_win or eff_awake != init_awake:
+            res_windowed = DataProcessor.compute_threshold_zone_residency(
+                plotting_data,
+                awake_hours=eff_awake,
+                x_range=eff_x_range,
+                allowed_intervals=eff_intervals,
+                explicit_window=is_explicit_win,
+            )
+            if res_windowed.get("hemispheres"):
+                res_default = res_windowed
+                hemi_map = res_windowed["hemispheres"]
+
+        unconfigured_sources = (
+            "Baseline Awake Quartiles (P25 / P75 — Unconfigured cDBS)",
+            "Hardware Reference Thresholds (Selected Window)",
+        )
+        ep_hw_hemis = {
+            h_k
+            for h_k, h_d in hemi_map.items()
+            if isinstance(h_d, dict)
+            and str(h_d.get("threshold_source") or "")
+            not in unconfigured_sources
+        }
+        has_ep_hw = bool(ep_hw_hemis)
+
+        def _default_ref_bounds(h_k: str, h_inf: dict) -> tuple[float, float]:
+            up_raw = (
+                h_inf.get("upper_threshold")
+                if h_k in ep_hw_hemis
+                else h_inf.get("baseline_p75", h_inf.get("upper_threshold"))
+            )
+            lo_raw = (
+                h_inf.get("lower_threshold")
+                if h_k in ep_hw_hemis
+                else h_inf.get("baseline_p25", h_inf.get("lower_threshold"))
+            )
+            up_c = finite_float_val(up_raw)
+            lo_c = finite_float_val(lo_raw)
+            up_v = round(max(0.0, 100.0 if up_c is None else up_c), 2)
+            lo_v = round(max(0.0, min(50.0 if lo_c is None else lo_c, up_v)), 2)
+            return up_v, lo_v
+
+        patient_hw_refs = self._extract_patient_hardware_thresholds(
+            plotting_data
+        )
+        has_patient_ref = (not has_ep_hw) and any(
+            h_k in patient_hw_refs for h_k in hemi_map
+        )
+
+        src_hw = "Hardware IPG"
+        src_uncfg = "Not Configured"
+        src_pat_ref = "Patient aDBS Group"
+        src_custom = "Custom Reference"
+        if has_ep_hw:
+            src_options = [src_hw, src_custom]
+            default_src_lbl = src_hw
+        elif has_patient_ref:
+            src_options = [src_uncfg, src_pat_ref, src_custom]
+            default_src_lbl = src_uncfg
+        else:
+            src_options = [src_uncfg, src_custom]
+            default_src_lbl = src_uncfg
+
+        rng_sig = (
+            (str(eff_x_range[0]), str(eff_x_range[1]))
+            if isinstance(eff_x_range, (list, tuple)) and len(eff_x_range) >= 2
+            else "full"
+        )
+        thr_sig = tuple(
+            (
+                h_k,
+                round(float(hemi_map[h_k].get("upper_threshold", 0.0)), 2),
+                round(float(hemi_map[h_k].get("lower_threshold", 0.0)), 2),
+                True,
+            )
+            if h_k in ep_hw_hemis
+            else (h_k, False)
+            for h_k in sorted(hemi_map.keys())
+        )
+        scope_sig = (str(sel_win_mode), rng_sig, thr_sig)
+        sig_key = f"_{key}_last_scope_sig"
+        src_mode_key = f"{key}_thr_src_mode"
+        migrated_legacy_custom = (
+            st.session_state.get(src_mode_key) == "Custom (a.u.)"
+        )
+        if migrated_legacy_custom:
+            st.session_state[src_mode_key] = src_custom
+        prev_sig = st.session_state.get(sig_key)
+        if prev_sig is None:
+            has_preseeded_custom = any(
+                f"{key}_up_{h_k}" in st.session_state
+                or f"{key}_lo_{h_k}" in st.session_state
+                for h_k in hemi_map
+            )
+            if src_mode_key not in st.session_state and has_preseeded_custom:
+                st.session_state[src_mode_key] = src_custom
+        elif prev_sig != scope_sig and not migrated_legacy_custom:
+            st.session_state[src_mode_key] = default_src_lbl
+            for h_k, h_inf in hemi_map.items():
+                def_u_r, def_l_r = _default_ref_bounds(h_k, h_inf)
+                st.session_state[f"{key}_up_{h_k}"] = def_u_r
+                st.session_state[f"{key}_lo_{h_k}"] = def_l_r
+        st.session_state[sig_key] = scope_sig
+        if (
+            src_mode_key in st.session_state
+            and st.session_state.get(src_mode_key) not in src_options
+        ):
+            st.session_state[src_mode_key] = default_src_lbl
+
+        with hdr_c2:
+            thr_src_lbl = st.segmented_control(
+                ":material/tune: Threshold Source",
+                options=src_options,
+                default=(
+                    None
+                    if src_mode_key in st.session_state
+                    else default_src_lbl
+                ),
+                key=src_mode_key,
+                help=(
+                    "Select active IPG hardware thresholds, unconfigured "
+                    "Open-Loop cDBS baseline statistics (P25/P50/P75), or "
+                    "manual reference cutoffs (historical bin count only — "
+                    "no closed-loop feedback model)."
+                ),
+            )
+        if thr_src_lbl not in src_options:
+            thr_src_lbl = default_src_lbl
+
+        custom_thresholds: dict[str, dict[str, float]] = {}
+        thr_src_badge_override: str | None = None
+        hw_zero_fallback_hemis: list[str] = []
+        uncfg_zero_hemis: set[str] = set()
+        if thr_src_lbl == src_pat_ref:
+            custom_thresholds = {
+                h_k: dict(patient_hw_refs[h_k])
+                for h_k in hemi_map
+                if h_k in patient_hw_refs
+            }
+            thr_src_badge_override = (
+                "Patient Hardware Reference (Other Episode)"
+            )
+        elif thr_src_lbl == src_custom:
+            with thr_ctrl_slot:
+                sim_cols = st.columns(max(1, len(hemi_map)))
+                for idx_h, (hemi, h_info) in enumerate(hemi_map.items()):
+                    with sim_cols[idx_h]:
+                        def_up, def_lo = _default_ref_bounds(hemi, h_info)
+                        up_k = f"{key}_up_{hemi}"
+                        lo_k = f"{key}_lo_{hemi}"
+                        cur_up_v = finite_float_val(st.session_state.get(up_k))
+                        if cur_up_v is None or cur_up_v < 0.0:
+                            st.session_state[up_k] = def_up
+                        up_in = st.number_input(
+                            f"{hemi} Upper Reference (a.u.)",
+                            min_value=0.0,
+                            step=5.0,
+                            key=up_k,
+                        )
+                        up_val = finite_float_val(up_in)
+                        max_lo = max(0.0, 0.0 if up_val is None else up_val)
+                        cur_lo_v = finite_float_val(st.session_state.get(lo_k))
+                        if (
+                            cur_lo_v is None
+                            or cur_lo_v < 0.0
+                            or cur_lo_v > max_lo
+                        ):
+                            st.session_state[lo_k] = min(
+                                round(min(def_lo, max_lo), 2), max_lo
+                            )
+                        lo_in = st.number_input(
+                            f"{hemi} Lower Reference (a.u.)",
+                            min_value=0.0,
+                            max_value=max_lo,
+                            step=5.0,
+                            key=lo_k,
+                        )
+                        lo_val = finite_float_val(lo_in)
+                        lo_clamped = (
+                            0.0
+                            if lo_val is None
+                            else max(0.0, min(lo_val, max_lo))
+                        )
+                        if max_lo > 0.0:
+                            custom_thresholds[hemi] = {
+                                "upper": max_lo,
+                                "lower": lo_clamped,
+                            }
+                        elif hemi in ep_hw_hemis:
+                            hw_zero_fallback_hemis.append(hemi)
+                        else:
+                            uncfg_zero_hemis.add(hemi)
+                if hw_zero_fallback_hemis:
+                    st.caption(
+                        "Upper Reference is 0.0 a.u. — displaying active "
+                        "IPG hardware thresholds for that hemisphere (enter "
+                        "> 0 a.u. for a custom reference cutoff)."
+                    )
+
+        active_res_bundle = res_default
+        if custom_thresholds:
+            res_active = DataProcessor.compute_threshold_zone_residency(
+                plotting_data,
+                custom_thresholds=custom_thresholds,
+                awake_hours=eff_awake,
+                x_range=eff_x_range,
+                allowed_intervals=eff_intervals,
+                explicit_window=is_explicit_win,
+            )
+            if res_active.get("hemispheres"):
+                active_res_bundle = res_active
+                hemi_map = res_active["hemispheres"]
+                if thr_src_badge_override is not None:
+                    hemi_map = {
+                        h_k: (
+                            {
+                                **h_d,
+                                "threshold_source": thr_src_badge_override,
+                            }
+                            if h_k in custom_thresholds
+                            else h_d
+                        )
+                        for h_k, h_d in hemi_map.items()
+                    }
+
+        hw_uncfg_hemis = (
+            {h_k for h_k in hemi_map if h_k not in ep_hw_hemis}
+            if thr_src_lbl == src_hw
+            else set()
+        )
+        if uncfg_zero_hemis or hw_uncfg_hemis or thr_src_lbl == src_uncfg:
+            norm_targets = (
+                set(hemi_map.keys())
+                if thr_src_lbl == src_uncfg
+                else (uncfg_zero_hemis | hw_uncfg_hemis)
+            )
+            hemi_map = {
+                h_k: (
+                    {
+                        **h_d,
+                        "is_unconfigured_baseline": True,
+                        "is_simulated": True,
+                        "upper_threshold": _default_ref_bounds(h_k, h_d)[0],
+                        "lower_threshold": _default_ref_bounds(h_k, h_d)[1],
+                        "threshold_source": (
+                            "Baseline Awake Quartiles "
+                            "(P25 / P75 — Unconfigured cDBS)"
+                        ),
+                    }
+                    if (
+                        h_k in norm_targets
+                        and isinstance(h_d, dict)
+                        and not h_d.get("is_unconfigured_baseline")
+                    )
+                    else h_d
+                )
+                for h_k, h_d in hemi_map.items()
+            }
+
+        scope_span_lbl = active_res_bundle.get("scope_span_label", "")
+        scope_badge_str = (
+            f" &nbsp; :{scope_badge_color}-badge["
+            f"{scope_prefix_lbl}: {scope_span_lbl}]"
+            if scope_span_lbl
+            else ""
+        )
+        day_lbl_s = f"{eff_awake[0]:02d}:00–{eff_awake[1]:02d}:00"
+        night_lbl_s = f"{eff_awake[1]:02d}:00–{eff_awake[0]:02d}:00"
+        tz_badge_s = str(
+            st.session_state.get(KEY_DISPLAY_TZ_LABEL)
+            or format_utc_badge(
+                st.session_state.get(KEY_DISPLAY_TZ_OFFSET_MIN, 0)
+            )
+        )
+        all_unconfigured = all(
+            bool(h_d.get("is_unconfigured_baseline"))
+            for h_d in hemi_map.values()
+            if isinstance(h_d, dict)
+        )
+        if thr_src_lbl == src_uncfg or all_unconfigured:
+            uncfg_prop = DataProcessor.compute_adbs_threshold_proposal(
+                plotting_data,
+                lower_pct=25.0,
+                upper_pct=75.0,
+                awake_hours=eff_awake,
+                waking_only=True,
+                x_range=eff_x_range,
+                allowed_intervals=eff_intervals,
+                explicit_window=is_explicit_win,
+            )
+            uncfg_hemis = (
+                uncfg_prop.get("hemispheres", {})
+                if isinstance(uncfg_prop, dict)
+                else {}
             )
             with hdr_top_slot:
                 st.markdown(
                     (
-                        "**:material/tune: Dual-Threshold Adaptive "
-                        "Stimulation Zone Residency**"
+                        "**:material/info: Open-Loop Stimulation — "
+                        "Adaptive Thresholds Not Configured**"
                         f"{scope_badge_str}"
                     )
                 )
-                if any_simulated:
+                st.caption(
+                    (
+                        "**Open-Loop cDBS Baseline:** Descriptive "
+                        f"**Daytime Awake (`{day_lbl_s}`)** `P25 / P50 / "
+                        "P75` distribution and **Nocturnal Sleep "
+                        f"(`{night_lbl_s}`)** LFP shift (`{tz_badge_s}`). "
+                        "Optional static reference cutoffs are available "
+                        "under **Threshold Source** (historical bin count "
+                        "only — no closed-loop feedback model)."
+                    )
+                )
+            st.markdown(
+                self._build_unconfigured_cdbs_residency_html(
+                    hemi_map, uncfg_hemis
+                ),
+                unsafe_allow_html=True,
+            )
+        else:
+            any_observed_hw = any(
+                not bool(h_d.get("is_simulated"))
+                and str(h_d.get("operating_regime") or "") == "closed_loop_adbs"
+                for h_d in hemi_map.values()
+                if isinstance(h_d, dict)
+            )
+            with hdr_top_slot:
+                if not any_observed_hw:
+                    st.markdown(
+                        (
+                            "**:material/tune: Historical LFP Band "
+                            "Distribution (Reference Overlay)**"
+                            f"{scope_badge_str}"
+                        )
+                    )
                     st.caption(
                         (
-                            "**Projected Threshold Occupancy:** Compares "
-                            "**Daytime Awake (`08:00–22:00`)** vs. "
-                            "**Nocturnal Sleep (`22:00–08:00`)** LFP band "
-                            "occupancy across candidate or reference "
-                            "thresholds (non-ramping projection)."
+                            "**Reference Overlay Only (No Closed-Loop Model)"
+                            ":** Counts historical **Daytime Awake "
+                            f"(`{day_lbl_s}`)** vs. **Nocturnal Sleep "
+                            f"(`{night_lbl_s}`)** LFP bins against static "
+                            f"reference cutoffs (`{tz_badge_s}`). Changing "
+                            "thresholds alters stimulation and LFP feedback; "
+                            "this does not predict post-adjustment "
+                            "closed-loop residency."
                         )
                     )
                 else:
+                    st.markdown(
+                        (
+                            "**:material/tune: Dual-Threshold Adaptive "
+                            "Stimulation Zone Residency**"
+                            f"{scope_badge_str}"
+                        )
+                    )
                     st.caption(
                         (
                             "**Adaptive Deep Brain Stimulation (aDBS):** "
-                            "Compares **Daytime Awake (`08:00–22:00`)** vs. "
-                            "**Nocturnal Sleep (`22:00–08:00`)** "
-                            "Dual-Threshold Residency."
+                            f"Compares **Daytime Awake (`{day_lbl_s}`)** "
+                            f"vs. **Nocturnal Sleep (`{night_lbl_s}`)** "
+                            f"observed hardware zone residency "
+                            f"(`{tz_badge_s}`)."
                         )
                     )
 
@@ -5886,471 +8239,677 @@ class TimelineViewMixin(ViewMixinHost):
                 self._build_bilateral_residency_html(hemi_map),
                 unsafe_allow_html=True,
             )
+        self._render_patient_clinical_context_note(key_prefix=key)
+        return hemi_map
 
-            # Medication / Patient Event-Triggered LFP Response
-            # Trajectory (Pre vs Post Window Comparison)
-            has_sel_ev = (
-                isinstance(selected_events, pd.DataFrame)
-                and not selected_events.empty
-            )
-            active_ev_df: pd.DataFrame = (
-                selected_events
-                if (
-                    isinstance(selected_events, pd.DataFrame)
-                    and not selected_events.empty
-                )
-                else (
-                    pd.DataFrame(all_events) if all_events else pd.DataFrame()
-                )
-            )
-            chosen_ev_filter = None
-            pre_win_min = (-10, 0)
-            post_win_min = (30, 70)
-            horizon_min = (-30, 90)
-            ev_agg_mode = "Median ± IQR (Robust Default)"
+    def display_peri_event_lfp_response_panel(
+        self,
+        plotting_data: list | None,
+        selected_events: pd.DataFrame | None = None,
+        all_events=None,
+        x_range=None,
+        key: str = "lfp_adbs_res",
+        is_compare_mode: bool = False,
+        compare_target_session: dict | None = None,
+        show_divider: bool = False,
+        default_scope: str = "all_dates",
+    ) -> dict | None:
+        """Render standalone Peri-Event LFP Response Trajectory & KPI lens."""
+        if not plotting_data:
+            return None
 
-            if not active_ev_df.empty:
+        sel_ev_df: pd.DataFrame = (
+            selected_events
+            if isinstance(selected_events, pd.DataFrame)
+            and not selected_events.empty
+            else pd.DataFrame()
+        )
+        has_sel_ev = not sel_ev_df.empty
+        all_ev_df: pd.DataFrame = (
+            all_events
+            if isinstance(all_events, pd.DataFrame)
+            else (
+                pd.DataFrame(all_events)
+                if all_events is not None and len(all_events) > 0
+                else sel_ev_df
+            )
+        )
+        active_ev_df: pd.DataFrame = sel_ev_df if has_sel_ev else all_ev_df
+        ev_x_range = (
+            x_range
+            if (default_scope == "synced_window" and not has_sel_ev)
+            else None
+        )
+        chosen_ev_filter = None
+        chosen_regime = "all"
+        pre_win_min = (-10, 0)
+        post_win_min = (30, 70)
+        horizon_min = (-30, 90)
+        ev_agg_mode = "Median ± IQR (Robust Default)"
+
+        if not active_ev_df.empty:
+            if show_divider:
                 st.divider()
-                nm_col = (
-                    "EventName"
-                    if "EventName" in active_ev_df.columns
-                    else (
-                        "Event Name"
-                        if "Event Name" in active_ev_df.columns
-                        else None
-                    )
-                )
-                uniq_ev_names = (
-                    sorted(
-                        {
-                            str(x)
-                            for x in active_ev_df[nm_col].dropna().tolist()
-                            if str(x).strip()
-                        }
-                    )
-                    if nm_col
-                    else []
-                )
-                default_ev_idx = 0
-                for idx_u, u_nm in enumerate(uniq_ev_names):
-                    if any(
-                        k in u_nm.lower()
-                        for k in (
-                            "medikament",
-                            "med",
-                            "levodopa",
-                            "dose",
-                            "pill",
-                        )
-                    ):
-                        default_ev_idx = idx_u
-                        break
 
-                ev_c1, ev_c2, ev_c3 = st.columns(
-                    [5.8, 3.4, 2.8], vertical_alignment="center"
+            scope_opts: list[tuple[str, str]] = [
+                ("all_dates", tr_text("All Events in Selected Dates")),
+                ("synced_window", tr_text("Synced with Timeline Window")),
+            ]
+            if has_sel_ev:
+                scope_opts.insert(
+                    0,
+                    (
+                        "pinned_markers",
+                        tr_text(f"Pinned Event Markers ({len(sel_ev_df)})"),
+                    ),
                 )
-                with ev_c2:
-                    if len(uniq_ev_names) > 1 and not has_sel_ev:
-                        chosen_ev_filter = st.selectbox(
-                            "Event Type",
-                            options=uniq_ev_names,
-                            index=default_ev_idx,
-                            key=f"{key}_ev_type_select",
-                            label_visibility="collapsed",
-                            help=(
-                                "Select which logged patient event type to "
-                                "align at t = 0 min (or tick specific "
-                                "individual events in the 'Event Markers' "
-                                "popover above)."
-                            ),
-                        )
-                    elif len(uniq_ev_names) == 1:
-                        chosen_ev_filter = uniq_ev_names[0]
-                with ev_c3:
-                    with self._popover_or_expander(
-                        ":material/tune: Window & Metric"
-                    ):
-                        ev_agg_mode = st.radio(
-                            "Trajectory Aggregation Metric",
-                            options=[
-                                "Median ± IQR (Robust Default)",
-                                "Mean ± 1 SEM (Parametric)",
-                            ],
-                            index=0,
-                            key=f"{key}_ev_agg_mode",
-                            help=(
-                                "Median ± IQR (25th–75th percentile) prevents "
-                                "single movement artifact spikes from "
-                                "distorting the post-event LFP trajectory."
-                            ),
-                        )
-                        horizon_lbl = st.selectbox(
-                            "Plot Time Horizon Around Event (t = 0 min)",
-                            options=[
-                                ("-30 to +90 min (Acute Peri-Event Default)"),
-                                "-40 to +120 min (2-Hour Extended Window)",
-                                "-60 to +180 min (3-Hour Extended Window)",
-                                (
-                                    "-60 to +240 min (4-Hour Extended / "
-                                    "Dose-Cycle Window)"
-                                ),
-                                "-30 to +60 min (Short Symptom Marker Window)",
-                            ],
-                            index=0,
-                            key=f"{key}_ev_horizon",
-                        )
-                        if "+240" in horizon_lbl:
-                            horizon_min = (-60, 240)
-                        elif "+180" in horizon_lbl:
-                            horizon_min = (-60, 180)
-                        elif "+120" in horizon_lbl:
-                            horizon_min = (-40, 120)
-                        elif "+60" in horizon_lbl:
-                            horizon_min = (-30, 60)
-                        else:
-                            horizon_min = (-30, 90)
-                        pre_win_min = st.slider(
-                            "Pre-Event Baseline Window (min)",
-                            min_value=-60,
-                            max_value=0,
-                            value=(-10, 0),
-                            step=10,
-                            key=f"{key}_ev_pre_win",
-                            help=(
-                                "Pre-event 10-minute LFP bin(s) up to 60 min "
-                                "before the logged event used as the 0% "
-                                "reference baseline (-10–0 min captures the "
-                                "immediate pre-event baseline)."
-                            ),
-                        )
-                        post_win_min = st.slider(
-                            "Post-Event Target Effect Window (min)",
-                            min_value=0,
-                            max_value=int(horizon_min[1]),
-                            value=(30, min(70, int(horizon_min[1]))),
-                            step=10,
-                            key=f"{key}_ev_post_win",
-                            help=(
-                                "Post-event 10-minute LFP bin(s) evaluated "
-                                "against the pre-event baseline (e.g. +30 to "
-                                "+70 min for acute post-event suppression or "
-                                "up to +240 min for extended 4-hour cycles)."
-                            ),
-                        )
-                with ev_c1:
-                    ev_title_lbl = chosen_ev_filter or "Logged Patient Events"
-                    st.markdown(
-                        (
-                            "**:material/bolt: Peri-Event LFP "
-                            "Response (`"
-                            f"{horizon_min[0]}"
-                            "m` to `+"
-                            f"{horizon_min[1]}"
-                            "m`) — "
-                            f"{ev_title_lbl}"
-                            "**"
-                        )
-                    )
-
-            ev_resp = DataProcessor.compute_event_triggered_lfp_response(
-                plotting_data,
-                active_ev_df,
-                event_filter=chosen_ev_filter,
-                window_min=horizon_min,
-                pre_window_min=pre_win_min,
-                post_window_min=post_win_min,
-                x_range=x_range,
+            scope_label_map = dict(scope_opts)
+            scope_codes = [c for c, _ in scope_opts]
+            scope_mode_key = f"{key}_ev_scope_mode"
+            was_pin_key = f"_{key}_ev_was_pinned"
+            prev_pinned = bool(st.session_state.get(was_pin_key, False))
+            default_scope_code = (
+                "pinned_markers"
+                if has_sel_ev
+                else (
+                    "synced_window"
+                    if default_scope == "synced_window"
+                    else "all_dates"
+                )
             )
-            if ev_resp.get("has_events"):
-                use_median = ev_agg_mode.startswith("Median")
-                cb_ev = is_colorblind_safe_active()
-                ev_colors = {
-                    "Left": "#0072B2" if cb_ev else "#2563EB",
-                    "Right": "#D55E00" if cb_ev else "#D97706",
-                }
-                ev_ribbons = {
-                    "Left": (
-                        "rgba(0, 114, 178, 0.14)"
-                        if cb_ev
-                        else "rgba(37, 99, 235, 0.14)"
-                    ),
-                    "Right": (
-                        "rgba(213, 94, 0, 0.14)"
-                        if cb_ev
-                        else "rgba(217, 119, 6, 0.14)"
-                    ),
-                }
+            if has_sel_ev and not prev_pinned:
+                st.session_state[scope_mode_key] = "pinned_markers"
+            st.session_state[was_pin_key] = has_sel_ev
+            if (
+                scope_mode_key in st.session_state
+                and st.session_state.get(scope_mode_key) not in scope_codes
+            ):
+                st.session_state[scope_mode_key] = default_scope_code
 
-                # Render Before-vs-After Window Comparison Cards per Hemisphere
-                card_blocks = []
-                high_beta_notes = []
-                for hemi, h_ev in ev_resp.get("hemispheres", {}).items():
-                    n_ev = int(h_ev.get("n_events", 0))
-                    mon_lbl = (
-                        h_ev.get("monitor_band_label")
-                        or "Configured IPG Monitor Band · 10-min Bins"
-                    )
-                    mon_f = h_ev.get("monitor_freq_hz")
-                    if mon_f is not None and float(mon_f) > 20.5:
-                        high_beta_notes.append(
-                            (
-                                "**"
-                                f"{hemi}"
-                                " (`"
-                                f"{mon_f:.1f}"
-                                " Hz` High-Beta Monitor):** High-Beta (`>20.5 "
-                                "Hz`) typically exhibits smaller Levodopa LFP "
-                                "drops than Low-Beta (`13–20 Hz`)."
-                            )
-                        )
-                    if use_median:
-                        pre_v = float(h_ev.get("pre_median_lfp", 0.0))
-                        post_v = float(h_ev.get("post_median_lfp", 0.0))
-                        d_au = float(
-                            h_ev.get("paired_median_delta_au", post_v - pre_v)
-                        )
-                        win_pct = float(
-                            h_ev.get("window_median_pct_change", 0.0)
-                        )
-                        q25_p = float(
-                            h_ev.get("window_q25_pct_change", win_pct)
-                        )
-                        q75_p = float(
-                            h_ev.get("window_q75_pct_change", win_pct)
-                        )
-                        spread_txt = (
-                            "IQR: "
-                            f"{q25_p:+.1f}"
-                            "% to "
-                            f"{q75_p:+.1f}"
-                            "% · Paired LFP: "
-                            f"{pre_v:.1f}"
-                            " → "
-                            f"{post_v:.1f}"
-                            " a.u. ("
-                            f"{d_au:+.1f}"
-                            " a.u.)"
-                        )
-                    else:
-                        pre_v = float(h_ev.get("pre_mean_lfp", 0.0))
-                        post_v = float(h_ev.get("post_mean_lfp", 0.0))
-                        d_au = float(
-                            h_ev.get("paired_mean_delta_au", post_v - pre_v)
-                        )
-                        win_pct = float(h_ev.get("window_mean_pct_change", 0.0))
-                        sem_p = float(h_ev.get("window_sem_pct_change", 0.0))
-                        spread_txt = (
-                            "±1 SEM: ±"
-                            f"{sem_p:.1f}"
-                            "% · Paired LFP: "
-                            f"{pre_v:.1f}"
-                            " → "
-                            f"{post_v:.1f}"
-                            " a.u. ("
-                            f"{d_au:+.1f}"
-                            " a.u.)"
-                        )
-
-                    nadir_min = h_ev.get("nadir_min")
-                    max_supp = float(h_ev.get("max_suppression_pct", 0.0))
-                    nadir_txt = (
-                        f"Peak Nadir: {-max_supp:+.1f}% at +{nadir_min} min"
-                        if nadir_min is not None
-                        else "Peak Nadir: —"
-                    )
-                    accent_cls = (
-                        "dbs-kpi-card--blue"
-                        if hemi == "Left"
-                        else "dbs-kpi-card--amber"
-                    )
-                    badge_cls = (
-                        "dbs-kpi-badge--emerald"
-                        if win_pct <= -10.0
-                        else (
-                            "dbs-kpi-badge--amber"
-                            if win_pct < 0.0
-                            else "dbs-kpi-badge--slate"
-                        )
-                    )
-                    ev_hdr_txt = tr_text(
-                        f"{hemi} Hemisphere (n = {n_ev} Events)"
-                    )
-                    ev_win_unit = tr_text(
-                        f"in +{post_win_min[0]}–+{post_win_min[1]} min vs. "
-                        f"Pre ({pre_win_min[0]}–{pre_win_min[1]} min)"
-                    )
-                    spread_loc = tr_text(spread_txt)
-                    nadir_loc = tr_text(nadir_txt)
-                    ui_frags = load_html_fragments(
-                        "templates/ui_components.html"
-                    )
-                    card_blocks.append(
-                        render_html_template(
-                            ui_frags["peri_event_kpi_card"],
-                            accent_cls=accent_cls,
-                            ev_hdr_txt=ev_hdr_txt,
-                            badge_cls=badge_cls,
-                            mon_lbl_txt=tr_text(str(mon_lbl)),
-                            win_pct=f"{win_pct:+.1f}",
-                            ev_win_unit=ev_win_unit,
-                            spread_loc=spread_loc,
-                            nadir_loc=nadir_loc,
-                        )
-                    )
-                if card_blocks:
-                    st.markdown(
-                        (
-                            '<div class="dbs-kpi-grid dbs-kpi-grid--wide">'
-                            f"{''.join(card_blocks)}"
-                            "</div>"
-                        ),
-                        unsafe_allow_html=True,
-                    )
-
-                fig_ev = go.Figure()
-
-                all_y_vals = [0.0]
-                for hemi, h_ev in ev_resp.get("hemispheres", {}).items():
-                    c_rows = h_ev.get("curve", [])
-                    if not c_rows:
-                        continue
-                    x_min = [r["bin_min"] for r in c_rows]
-                    col_hex = ev_colors.get(hemi, "#2563EB")
-                    if use_median:
-                        y_pct = [
-                            r.get("median_pct_change", r["mean_pct_change"])
-                            for r in c_rows
-                        ]
-                        q25_y = [
-                            r.get("q25_pct_change", y)
-                            for r, y in zip(c_rows, y_pct)
-                        ]
-                        q75_y = [
-                            r.get("q75_pct_change", y)
-                            for r, y in zip(c_rows, y_pct)
-                        ]
-                        all_y_vals.extend(q25_y + q75_y)
-                        fig_ev.add_trace(
-                            go.Scatter(
-                                x=x_min + x_min[::-1],
-                                y=q75_y + q25_y[::-1],
-                                fill="toself",
-                                fillcolor=ev_ribbons.get(
-                                    hemi, "rgba(37, 99, 235, 0.14)"
-                                ),
-                                line=dict(color="rgba(255,255,255,0)"),
-                                hoverinfo="skip",
-                                showlegend=True,
-                                name=f"{hemi} IQR (P25–P75)",
-                            )
-                        )
-                        fig_ev.add_trace(
-                            go.Scatter(
-                                x=x_min,
-                                y=y_pct,
-                                mode="lines+markers",
-                                name=(
-                                    f"{hemi}"
-                                    " Median % Δ (n="
-                                    f"{h_ev.get('n_events', 1)}"
-                                    ")"
-                                ),
-                                line=dict(color=col_hex, width=2.4),
-                                marker=dict(size=7, color=col_hex),
-                            )
-                        )
-                    else:
-                        y_pct = [r["mean_pct_change"] for r in c_rows]
-                        sem_pct = [r["sem_pct_change"] for r in c_rows]
-                        all_y_vals.extend(
-                            [y - s for y, s in zip(y_pct, sem_pct)]
-                            + [y + s for y, s in zip(y_pct, sem_pct)]
-                        )
-                        fig_ev.add_trace(
-                            go.Scatter(
-                                x=x_min,
-                                y=y_pct,
-                                error_y=dict(
-                                    type="data",
-                                    array=sem_pct,
-                                    visible=True,
-                                    color=col_hex,
-                                ),
-                                mode="lines+markers",
-                                name=(
-                                    f"{hemi}"
-                                    " Mean % Δ ± SEM (n="
-                                    f"{h_ev.get('n_events', 1)}"
-                                    ")"
-                                ),
-                                line=dict(color=col_hex, width=2.4),
-                                marker=dict(size=7, color=col_hex),
-                            )
-                        )
-
-                y_min_v = min(all_y_vals, default=-20.0)
-                y_max_v = max(all_y_vals, default=20.0)
-                y_span = max(y_max_v - y_min_v, 20.0)
-
-                self._add_event_window_overlays(
-                    fig_ev, pre_win_min, post_win_min, cb_ev
-                )
-                ev_vline_col = "#7E22CE" if cb_ev else "#DC2626"
-                fig_ev.add_vline(
-                    x=0,
-                    line_dash="dash",
-                    line_color=ev_vline_col,
-                    line_width=1.6,
-                    annotation_text="Event (t=0m)",
-                    annotation_position="bottom right",
-                    annotation_font=dict(size=10, color=ev_vline_col),
-                )
-                fig_ev.add_hline(y=0, line_dash="dot", line_color="#64748B")
-                span_min = int(horizon_min[1]) - int(horizon_min[0])
-                ev_dtick = (
-                    30 if span_min > 180 else (20 if span_min > 130 else 10)
-                )
-                fig_ev.update_layout(
-                    template="plotly_white",
-                    height=330,
-                    margin=dict(t=52, b=46, l=54, r=30),
-                    hovermode="x unified",
-                    xaxis=dict(
-                        title=(
-                            "Time Relative to Logged Event (minutes, 10-min "
-                            "On-Chip IPG Bins)"
-                        ),
-                        dtick=ev_dtick,
-                    ),
-                    yaxis=dict(
-                        title="LFP Change vs. Pre-Event Baseline (%)",
-                        range=[
-                            y_min_v - y_span * 0.14,
-                            y_max_v + y_span * 0.28,
-                        ],
-                    ),
-                    legend=dict(
-                        orientation="h",
-                        y=1.06,
-                        yanchor="bottom",
-                        x=0.5,
-                        xanchor="center",
-                        font=dict(size=11),
-                    ),
-                )
-                self._render_and_capture_plotly(
-                    fig_ev,
-                    width="stretch",
-                    key=f"{key}_ev_response_plotly",
-                    config=PLOTLY_CONFIG,
-                )
-                for hb_note in high_beta_notes:
-                    st.caption(f":material/info: {hb_note}")
+            ev_c1, ev_c2, ev_c3 = st.columns(
+                [5.8, 3.4, 2.8], vertical_alignment="center"
+            )
+            has_mixed_regimes = self._has_mixed_timeline_regimes(plotting_data)
+            if has_mixed_regimes:
+                sc_c1, sc_c2 = st.columns([6.4, 5.6])
             else:
-                st.caption(
-                    ":material/info: No paired 10-minute LFP trend bins "
-                    "matched the selected event filter and time horizon."
+                sc_c1 = st.container()
+                sc_c2 = None
+
+            with sc_c1:
+                sel_ev_scope = st.segmented_control(
+                    ":material/filter_alt: Event Cohort Scope",
+                    options=scope_codes,
+                    default=(
+                        None
+                        if scope_mode_key in st.session_state
+                        else default_scope_code
+                    ),
+                    format_func=scope_label_map.__getitem__,
+                    key=scope_mode_key,
+                    help=(
+                        "Pool all events across selected dates (independent of "
+                        "Timeline zoom), sync to the active Timeline window, "
+                        "or isolate pinned Event Markers."
+                    ),
                 )
+            if sel_ev_scope not in scope_codes:
+                sel_ev_scope = default_scope_code
+
+            is_pinned_scope = bool(
+                sel_ev_scope == "pinned_markers" and has_sel_ev
+            )
+            if is_pinned_scope:
+                active_ev_df = sel_ev_df
+                ev_x_range = None
+            elif sel_ev_scope == "synced_window":
+                active_ev_df = all_ev_df
+                ev_x_range = (
+                    (
+                        compare_target_session["start"],
+                        compare_target_session["end"],
+                    )
+                    if (
+                        is_compare_mode
+                        and isinstance(compare_target_session, dict)
+                        and "start" in compare_target_session
+                        and "end" in compare_target_session
+                    )
+                    else x_range
+                )
+            else:
+                active_ev_df = all_ev_df
+                ev_x_range = None
+
+            if sc_c2 is not None:
+                regime_opts = [
+                    ("all", tr_text("All Regimes")),
+                    ("cdbs", tr_text("Open-Loop cDBS Only")),
+                    ("adbs", tr_text("Closed-Loop aDBS Only")),
+                ]
+                regime_label_map = dict(regime_opts)
+                regime_codes = [c for c, _ in regime_opts]
+                regime_key = f"{key}_ev_regime_mode"
+                if (
+                    regime_key in st.session_state
+                    and st.session_state.get(regime_key) not in regime_codes
+                ):
+                    st.session_state[regime_key] = "all"
+                with sc_c2:
+                    picked_reg = st.segmented_control(
+                        ":material/tune: Stimulation Regime",
+                        options=regime_codes,
+                        default=(
+                            None if regime_key in st.session_state else "all"
+                        ),
+                        format_func=regime_label_map.__getitem__,
+                        key=regime_key,
+                        help=(
+                            "Stratify peri-event LFP trajectories across "
+                            "Open-Loop cDBS vs. Closed-Loop aDBS epochs."
+                        ),
+                    )
+                chosen_regime = (
+                    str(picked_reg) if picked_reg in regime_codes else "all"
+                )
+
+            nm_col = (
+                "EventName"
+                if "EventName" in active_ev_df.columns
+                else (
+                    "Event Name"
+                    if "Event Name" in active_ev_df.columns
+                    else None
+                )
+            )
+            uniq_ev_names = (
+                sorted(
+                    {
+                        str(x)
+                        for x in active_ev_df[nm_col].dropna().tolist()
+                        if str(x).strip()
+                    }
+                )
+                if nm_col
+                else []
+            )
+            default_ev_idx = 0
+            for idx_u, u_nm in enumerate(uniq_ev_names):
+                if any(
+                    k in u_nm.lower()
+                    for k in (
+                        "medikament",
+                        "med",
+                        "levodopa",
+                        "dose",
+                        "pill",
+                    )
+                ):
+                    default_ev_idx = idx_u
+                    break
+
+            with ev_c2:
+                if len(uniq_ev_names) > 1 and not is_pinned_scope:
+                    chosen_ev_filter = st.selectbox(
+                        "Event Type",
+                        options=uniq_ev_names,
+                        index=default_ev_idx,
+                        key=f"{key}_ev_type_select",
+                        label_visibility="collapsed",
+                        help=(
+                            "Select which logged patient event type to "
+                            "align at t = 0 min (or tick specific "
+                            "individual events in the 'Event Markers' "
+                            "popover above)."
+                        ),
+                    )
+                elif len(uniq_ev_names) == 1:
+                    chosen_ev_filter = uniq_ev_names[0]
+            with ev_c3:
+                with self._popover_or_expander(
+                    ":material/tune: Window & Metric"
+                ):
+                    ev_agg_mode = st.radio(
+                        "Trajectory Aggregation Metric",
+                        options=[
+                            "Median ± IQR (Robust Default)",
+                            "Mean ± 1 SEM (Parametric)",
+                        ],
+                        index=0,
+                        key=f"{key}_ev_agg_mode",
+                        help=(
+                            "Median ± IQR (25th–75th percentile) prevents "
+                            "single movement artifact spikes from "
+                            "distorting the post-event LFP trajectory."
+                        ),
+                    )
+                    horizon_lbl = st.selectbox(
+                        "Plot Time Horizon Around Event (t = 0 min)",
+                        options=[
+                            ("-30 to +90 min (Acute Peri-Event Default)"),
+                            "-40 to +120 min (2-Hour Extended Window)",
+                            "-60 to +180 min (3-Hour Extended Window)",
+                            (
+                                "-60 to +240 min (4-Hour Extended / "
+                                "Dose-Cycle Window)"
+                            ),
+                            "-30 to +60 min (Short Symptom Marker Window)",
+                        ],
+                        index=0,
+                        key=f"{key}_ev_horizon",
+                    )
+                    if "+240" in horizon_lbl:
+                        horizon_min = (-60, 240)
+                    elif "+180" in horizon_lbl:
+                        horizon_min = (-60, 180)
+                    elif "+120" in horizon_lbl:
+                        horizon_min = (-40, 120)
+                    elif "+60" in horizon_lbl:
+                        horizon_min = (-30, 60)
+                    else:
+                        horizon_min = (-30, 90)
+                    pre_win_min = st.slider(
+                        "Pre-Event Baseline Window (min)",
+                        min_value=-60,
+                        max_value=0,
+                        value=(-10, 0),
+                        step=10,
+                        key=f"{key}_ev_pre_win",
+                        help=(
+                            "Pre-event 10-minute LFP bin(s) up to 60 min "
+                            "before the logged event used as the 0% "
+                            "reference baseline (-10–0 min captures the "
+                            "immediate pre-event baseline)."
+                        ),
+                    )
+                    post_win_min = st.slider(
+                        "Post-Event Target Effect Window (min)",
+                        min_value=0,
+                        max_value=int(horizon_min[1]),
+                        value=(30, min(70, int(horizon_min[1]))),
+                        step=10,
+                        key=f"{key}_ev_post_win",
+                        help=(
+                            "Post-event 10-minute LFP bin(s) evaluated "
+                            "against the pre-event baseline (e.g. +30 to "
+                            "+70 min for acute post-event suppression or "
+                            "up to +240 min for extended 4-hour cycles)."
+                        ),
+                    )
+            with ev_c1:
+                ev_title_lbl = chosen_ev_filter or "Logged Patient Events"
+                st.markdown(
+                    (
+                        "**:material/bolt: Peri-Event LFP "
+                        "Response (`"
+                        f"{horizon_min[0]}"
+                        "m` to `+"
+                        f"{horizon_min[1]}"
+                        "m`) — "
+                        f"{ev_title_lbl}"
+                        "**"
+                    )
+                )
+
+        ev_resp = DataProcessor.compute_event_triggered_lfp_response(
+            plotting_data,
+            active_ev_df,
+            event_filter=chosen_ev_filter,
+            window_min=horizon_min,
+            pre_window_min=pre_win_min,
+            post_window_min=post_win_min,
+            x_range=ev_x_range,
+            regime_filter=chosen_regime,
+        )
+        if ev_resp.get("has_events"):
+            use_median = ev_agg_mode.startswith("Median")
+            cb_ev = is_colorblind_safe_active()
+            ev_colors = {
+                "Left": "#0072B2" if cb_ev else "#2563EB",
+                "Right": "#D55E00" if cb_ev else "#D97706",
+            }
+            ev_ribbons = {
+                "Left": (
+                    "rgba(0, 114, 178, 0.14)"
+                    if cb_ev
+                    else "rgba(37, 99, 235, 0.14)"
+                ),
+                "Right": (
+                    "rgba(213, 94, 0, 0.14)"
+                    if cb_ev
+                    else "rgba(217, 119, 6, 0.14)"
+                ),
+            }
+
+            card_blocks = []
+            high_beta_notes = []
+            for hemi, h_ev in ev_resp.get("hemispheres", {}).items():
+                n_ev = int(h_ev.get("n_events", 0))
+                mon_lbl = (
+                    h_ev.get("monitor_band_label")
+                    or "Configured IPG Monitor Band · 10-min Bins"
+                )
+                mon_f = h_ev.get("monitor_freq_hz")
+                if mon_f is not None and float(mon_f) > 20.5:
+                    high_beta_notes.append(
+                        (
+                            "**"
+                            f"{hemi}"
+                            " (`"
+                            f"{mon_f:.1f}"
+                            " Hz` High-Beta Monitor):** High-Beta (`>20.5 "
+                            "Hz`) typically exhibits smaller Levodopa LFP "
+                            "drops than Low-Beta (`13–20 Hz`)."
+                        )
+                    )
+                if h_ev.get("mixed_sensing_bands"):
+                    hz_vals_str = ", ".join(
+                        f"{float(v):.1f} Hz"
+                        for v in (h_ev.get("sensing_band_hz_values") or [])
+                    )
+                    high_beta_notes.append(
+                        f"**{hemi} (`{hz_vals_str}` Reprogrammed Sensing "
+                        "Bands):** Pooled events span multiple sensing "
+                        "frequencies; curves are normalized (%) to each "
+                        "event's pre-event baseline, while paired a.u. "
+                        "values span distinct spectral bins."
+                    )
+                if use_median:
+                    pre_v = float(h_ev.get("pre_median_lfp", 0.0))
+                    post_v = float(h_ev.get("post_median_lfp", 0.0))
+                    d_au = float(
+                        h_ev.get("paired_median_delta_au", post_v - pre_v)
+                    )
+                    win_pct = float(h_ev.get("window_median_pct_change", 0.0))
+                    q25_p = float(h_ev.get("window_q25_pct_change", win_pct))
+                    q75_p = float(h_ev.get("window_q75_pct_change", win_pct))
+                    spread_txt = (
+                        "IQR: "
+                        f"{q25_p:+.1f}"
+                        "% to "
+                        f"{q75_p:+.1f}"
+                        "% · Paired LFP: "
+                        f"{pre_v:.1f}"
+                        " → "
+                        f"{post_v:.1f}"
+                        " a.u. ("
+                        f"{d_au:+.1f}"
+                        " a.u.)"
+                    )
+                else:
+                    pre_v = float(h_ev.get("pre_mean_lfp", 0.0))
+                    post_v = float(h_ev.get("post_mean_lfp", 0.0))
+                    d_au = float(
+                        h_ev.get("paired_mean_delta_au", post_v - pre_v)
+                    )
+                    win_pct = float(h_ev.get("window_mean_pct_change", 0.0))
+                    sem_p = float(h_ev.get("window_sem_pct_change", 0.0))
+                    spread_txt = (
+                        "±1 SEM: ±"
+                        f"{sem_p:.1f}"
+                        "% · Paired LFP: "
+                        f"{pre_v:.1f}"
+                        " → "
+                        f"{post_v:.1f}"
+                        " a.u. ("
+                        f"{d_au:+.1f}"
+                        " a.u.)"
+                    )
+
+                nadir_min = h_ev.get("nadir_min")
+                max_supp = float(h_ev.get("max_suppression_pct", 0.0))
+                nadir_txt = (
+                    f"Peak Nadir: {-max_supp:+.1f}% at +{nadir_min} min"
+                    if nadir_min is not None
+                    else "Peak Nadir: —"
+                )
+                accent_cls = (
+                    "dbs-kpi-card--blue"
+                    if hemi == "Left"
+                    else "dbs-kpi-card--amber"
+                )
+                badge_cls = (
+                    "dbs-kpi-badge--emerald"
+                    if win_pct <= -10.0
+                    else (
+                        "dbs-kpi-badge--amber"
+                        if win_pct < 0.0
+                        else "dbs-kpi-badge--slate"
+                    )
+                )
+                ev_hdr_txt = tr_text(f"{hemi} Hemisphere (n = {n_ev} Events)")
+                ev_win_unit = tr_text(
+                    f"in +{post_win_min[0]}–+{post_win_min[1]} min vs. "
+                    f"Pre ({pre_win_min[0]}–{pre_win_min[1]} min)"
+                )
+                spread_loc = tr_text(spread_txt)
+                nadir_loc = tr_text(nadir_txt)
+                amp_d = h_ev.get("paired_median_amp_delta_ma")
+                if amp_d is not None and abs(float(amp_d)) >= 0.01:
+                    amp_d_loc = tr_text(f"Stim Δ: {float(amp_d):+.2f} mA")
+                    nadir_loc = f"{nadir_loc} · {amp_d_loc}"
+                ui_frags = load_html_fragments("templates/ui_components.html")
+                card_blocks.append(
+                    render_html_template(
+                        ui_frags["peri_event_kpi_card"],
+                        accent_cls=accent_cls,
+                        ev_hdr_txt=html.escape(ev_hdr_txt),
+                        badge_cls=badge_cls,
+                        mon_lbl_txt=html.escape(tr_text(str(mon_lbl))),
+                        win_pct=f"{win_pct:+.1f}",
+                        ev_win_unit=html.escape(ev_win_unit),
+                        spread_loc=html.escape(spread_loc),
+                        nadir_loc=html.escape(nadir_loc),
+                    )
+                )
+            if card_blocks:
+                st.markdown(
+                    (
+                        '<div class="dbs-kpi-grid dbs-kpi-grid--wide">'
+                        f"{''.join(card_blocks)}"
+                        "</div>"
+                    ),
+                    unsafe_allow_html=True,
+                )
+
+            fig_ev = go.Figure()
+
+            all_y_vals = [0.0]
+            for hemi, h_ev in ev_resp.get("hemispheres", {}).items():
+                c_rows = h_ev.get("curve", [])
+                if not c_rows:
+                    continue
+                x_min = [r["bin_min"] for r in c_rows]
+                col_hex = ev_colors.get(hemi, "#2563EB")
+                if use_median:
+                    y_pct = [
+                        r.get("median_pct_change", r["mean_pct_change"])
+                        for r in c_rows
+                    ]
+                    q25_y = [
+                        r.get("q25_pct_change", y)
+                        for r, y in zip(c_rows, y_pct)
+                    ]
+                    q75_y = [
+                        r.get("q75_pct_change", y)
+                        for r, y in zip(c_rows, y_pct)
+                    ]
+                    all_y_vals.extend(q25_y + q75_y)
+                    fig_ev.add_trace(
+                        go.Scatter(
+                            x=x_min + x_min[::-1],
+                            y=q75_y + q25_y[::-1],
+                            fill="toself",
+                            fillcolor=ev_ribbons.get(
+                                hemi, "rgba(37, 99, 235, 0.14)"
+                            ),
+                            line=dict(color="rgba(255,255,255,0)"),
+                            hoverinfo="skip",
+                            showlegend=True,
+                            name=f"{hemi} IQR (P25–P75)",
+                        )
+                    )
+                    fig_ev.add_trace(
+                        go.Scatter(
+                            x=x_min,
+                            y=y_pct,
+                            mode="lines+markers",
+                            name=(
+                                f"{hemi} Median % Δ (n="
+                                f"{h_ev.get('n_events', 1)})"
+                            ),
+                            line=dict(color=col_hex, width=2.4),
+                            marker=dict(size=7, color=col_hex),
+                        )
+                    )
+                else:
+                    y_pct = [r["mean_pct_change"] for r in c_rows]
+                    sem_pct = [r["sem_pct_change"] for r in c_rows]
+                    all_y_vals.extend(
+                        [y - s for y, s in zip(y_pct, sem_pct)]
+                        + [y + s for y, s in zip(y_pct, sem_pct)]
+                    )
+                    fig_ev.add_trace(
+                        go.Scatter(
+                            x=x_min,
+                            y=y_pct,
+                            error_y=dict(
+                                type="data",
+                                array=sem_pct,
+                                visible=True,
+                                color=col_hex,
+                            ),
+                            mode="lines+markers",
+                            name=(
+                                f"{hemi} Mean % Δ ± SEM (n="
+                                f"{h_ev.get('n_events', 1)})"
+                            ),
+                            line=dict(color=col_hex, width=2.4),
+                            marker=dict(size=7, color=col_hex),
+                        )
+                    )
+
+            y_min_v = min(all_y_vals, default=-20.0)
+            y_max_v = max(all_y_vals, default=20.0)
+            y_span = max(y_max_v - y_min_v, 20.0)
+
+            self._add_event_window_overlays(
+                fig_ev, pre_win_min, post_win_min, cb_ev
+            )
+            ev_vline_col = "#7E22CE" if cb_ev else "#DC2626"
+            fig_ev.add_vline(
+                x=0,
+                line_dash="dash",
+                line_color=ev_vline_col,
+                line_width=1.6,
+                annotation_text="Event (t=0m)",
+                annotation_position="bottom right",
+                annotation_font=dict(size=10, color=ev_vline_col),
+            )
+            fig_ev.add_hline(y=0, line_dash="dot", line_color="#64748B")
+            span_min = int(horizon_min[1]) - int(horizon_min[0])
+            ev_dtick = 30 if span_min > 180 else (20 if span_min > 130 else 10)
+            fig_ev.update_layout(
+                template="plotly_white",
+                height=330,
+                margin=dict(t=52, b=46, l=54, r=30),
+                hovermode="x unified",
+                xaxis=dict(
+                    title=(
+                        "Time Relative to Logged Event (minutes, 10-min "
+                        "On-Chip IPG Bins)"
+                    ),
+                    dtick=ev_dtick,
+                ),
+                yaxis=dict(
+                    title="LFP Change vs. Pre-Event Baseline (%)",
+                    range=[
+                        y_min_v - y_span * 0.14,
+                        y_max_v + y_span * 0.28,
+                    ],
+                ),
+                legend=dict(
+                    orientation="h",
+                    y=1.06,
+                    yanchor="bottom",
+                    x=0.5,
+                    xanchor="center",
+                    font=dict(size=11),
+                ),
+            )
+            self._render_and_capture_plotly(
+                fig_ev,
+                width="stretch",
+                key=f"{key}_ev_response_plotly",
+                config=PLOTLY_CONFIG,
+            )
+            for hb_note in high_beta_notes:
+                st.caption(f":material/info: {hb_note}")
+        else:
+            st.caption(
+                ":material/info: No paired 10-minute LFP trend bins "
+                "matched the selected event filter and time horizon."
+            )
+        return ev_resp
+
+    def display_adbs_threshold_residency_and_event_response(
+        self,
+        plotting_data: list,
+        selected_events: pd.DataFrame = None,
+        all_events=None,
+        x_range=None,
+        key: str = "lfp_adbs_res",
+        is_compare_mode: bool = False,
+        compare_target_session: dict | None = None,
+    ):
+        """
+        Adaptive DBS Threshold Zone Residency (% Time Above / Between / Below)
+        & Medication Event-Triggered LFP Response Curve (-30 min to +180 min).
+        """
+        if not plotting_data:
+            return None
+
+        res_default = DataProcessor.compute_threshold_zone_residency(
+            plotting_data,
+            x_range=x_range,
+            awake_hours=self._resolve_active_awake_hours(),
+        )
+        if not res_default.get("hemispheres"):
+            return None
+
+        exp_key = f"{key}_main_expander"
+        persist_exp_key = f"_{key}_expanded_persist"
+        if persist_exp_key in st.session_state:
+            st.session_state[exp_key] = bool(st.session_state[persist_exp_key])
+        with st.expander(
+            (
+                ":material/speed: Adaptive Stimulation Threshold Zone "
+                "Residency & Medication / Event Response"
+            ),
+            expanded=False,
+            key=exp_key,
+            on_change=self._sync_residency_expander_state,
+            kwargs={"exp_key": exp_key, "persist_key": persist_exp_key},
+        ):
+            hemi_map = self._render_adbs_threshold_residency_body(
+                plotting_data,
+                res_default=res_default,
+                x_range=x_range,
+                key=key,
+                is_compare_mode=is_compare_mode,
+                compare_target_session=compare_target_session,
+            )
+            self.display_peri_event_lfp_response_panel(
+                plotting_data,
+                selected_events=selected_events,
+                all_events=all_events,
+                x_range=x_range,
+                key=key,
+                is_compare_mode=is_compare_mode,
+                compare_target_session=compare_target_session,
+                show_divider=True,
+                default_scope="synced_window",
+            )
 
         return hemi_map
 

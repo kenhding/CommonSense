@@ -35,7 +35,7 @@ hide:
   </div>
   <div>
     <span class="cs-spec-item__k">核心信号引擎</span>
-    <span class="cs-spec-item__v">PATS · PARRM · FOOOF · 多方法 MCR</span>
+    <span class="cs-spec-item__v">PATS · PARRM · FOOOF · MCR v2.1 · Python/AI SDK</span>
   </div>
 </div>
 
@@ -49,7 +49,7 @@ hide:
 
     ---
 
-    在 Windows、macOS 或 Linux 医院工作站上 100% 本地离线运行 CommonSense，无需配置 Python 环境，并附带 SmartScreen 与 Gatekeeper 首次启动安全指引。
+    在 Windows、macOS 或 Linux 医院工作站上本地离线运行 CommonSense，或安装零 UI 依赖的 `commonsense_dbs` Python 工具箱。
 
     [:octicons-arrow-right-24: 安装与首次启动](getting-started/installation.md)
 
@@ -65,9 +65,17 @@ hide:
 
     ---
 
-    逐模块详解临床程控工作流、交互式控件操作、底层 Python 科学计算库、核心算法原理及权威文献依据。
+    逐模块详解临床程控工作流、交互式控件操作、完整算法参数表及权威文献依据。
 
     [:octicons-arrow-right-24: 打开临床用户手册](clinical-manual/workspace-and-upload.md)
+
+-   **:material-code-braces: Python 工具箱与智能体 SDK (`commonsense_dbs`)**
+
+    ---
+
+    在 Jupyter、队列批处理脚本或 `22` 个 LLM/MCP 函数调用工具中无界面运行 100% 临床与信号处理流水线。
+
+    [:octicons-arrow-right-24: Python 工具箱与智能体 SDK](technical/python-toolbox-and-api.md)
 
 -   **:material-function-variant: 信号物理机制与算法验证**
 
@@ -90,14 +98,14 @@ hide:
 | **信号真伪鉴别与去伪迹** | [`250 Hz` `BrainSense Streaming` 与伪迹去除](clinical-manual/streaming-and-titration.md) | 低 Beta 谱峰究竟是真实神经振荡，还是左胸脉冲发生器（IPG）耦合的心电 R 波谐波（`PATS`）或定时器量化折叠的刺激混叠伪迹（`PARRM`）？ |
 | **幅值递增程控与生物标志物** | [量效关系曲线、非周期（`1/f`）与谱峰拟合及 `PAC`](clinical-manual/streaming-and-titration.md) | 刺激电流在何处平台（I<sub>min</sub> 至 I<sub>max</sub>）有效抑制长时程病理性 Beta 簇发（`>= 400 ms`），并调控去除 `1/f` 背景后的周期峰（高于 `1/f` 的 `dB`，`FOOOF` / `specparam`）与二维 `PAC`？ |
 | **居家慢性监测与 `aDBS`** | [`LFP Timeline` 与 `aDBS`](clinical-manual/chronic-lfp-and-adbs.md) | 日间清醒期（`08:00–22:00`）处于 **上 / 下 LFP 阈值**（`UpperLfpThreshold` / `LowerLfpThreshold`）各区间的驻留率是多少？患者居家期间是否切回开环 `cDBS`？服药后 LFP 抑制动力学如何？ |
-| **电极安全监测与会话归档** | [`Impedance`、临床快照与报告](clinical-manual/reports-and-accessibility.md) | 是否存在触点逼近断路（`> 4,000 Ω`）或短路（`< 250 Ω`）安全边界？支持一键归档可重载 `.json` 会话快照、独立交互式 `.html` 报告或 `EN`/`DE`/`中文` 病历参数摘要。 |
+| **电极安全监测与会话归档** | [`Impedance`、会话快照与摘要报告](clinical-manual/reports-and-accessibility.md) | 是否存在触点逼近断路（`> 4,000 Ω`）或短路（`< 250 Ω`）安全边界？支持一键归档可重载 `.json` 会话快照、独立交互式 `.html` 摘要报告或 `EN`/`DE`/`中文` 病历参数摘要。 |
 
 ---
 
 ## 100% 本地离线计算与临床数据隐私保护（GDPR）
 
 !!! info "独立桌面模式下零云端遥测传输"
-    在运行独立离线桌面安装包（Windows、macOS、Linux）或本地 Python 部署时，**100% 的 JSON 解析、数字信号处理与临床报告生成均在医院工作站本地内存中完成**。任何患者身份标识、电生理波形或会话文件均不会上传至外部服务器。
+    在运行独立离线桌面安装包（Windows、macOS、Linux）或本地 Python 部署时，**100% 的 JSON 解析、数字信号处理与摘要报告生成均在医院工作站本地内存中完成**。任何患者身份标识、电生理波形或会话文件均不会上传至外部服务器。
 
     即使发生意外软件异常，CommonSense 可选的[零患者隐私（Zero-PHI）临床异常恢复机制](clinical-manual/reports-and-accessibility.md#5-zero-phi-clinical-error-recovery)也会在展示透明文本预览前，确定性地剥离所有患者姓名、ID、出生日期、设备序列号、日历时间戳及本地文件路径，供临床医师审阅确认。
 

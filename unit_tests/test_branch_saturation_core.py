@@ -1123,8 +1123,8 @@ class TestReportExporterBranchSaturation(unittest.TestCase):
         self.assertNotIn("CHRONIC LFP", note_empty_hz)
 
         for regime, expected_tag in (
-            ("counterfactual_cdbs", "[Counterfactual cDBS Projection]"),
-            ("mixed_cdbs_adbs", "[Mixed cDBS / aDBS Projection]"),
+            ("counterfactual_cdbs", "[Open-Loop Reference Overlay]"),
+            ("mixed_cdbs_adbs", "[Mixed cDBS / aDBS Overlay]"),
             ("closed_loop_adbs", "- Left (Thr 10.0–20.0 a.u."),
         ):
             with patch.object(
@@ -1154,6 +1154,55 @@ class TestReportExporterBranchSaturation(unittest.TestCase):
                     },
                 )
             self.assertIn(expected_tag, note_reg)
+
+        # Unconfigured Open-Loop cDBS emits descriptive baseline quantiles
+        # (never tautological 25%/50%/25%), both with & without medians
+        for dn_mod, expect_med, expect_nt in (
+            ({"day_median": 15.0, "night_median": 9.0}, True, True),
+            ({"day_median": None, "night_median": None}, False, False),
+        ):
+            with patch.object(
+                core_exporter.DataProcessor,
+                "compute_threshold_zone_residency",
+                return_value={
+                    "hemispheres": {
+                        "Left": {
+                            "operating_regime": "counterfactual_cdbs",
+                            "is_simulated": True,
+                            "is_unconfigured_baseline": True,
+                            "lower_threshold": 10.0,
+                            "upper_threshold": 20.0,
+                            "threshold_source": (
+                                "Baseline Awake Quartiles "
+                                "(P25 / P75 — Unconfigured cDBS)"
+                            ),
+                            "daytime_awake": {
+                                "pct_above": 25.0,
+                                "pct_between": 50.0,
+                                "pct_below": 25.0,
+                            },
+                            "day_night_modulation": dn_mod,
+                        }
+                    }
+                },
+            ):
+                note_uncfg = exporter.generate_emr_clinical_note(
+                    emr_model,
+                    export_context={
+                        "precomputed_plot_data": {"lfp_timeline": [1]}
+                    },
+                )
+            self.assertIn("[Open-Loop cDBS — Unconfigured]", note_uncfg)
+            self.assertIn("Awake LFP P25–P75 10.0–20.0 a.u.", note_uncfg)
+            self.assertNotIn("Above 25.0%", note_uncfg)
+            if expect_med:
+                self.assertIn("Median 15.0 a.u.", note_uncfg)
+            else:
+                self.assertNotIn("Median", note_uncfg)
+            if expect_nt:
+                self.assertIn("Night Median 9.0 a.u.", note_uncfg)
+            else:
+                self.assertNotIn("Night Median", note_uncfg)
 
         with patch.object(
             core_exporter.DataProcessor,

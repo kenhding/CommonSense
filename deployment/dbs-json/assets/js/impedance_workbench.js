@@ -122,6 +122,7 @@
         }
         if (lbl) {
           lbl.setAttribute("fill", d.txt_col);
+          lbl.setAttribute("dy", d.ohm_compact ? "0" : "6.5");
           lbl.textContent = d.svg_label;
         }
         if (sub) {
@@ -139,6 +140,7 @@
         }
         if (lbl && p) {
           lbl.setAttribute("fill", "#475569");
+          lbl.setAttribute("dy", p.sub_label ? "0" : "6.5");
           lbl.textContent = p.hemi_label;
         }
         if (sub && p) {

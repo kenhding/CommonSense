@@ -235,10 +235,12 @@ class FooofBurstsProcessor(StreamingProcessor):
                 if not isinstance(ch_obj, dict):
                     continue
                 channel_data = ch_obj.get("TimeDomainData")
-                sample_rate = ch_obj.get("SampleRateInHz")
-                if channel_data is None or sample_rate is None:
+                sample_rate = cls.safe_sample_rate_hz(
+                    ch_obj.get("SampleRateInHz"), default=0.0
+                )
+                if channel_data is None or sample_rate <= 0.0:
                     continue
-                data = np.asarray(channel_data, dtype=float)
+                data = cls.safe_float_signal_array(channel_data)
                 if data.size == 0 or not np.any(np.isfinite(data)):
                     continue
 
@@ -292,9 +294,36 @@ class FooofBurstsProcessor(StreamingProcessor):
                         ch_obj.get("ConcatenateGaps", False),
                     )
                 )
+                lead_off = (
+                    0.0
+                    if concat_across_gaps
+                    else cls._channel_reconstructed_lead_offset_s(ch_obj)
+                )
                 seg_info = cls.compute_timedomain_segments_and_gaps(ch_obj)
-                ch_segments = seg_info.get("segments")
-                ch_gaps = seg_info.get("gaps")
+                ch_segments = [
+                    {
+                        **s_d,
+                        "wall_start_s": round(
+                            lead_off + float(s_d["wall_start_s"]), 6
+                        ),
+                        "wall_end_s": round(
+                            lead_off + float(s_d["wall_end_s"]), 6
+                        ),
+                    }
+                    for s_d in (seg_info.get("segments") or [])
+                ]
+                ch_gaps = [
+                    {
+                        **g_d,
+                        "wall_start_s": round(
+                            lead_off + float(g_d["wall_start_s"]), 6
+                        ),
+                        "wall_end_s": round(
+                            lead_off + float(g_d["wall_end_s"]), 6
+                        ),
+                    }
+                    for g_d in (seg_info.get("gaps") or [])
+                ]
 
                 res = cls._get_cached_beta_analysis(
                     data,

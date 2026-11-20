@@ -1250,15 +1250,15 @@ st.session_state["test_nav_mode"] = nav["mode"]
                     "n_samples": 180,
                 },
                 "clinical_guidance": (
-                    "Daytime residency is 68.4% above Upper Threshold — "
-                    "stimulation may remain pinned near Max Amp; consider "
-                    "raising Upper Threshold toward Daytime P75."
+                    "Minimal mA modulation observed: daytime LFP spent "
+                    "90.0% in Hold — output behaved similarly to "
+                    "fixed-amplitude stimulation."
                 ),
             },
             "Right": {
                 "upper_threshold": 980.0,
                 "lower_threshold": 520.0,
-                "threshold_source": "Simulated (Daytime P25 / P75)",
+                "threshold_source": "Custom Reference Cutoffs (Historical Count)",
                 "monitor_band_label": (
                     "Sense 9–11 · 21.48 Hz (18.0–24.0 Hz High-Beta) · "
                     "10-min IPG Bins"
@@ -1278,10 +1278,7 @@ st.session_state["test_nav_mode"] = nav["mode"]
                     "pct_below": 64.0,
                     "n_samples": 180,
                 },
-                "clinical_guidance": (
-                    "Balanced daytime dual-threshold residency across Ramp "
-                    "Down, Hold, and Ramp Up zones."
-                ),
+                "clinical_guidance": "",
             },
         }
         forbidden_en = (

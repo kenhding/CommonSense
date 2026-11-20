@@ -36,12 +36,12 @@
 
 <figure class="cs-figure">
   <div class="cs-figure__canvas">
-    <img src="../../assets/figures/streaming_denoising_and_titration.svg" alt="PATS 心电伪迹减除功率谱与阶梯电流刺激测试量效曲线">
+    <img src="../../../assets/figures/streaming_denoising_and_titration.svg" alt="PATS 心电伪迹减除功率谱与阶梯电流刺激测试量效曲线">
   </div>
   <figcaption>
     <strong>图 1 · 基于物理模型的信号真伪验证与阶梯幅值测试（随访 2 示例数据）。</strong>
-    <strong>图 A：</strong> 状态空间 <code>PATS</code> 模板减除在左侧宽双极通道 <code>0–3 Left</code> 上消除了 <code>84.9%</code> 的左胸心电 QRS 谐波方差，清晰还原出高于 <code>FOOOF</code> <code>1/f^χ</code> 非周期背景的真实神经振荡峰。
-    <strong>图 B：</strong> <code>0 → 5 mA</code> 阶梯电流测试在 <code>[1.0, 3.0 mA]</code> 治疗性闭环 <code>aDBS</code> 走廊内有效抑制丘脑底核（STN）Beta 功率。
+    <strong>图 A：</strong> 状态空间 <code>PATS</code> 模板减除在左侧双极通道 <code>0–2 Left</code>（<code>Rec 12</code>）上消除了 <code>66.2%</code> 的左胸 <code>75.7 bpm</code> 心电 QRS 谐波方差，清晰还原出高于 <code>FOOOF</code> <code>1/f^χ</code> 非周期背景的 <code>22.7 Hz</code> 真实神经 Beta 振荡峰。
+    <strong>图 B：</strong> <code>1–3 Right</code>（<code>Rec 2</code>）上的 <code>0 → 2.5 mA</code> 阶梯电流测试在 <code>[1.0, 1.5 mA]</code> <code>I_min / I_max</code> 闭环 <code>aDBS</code> 特征走廊内实现 <code>93.5%</code> 的丘脑底核（STN）Beta 功率峰值抑制。
   </figcaption>
 </figure>
 
@@ -67,10 +67,11 @@
 当检视配有同步 `2 Hz` / `20 Hz` `BrainSenseLfp` 电流阶梯（`0 -> 5 mA` 阶梯递增测试）的 **`BrainSense Streaming`** 记录时，向下滚动至 **`阶梯刺激测试与量效关系分析`** 面板：
 
 1. **双标签页双通路并行遥测对比：**
-    - **标签页 1（`2 Hz / 20 Hz 芯片端 LFP [a.u.]`）：** 评估芯片端窄带功率累加器（`1 LSB ≈ 0.01 µV²`，自动识别双阈值/纯感知模式下的 `256 点`［`0.98 Hz`］与单阈值模式下的 `64 点`［`3.91 Hz`］FFT 模式；Medtronic plc, `UC202012929dEN`）在各稳态 `mA` 平台上的响应（自动剔除调流切换后 `1.5 s` 过渡瞬态；Feldmann et al., *Eur. J. Neurol.* 2021; Feldmann et al., *npj Parkinson's Dis.* 2022; Binder et al., *Brain Stimul.* 2023; Swinnen et al., *Deep Brain Stimul.* 2023）。
-    - **标签页 2（`250 Hz 时域感知 LFP [µV_rms]`）：** 基于预处理后的 `250 Hz` 波形（经 `PATS` / `PARRM` 净化），使用 `1.0 s` 滑动均方根（`µV_rms`）窗口配合 **三模式频段选择器**（*当前硬件激活 `FOI ±2.5 Hz`*、*经典预设频段* 或 *自定义 Hz*）评估稳态幅值，并将 `µV_rms` 阈值映射回等效的 Percept™ `a.u.` 闭环边界。
-2. **量效曲线特征点计算方法（`compute_streaming_dose_response`）：**
-    - 在每个 `mA` 电流平台内提取 **稳态下三分位窗口底值（`<= P35`）**，防止阶梯测试期间短暂的随意运动簇发掩盖真实的稳态电刺激抑制效应；随后结合样本量加权的 **相邻违背合并保序回归（`Weighted PAVA`；Barlow et al., 1972）** 单调引导与 `[0.25, 0.50, 0.25]` 三点平台平滑提取特征点（Stanslaski et al., *npj Parkinson's Dis.* 2024）。
+    - **标签页 1（`2 Hz / 20 Hz 芯片端 LFP [a.u.]`）：** 将每个无重叠 `AveragingDurationInMilliSeconds` 硬件平均块（标准 `2 Hz` 纯感知模式下为 `3.0 s` = `6` 个数据包；双阈值 `aDBS` 模式下为 `1.2 s`；Medtronic plc, `UC202012929dEN`）因果对齐至其真实采集时间窗，评估芯片窄带累加器（`1 LSB ≈ 0.01 µV²`，自动识别 `256 点`［`0.98 Hz`］与 `64 点`［`3.91 Hz`］FFT 模式；Feldmann et al., *Eur. J. Neurol.* 2021; Feldmann et al., *npj Parkinson's Dis.* 2022; Binder et al., *Brain Stimul.* 2023; Swinnen et al., *Deep Brain Stimul.* 2023）。
+    - **标签页 2（`250 Hz 时域感知 LFP [µV_rms]`）：** 基于预处理后的 `250 Hz` 波形（经 `PATS` / `PARRM` 净化），使用 `1.0 s` 滑动均方根（`µV_rms`）窗口配合 **三模式目标中心频率（`FOI`）选择器**（*`程控设定 FOI` `±2.5 Hz`*、复用上游拟合结果的 *`FOOOF 峰值（自动）`* 或 *`自定义 (Hz)`*）评估阶梯响应，并将 `µV_rms` 阈值映射回等效的 Percept™ `a.u.` 闭环边界。
+2. **至少 `6 秒`（`2 × 3 s`）阶梯维持准则、连续爬升恢复与非退化 `I_min < I_max` 定位（`compute_streaming_dose_response`）：**
+    - **统一 `6 秒`（`>= 2 × AveragingDuration`）法则——兼顾 `0.25 mA` 连续爬升分箱（`◇`）与 Focus+Context 原始硬件块背景层：** 在标准 `2 Hz` 纯感知模式下，Percept 芯片每 `3.0 s` 输出一个无重叠 LFP 平均块；临床测试时 **每档电流维持至少 `6 秒`（`2 × 3.0 s`；`1.2 s` 闭环模式下为 `>= 2.4 s`）**，即可无论按键时刻如何都确保包含至少 1 个 `100%` 纯净的平台块。若临床医师以 `< 3 s/档` 连续递增调流，CommonSense 将每个准稳态 `3.0 s` 硬件块因果归属至窗口平均电流 `mA`，遵循同一 **`>= 2` 块（`>= 6.0 s`）** 门槛生成 **`0.25 mA` 四分之一毫安分箱（`◇`）**（纯连续扫频且稳态平台 `< 3` 个时回退至 `>= 1` 块；`< 0.40 mA` 微调扫频采用 `0.05 mA`）并在悬停中标注精确 `mA` 跨度。同时曲线背景层以低饱和散点完整呈现每一个原始 `3.0 s` 硬件块（淡蓝色为已计入块、灰圈为过渡/排除块），避免任何数据静默消失。
+    - **全样本 `均值 ± SEM`、三级置信度标记与单步陡降消歧（零回归平滑）：** 对全部有效块/窗口计算无偏 **`均值 ± SEM`**（悬停提示同步展示 **`阶梯中位数`** 与驻留时长），不施加回归平滑或峰值截尾，完整保留 `< 0%` 阈下增强与高幅值反弹（`has_rebound`；Stanslaski et al., *npj Parkinson's Dis.* 2024）。稳态平台（`>= 4` 块 / `>= 12 s`）显示为 **实心圆点**，短时驻留（`1–3` 块 / `< 12 s`）显示为 **空心圆环**（触发 **`ED20`** 需连续累计 `>= 6` 块支持），`< 3 秒/档` 连续爬升分箱显示为 **空心菱形**。为确保双阈值 `aDBS` 具备有效死区走廊（**`I_min < I_max`** 且 **`建议上阈值 > 建议下阈值`**），当单步粗调同时跨越 `ED20` 与 `ED75` 时：**I<sub>max</sub>** 自动推进至捕获剩余降幅 `>= 50%` 的 **`起效后拐点档位`**；若仅在最末测试档位才发生陡降，则将前一档位定为 **`跃变前平台档位`**（`建议上阈值 = min(LFP(I_min), 0.80 × 基线)`）。未配置的 `TherapySnapshot` 占位阈值（`NOT_CONFIGURED`、`0/0 mA` 或出厂 `30/20`）自动隐藏。
 3. **三模式 I<sub>min</sub> / I<sub>max</sub> 判定策略 选择器：**
     - **`LFP 曲线特征点（LFP Curve Landmarks，默认）`：** 将 **I<sub>min</sub>** 设于 **`ED20`**（LFP 功率下降 `>= 20%` 的响应起始点），将 **I<sub>max</sub>** 设于 **`ED75`**（达到峰值抑制幅度 `>= 75%` 的平台拐点）。
     - **以最大抑制阶梯作为 I<sub>max</sub>（Peak Suppression Step as I<sub>max</sub>）：** 将 I<sub>max</sub> 锚定于实测峰值抑制电流阶梯，并将 I<sub>min</sub> 设于约 ~50% I<sub>max</sub> 处。
@@ -98,6 +99,27 @@
 - **二维 `PAC` 共调制图与时间分辨动态 `CFC`（`dsp/pac_cfc.py`）：**
     - **交互控件：** 选择低频相位驱动范围（如 `13–35 Hz` Beta）与高频幅值载波范围（如 `60–120 Hz` FTG/HFO），开启 **替代数据 `Z` 分数显著性归一化**（`n = 100` 次分块时间循环移位，其中 `Z >= 1.96` 表示高于随机水平 `p < 0.05`），或检视滑动时间窗下的 `PAC` / `PPC` / `AAC` 动态演变轨迹。
     - **计算方法与文献依据：** 基于 `18` 个相位分箱（`20°/bin`）计算 **Kullback–Leibler 调制指数（`MI`）**（Tort et al., *J. Neurophysiol.* 2010），并采用保留调制边带的载波滤波器带宽准则（\(\text{BW}_A \ge 2 f_{\text{phase}}\)；Berman et al., *Brain Connect.* 2012），确保真实的跨频段相位-幅值耦合绝不因过窄滤波而被人为衰减。
+
+---
+
+## 7. BrainSense™ 感知中心频率 `FOI`（`±2.5 Hz`）推荐与 `250 Hz` 完整参数表
+
+### 自动 `FOI` 推荐与折叠混叠防卫（`recommend_brainsense_foi_and_check_aliases`）
+CommonSense 自动评估各 `250 Hz` 通道经 `FOOOF` 分离后的周期峰显著度（下限 `SNR >= 1.2 dB`），将中心频率量化对齐至合法的 Medtronic Percept™ 硬件 `FOI` 频点（`±2.5 Hz` 共 `5 Hz` 监测窗口），并交叉校验 `|k · f_stim − m · 250 Hz|`——一旦折叠刺激混叠峰或次谐波落入 `[FOI − 2.5, FOI + 2.5] Hz` 附近即发出预警。
+
+### `250 Hz` 时域与频谱核心参数总表
+
+| 算法引擎 / 模块 | 参数名称 | 默认值 | 单位 / 可选项 | 功能作用 |
+|---|---|---|---|---|
+| **带通滤波（`dsp/primitives.py`）** | `low_freq`, `high_freq`, `filter_order` | `1.0`, `100.0`, `3`（界面 `4`） | `Hz`, `int` | 在每个无丢包连续片段上独立执行的零相位 `sosfiltfilt` Butterworth 带通滤波。 |
+| **PATS 心电去噪（`dsp/pats.py`）** | QRS 预滤波、不应期、AR 阶数 | `5–12 Hz`, `>= 400 ms`, `AR(6)` | `Hz`, `ms`, `int` | 亚 Beta 频段 R 波检出 + 预白化前向 Kalman / 后向 RTS 状态空间模板减除。 |
+| **PARRM 去刺激伪迹（`dsp/stim_artifact_remover.py`）** | `win_time_sec`, `skip_time_sec`, `per_dist` | `2.0`, `0.02`, `0.02` | `s`, `s`, `周期` | 模 `T` 周期脉冲重建窗口、中心神经信号保护间隔与相位距离阈值。 |
+| **阶梯刺激量效（`dsp/streaming.py`）** | 保底驻留、爬升分箱、特征点 | `>= 6 s`（`2 × 3 s`）, `0.25 mA` `◇`, `ED20 < ED75` | `s`, `a.u. / µV_rms`, `%` | 因果 `3.0 s` 块归属（`>= 6 s` 保底生成平台点；`< 3 秒/档` 扫频按窗口平均 `mA` 进行 `0.25 mA` 分箱）、全样本 `均值 ± SEM`（`●`/`○`/`◇`）及非退化 `I_min < I_max`（`上阈值 > 下阈值`）。 |
+| **FOOOF 拟合（`dsp/fooof_analyzer.py`）** | `f_range`, `aperiodic_mode`, `opt_model`, `min_peak_height`, `max_n_peaks` | `(1.0, 40.0)` / `(2.0, 45.0)`, `"fixed"`, `"default"` / `"bic"`, `0.08`, `3` | `Hz`, 模式, `log10` | 中位数 Welch + `1/f` 背景及高斯谱峰参数化（`1.0 dB = 0.10 log10`）。 |
+| **Beta 簇发（`dsp/fooof_analyzer.py`）** | `percentile_threshold`, `min_burst_ms`, `prolonged_burst_ms` | `75.0`, `100.0`（`2 周期`）, `400.0`（`8 周期`） | `%`, `ms`（`周期`） | Tinkhauser `±2.5 Hz` Hilbert 包络簇发事件分割。 |
+| **时频分析（`dsp/time_frequency.py`）** | `nperseg` / `noverlap`; Morlet `B` / `C` | `256`（`1.024 s`）/ `192`（`75%`）; `1.5` / `1.0` | `采样点`; `cmorB-C` | 丢包安全的 `STFT` 短时傅里叶时频谱与分段隔离的复 Morlet 小波尺度图。 |
+| **1D / 2D CFC（`dsp/pac_cfc.py`）** | `n_bins`, `window_sec` / `step_sec`, `n_surrogates` | `18`（`20°`）, `4.0 s` / `0.5 s`, `100`（界面）/ `0`（SDK） | `分箱`, `s`, `int` | Tort KL 调制指数（`PAC`/`PPC`/`AAC`）及分块移位替代数据 `Z` 分数显著性归一化。 |
+| **感知 FOI（`dsp/monopolar_review.py`）** | `snr_floor_db`, `fs` | `1.2`, `250.0` | `dB`, `Hz` | `±2.5 Hz` Percept `FOI` 推荐的最小谱峰信噪比下限及折叠混叠冲突检查。 |
 
 ---
 

@@ -48,8 +48,11 @@ from core.config import (
     BUG_REPORT_GITHUB_REPO,
     BUG_REPORT_MAX_BREADCRUMBS,
     BUG_REPORT_TIMEOUT_SEC,
-    resolve_lead_spec,
+    extract_lead_configuration_items,
+    finite_float_val,
     resolve_bug_report_webhook_url,
+    resolve_lead_spec,
+    safe_dict_list,
 )
 from core.session_store import KEY_VISIT_PRESET
 
@@ -59,7 +62,8 @@ DIAGNOSTIC_SCHEMA_VERSION = "commonsense_bug_report_v1"
 LIVE_TRACE_SCHEMA_VERSION = "commonsense_live_trace_v1"
 DEFAULT_HANG_THRESHOLD_SEC = 4.0
 
-_DIAG_MAX_PAYLOAD_BYTES = 32768
+_DIAG_MAX_PAYLOAD_BYTES = 262144
+_DIAG_WEBHOOK_COMPACT_TARGET_BYTES = 28672
 _DIAG_MAX_RESPONSE_BYTES = 65536
 _DIAG_MAX_REDIRECTS = 3
 
@@ -1331,6 +1335,14 @@ _DIAG_SAFE_UI_SUFFIXES: tuple[str, ...] = (
 
 _DIAG_SKIP_UI_SUBSTRINGS: tuple[str, ...] = (
     "clinician_notes",
+    "patient_ctx",
+    "patient_clinical",
+    "streaming_clinical",
+    "streaming_titration",
+    "stream_ctx",
+    "data_summary_draft",
+    "summary_append",
+    "_tw_",
     "file_uploader",
     "percept_json_uploader",
     "aggrid_",
@@ -2788,20 +2800,10 @@ def summarize_dataset_structure(
 
     lead_codes: set[str] = set()
     raw_json = getattr(model, "json_data", None)
-    if isinstance(raw_json, dict):
-        lead_cfg = raw_json.get("LeadConfiguration")
-        items = (
-            lead_cfg.get("Final") or lead_cfg.get("Initial") or []
-            if isinstance(lead_cfg, dict)
-            else lead_cfg
-            if isinstance(lead_cfg, list)
-            else []
-        )
-        for item in items or []:
-            if isinstance(item, dict):
-                spec = resolve_lead_spec(str(item.get("Model") or ""))
-                if spec is not None:
-                    lead_codes.add(spec.code)
+    for item in extract_lead_configuration_items(raw_json):
+        spec = resolve_lead_spec(str(item.get("Model") or ""))
+        if spec is not None:
+            lead_codes.add(spec.code)
 
     return {
         "loaded": bool(fnames or modalities or raw_json),
@@ -2853,9 +2855,9 @@ def summarize_stage_shapes(stage_data: Any) -> dict[str, Any]:
                     sig = ch_v.get("TimeDomainData")
                     if sig is None:
                         sig = ch_v.get("data")
-                    fs_val = ch_v.get("SampleRateInHz")
-                    if isinstance(fs_val, (int, float)) and fs_val > 0:
-                        fs_set.add(round(float(fs_val), 2))
+                    fs_f = finite_float_val(ch_v.get("SampleRateInHz"))
+                    if fs_f is not None and fs_f > 0:
+                        fs_set.add(round(fs_f, 2))
                     integrity = ch_v.get("Integrity")
                     if isinstance(integrity, dict) and integrity.get(
                         "has_gaps"
@@ -3245,14 +3247,17 @@ def _rle_packet_sizes(raw_packets: Any) -> tuple[list[list[int]], int]:
         nums: list[int] = []
         for p in parts:
             try:
-                nums.append(int(float(p)))
-            except ValueError:
+                p_f = float(p)
+                if np.isfinite(p_f):
+                    nums.append(int(p_f))
+            except (ValueError, OverflowError):
                 continue
     elif isinstance(raw_packets, (list, tuple)):
         nums = []
         for p in raw_packets:
-            if isinstance(p, (int, float)):
-                nums.append(int(p))
+            p_f_opt = finite_float_val(p)
+            if p_f_opt is not None:
+                nums.append(int(p_f_opt))
     else:
         return [], 0
 
@@ -3299,17 +3304,7 @@ def build_zero_phi_repro_skeleton(model: Any) -> dict[str, Any]:
             )
 
     leads_out: list[dict[str, str]] = []
-    lead_cfg = raw_json.get("LeadConfiguration")
-    lead_items = (
-        lead_cfg.get("Final") or lead_cfg.get("Initial") or []
-        if isinstance(lead_cfg, dict)
-        else lead_cfg
-        if isinstance(lead_cfg, list)
-        else []
-    )
-    for item in (lead_items or [])[:4]:
-        if not isinstance(item, dict):
-            continue
+    for item in extract_lead_configuration_items(raw_json)[:4]:
         raw_model = item.get("Model")
         spec = resolve_lead_spec(str(raw_model or ""))
         if spec is not None:
@@ -3368,21 +3363,17 @@ def build_zero_phi_repro_skeleton(model: Any) -> dict[str, Any]:
                 )
             elif isinstance(td, (list, tuple)):
                 n_samp = len(td)
-                arr_td = (
-                    np.asarray(td, dtype=float)
-                    if n_samp > 0
-                    else np.empty(0, dtype=float)
-                )
-                n_nans = int(np.isnan(arr_td).sum()) if n_samp > 0 else 0
+                try:
+                    arr_td = np.asarray(td, dtype=float)
+                    n_nans = int(np.isnan(arr_td).sum())
+                except (TypeError, ValueError, OverflowError):
+                    n_nans = sum(1 for x in td if finite_float_val(x) is None)
             else:
                 n_samp = 0
                 n_nans = 0
             fs_raw = rec.get("SampleRateInHz", 250.0)
-            fs_hz = (
-                round(float(fs_raw), 2)
-                if isinstance(fs_raw, (int, float)) and fs_raw > 0
-                else 250.0
-            )
+            fs_f = finite_float_val(fs_raw)
+            fs_hz = round(fs_f, 2) if (fs_f is not None and fs_f > 0) else 250.0
             rle_pkts, pkt_sum = _rle_packet_sizes(rec.get("GlobalPacketSizes"))
             diff_samp = (n_samp - pkt_sum) if pkt_sum > 0 else 0
             entry_desc: dict[str, Any] = {
@@ -3450,6 +3441,17 @@ def build_zero_phi_repro_skeleton(model: Any) -> dict[str, Any]:
         if isinstance(imp_raw, dict)
         else []
     )
+    lead_short_by_hemi: dict[str, int] = {}
+    for l_it in extract_lead_configuration_items(raw_json):
+        lh_u = str(l_it.get("Hemisphere") or "").upper()
+        lh_k = (
+            "LEFT" if "LEFT" in lh_u else ("RIGHT" if "RIGHT" in lh_u else "")
+        )
+        sp_z = resolve_lead_spec(str(l_it.get("Model") or ""))
+        if lh_k and sp_z is not None:
+            lead_short_by_hemi[lh_k] = int(sp_z.short_ohm_threshold)
+    default_short_z = max(lead_short_by_hemi.values(), default=250)
+
     for v_idx, imp_entry in enumerate(imp_list[:6]):
         if not isinstance(imp_entry, dict):
             continue
@@ -3458,9 +3460,14 @@ def build_zero_phi_repro_skeleton(model: Any) -> dict[str, Any]:
         bi_cnt = 0
         n_short = 0
         n_high = 0
-        for h_item in imp_entry.get("Hemisphere") or []:
-            if not isinstance(h_item, dict):
-                continue
+        for h_item in safe_dict_list(imp_entry.get("Hemisphere")):
+            hi_u = str(h_item.get("Hemisphere") or "").upper()
+            hi_k = (
+                "LEFT"
+                if "LEFT" in hi_u
+                else ("RIGHT" if "RIGHT" in hi_u else "")
+            )
+            h_short_z = lead_short_by_hemi.get(hi_k, default_short_z)
             sess_imp = h_item.get("SessionImpedance") or {}
             if not isinstance(sess_imp, dict):
                 continue
@@ -3468,14 +3475,13 @@ def build_zero_phi_repro_skeleton(model: Any) -> dict[str, Any]:
             b_list = sess_imp.get("Bipolar") or []
             mono_cnt += len(m_list) if isinstance(m_list, list) else 0
             bi_cnt += len(b_list) if isinstance(b_list, list) else 0
-            for item_z in list(m_list if isinstance(m_list, list) else []):
-                if not isinstance(item_z, dict):
-                    continue
+            for item_z in safe_dict_list(m_list):
                 rv = item_z.get("ResultValue")
-                if isinstance(rv, (int, float)):
-                    if rv < 250:
+                rv_f = finite_float_val(rv)
+                if rv_f is not None:
+                    if rv_f < h_short_z:
                         n_short += 1
-                    elif rv > 4000:
+                    elif rv_f > 4000:
                         n_high += 1
                 elif isinstance(rv, str) and ">" in rv:
                     n_high += 1
@@ -3731,6 +3737,7 @@ def format_github_issue_markdown(
     report: dict[str, Any],
     user_note: str = "",
     structured_context: Any = (),
+    compact_json: bool = False,
 ) -> str:
     """Render a crash report into clean GitHub Issue Markdown."""
     rep_id = str(report.get("report_id", "ERR-UNKNOWN"))
@@ -3745,6 +3752,11 @@ def format_github_issue_markdown(
     flight = report.get("flight_recorder") or {}
     crumbs = flight.get("breadcrumbs") or []
     step_trail = flight.get("step_data_trail") or []
+
+    def _dump_md_json(obj: Any) -> str:
+        if compact_json:
+            return json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
+        return json.dumps(obj, indent=2, ensure_ascii=False)
 
     lines: list[str] = [
         f"## [{rep_id}] `{exc_type}` in **{panel}**",
@@ -3812,7 +3824,7 @@ def format_github_issue_markdown(
             f"Events: {len(crumbs)})</strong></summary>",
             "",
             "```json",
-            json.dumps(crumbs, indent=2, ensure_ascii=False),
+            _dump_md_json(crumbs),
             "```",
             "</details>",
             "",
@@ -3821,15 +3833,13 @@ def format_github_issue_markdown(
             "(Zero Signal Values)</strong></summary>",
             "",
             "```json",
-            json.dumps(
+            _dump_md_json(
                 {
                     "dataset_structure": ds_info,
                     "stage_shapes": shape_info,
                     "step_data_trail": step_trail,
                     "packages": env_info.get("packages", {}),
-                },
-                indent=2,
-                ensure_ascii=False,
+                }
             ),
             "```",
             "</details>",
@@ -3839,7 +3849,7 @@ def format_github_issue_markdown(
             "(<code>tools/reproduce_from_issue.py</code>)</strong></summary>",
             "",
             "```json",
-            json.dumps(repro_skel, indent=2, ensure_ascii=False),
+            _dump_md_json(repro_skel),
             "```",
             "</details>",
         ]
@@ -3949,9 +3959,21 @@ def send_bug_report_webhook(
         else report.get("structured_context")
     )
     clean_note = scrub_report_user_note(report, user_note, max_len=240)
-    payload_dict = dict(report)
-    payload_dict.pop("redaction_context_id", None)
-    payload_dict.pop("structured_context", None)
+    envelope_keys = (
+        "report_id",
+        "schema",
+        "app_version",
+        "github_repo",
+        "execution_mode",
+        "scope",
+        "panel",
+        "exception",
+        "environment",
+        "zero_phi_attestation",
+    )
+    payload_dict: dict[str, Any] = {
+        k: report[k] for k in envelope_keys if k in report
+    }
     if clean_tags:
         payload_dict["structured_context"] = clean_tags
     if clean_note:
@@ -3962,25 +3984,75 @@ def send_bug_report_webhook(
         structured_context=clean_tags,
     )
 
-    body_bytes = json.dumps(payload_dict, ensure_ascii=False).encode("utf-8")
-    if len(body_bytes) > _DIAG_MAX_PAYLOAD_BYTES:
-        # Trim oldest breadcrumbs if payload ever exceeds 32 KB.
-        trimmed_flight = dict(payload_dict.get("flight_recorder") or {})
-        trimmed_flight["breadcrumbs"] = list(
-            trimmed_flight.get("breadcrumbs") or []
-        )[-12:]
-        payload_dict["flight_recorder"] = trimmed_flight
+    body_bytes = json.dumps(
+        payload_dict, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    if len(body_bytes) > _DIAG_WEBHOOK_COMPACT_TARGET_BYTES:
+        payload_dict["markdown_body"] = format_github_issue_markdown(
+            report,
+            user_note=clean_note,
+            structured_context=clean_tags,
+            compact_json=True,
+        )
+        body_bytes = json.dumps(
+            payload_dict, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+
+    if len(body_bytes) > _DIAG_WEBHOOK_COMPACT_TARGET_BYTES:
+        slim_dict = dict(report)
+        slim_dict.pop("redaction_context_id", None)
+        trimmed_flight = dict(slim_dict.get("flight_recorder") or {})
+        raw_crumbs = list(trimmed_flight.get("breadcrumbs") or [])[-12:]
+        slim_crumbs: list[dict[str, Any]] = []
+        for cr in raw_crumbs:
+            if isinstance(cr, Mapping):
+                cr_copy = dict(cr)
+                if "action" in cr_copy:
+                    cr_copy["action"] = str(cr_copy["action"])[:160]
+                slim_crumbs.append(cr_copy)
+        trimmed_flight["breadcrumbs"] = slim_crumbs
+        trimmed_flight["step_data_trail"] = list(
+            trimmed_flight.get("step_data_trail") or []
+        )[-8:]
+        slim_dict["flight_recorder"] = trimmed_flight
+        raw_skel = slim_dict.get("repro_skeleton")
+        if isinstance(raw_skel, Mapping):
+            slim_skel = dict(raw_skel)
+            raw_streams = list(slim_skel.get("streams") or [])
+            slim_streams: list[dict[str, Any]] = []
+            for st_item in raw_streams[:16]:
+                if isinstance(st_item, Mapping):
+                    st_copy = dict(st_item)
+                    if isinstance(st_copy.get("packet_rle"), list):
+                        st_copy["packet_rle"] = st_copy["packet_rle"][:6]
+                    slim_streams.append(st_copy)
+            slim_skel["streams"] = slim_streams
+            slim_dict["repro_skeleton"] = slim_skel
         trimmed_report = _CrashReportDict(
-            payload_dict,
+            slim_dict,
             redaction_ctx_id=resolved_ctx_id,
         )
         payload_dict["markdown_body"] = format_github_issue_markdown(
             trimmed_report,
             user_note=clean_note,
             structured_context=clean_tags,
+            compact_json=True,
         )
-        body_bytes = json.dumps(payload_dict, ensure_ascii=False).encode(
-            "utf-8"
+        body_bytes = json.dumps(
+            payload_dict, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+
+    if len(body_bytes) > _DIAG_MAX_PAYLOAD_BYTES:
+        size_kb = max(257, int(round(len(body_bytes) / 1024.0)))
+        return WebhookSendResult(
+            ok=False,
+            status_code=413,
+            message=(
+                "1-Click bug report was not sent because the diagnostic "
+                f"content ({size_kb} KB) exceeds the 256 KB limit. Please "
+                "use 'Report via Email App' or 'Download Diagnostic (.json)' "
+                "and email the file instead."
+            ),
         )
 
     ssl_ctx = ssl.create_default_context()
@@ -4051,8 +4123,20 @@ def send_bug_report_webhook(
                                     resp_json.get("error")
                                     or "Relay rejected diagnostic report."
                                 ),
-                                max_len=160,
+                                max_len=240,
                             )
+                            low_err = err_detail.lower()
+                            if (
+                                ("exceeds" in low_err and "limit" in low_err)
+                                or "too large" in low_err
+                            ) and "email" not in low_err:
+                                err_detail = (
+                                    "1-Click bug report was not sent because "
+                                    "the diagnostic payload exceeds the relay "
+                                    "size limit. Please use 'Report via Email "
+                                    "App' or 'Download Diagnostic (.json)' and "
+                                    "email the file instead."
+                                )
                             return WebhookSendResult(
                                 ok=False,
                                 status_code=status,
@@ -4078,6 +4162,17 @@ def send_bug_report_webhook(
                     deduplicated=dedup,
                 )
 
+            if status == 413:
+                return WebhookSendResult(
+                    ok=False,
+                    status_code=status,
+                    message=(
+                        "1-Click bug report was not sent because the "
+                        "diagnostic payload exceeds the relay size limit. "
+                        "Please use 'Report via Email App' or 'Download "
+                        "Diagnostic (.json)' and email the file instead."
+                    ),
+                )
             return WebhookSendResult(
                 ok=False,
                 status_code=status,

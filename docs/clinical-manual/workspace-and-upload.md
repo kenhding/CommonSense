@@ -15,7 +15,7 @@ When you upload **multiple `.json` files from sequential visits** of the same pa
 
 - **Chronological Ordering & Deduplication:** CommonSense automatically sorts sessions by `SessionDate`, deduplicates overlapping 10-minute `LFPTrendLogs` bins (common when two clinic interrogations occur within Percept's rolling 35–60 day memory buffer), and merges `LfpFrequencySnapshotEvents`, `GroupHistory`, streaming passes, and `Impedance` measurements into one unified longitudinal record.
 - **Patient & Serial-Number Mismatch Guard:** If two uploaded `.json` files contain mismatching `PatientId`, neurostimulator serial numbers, or lead models, CommonSense displays a prominent **Patient Mismatch Warning** before analysis so clinicians never accidentally pool two different patients.
-- **Snapshot Reloading:** Uploading a previously exported CommonSense `.json` **Clinical Snapshot** restores the pruned dataset together with exact filter settings, selected recording rows, `PATS`/`PARRM` denoising toggles, and clinician notes.
+- **Snapshot Reloading:** Uploading a previously exported CommonSense `.json` **Session Snapshot** restores the pruned dataset together with exact filter settings, selected recording rows, `PATS`/`PARRM` denoising toggles, and session notes.
 
 ---
 
@@ -54,7 +54,7 @@ Directly above the modality selector, choose a clinical visit preset to automati
 | Workflow Preset | Auto-Configured Workspace Panels |
 |---|---|
 | **`Custom Selection` (Default)** | Manual selection of any single modality or custom multi-modality stack. |
-| **`Initial Monopolar Review`** | Opens **`Impedance`** + **`BrainSense Survey`** (or **`Indefinite Streaming`**) with **`Monopolar Review (MCR) & Lead Map`** pre-enabled. |
+| **`Monopolar Review`** | Opens **`Impedance`** + **`BrainSense Survey`** (or **`Indefinite Streaming`**) with **`Monopolar Review (MCR) & Lead Map`** pre-enabled. |
 | **`Outpatient Follow-Up`** | Opens **`LFP Timeline`** (with **`Circadian Actigraphy Heatmap`**), **`LFP Frequency Snapshot Events`**, **`Group History`**, and **`Impedance`**. |
 | **`aDBS Calibration & Audit`** | Opens **`LFP Timeline`**, **`BrainSense Streaming`**, **`Calibration Tests`**, and **`BrainSense LFP`**. |
 
@@ -83,7 +83,7 @@ Directly above the modality selector, choose a clinical visit preset to automati
     - Displays a live **Page Order** outline card in the left sidebar with numbered jump links (`1 · Impedance`, `2 · LFP Timeline`, ...) so you can jump straight to any stacked section.
     - Turning **Stack Modalities** off closes all open modality sections and collapses inner **Additional Information** sub-panels back to a clean 1-click switcher state.
     - Works seamlessly even when toggled on before any modality is selected—picking your first modality immediately adds and renders it as `1 ·`.
-    - All stacked panels are captured together in order when exporting a **Standalone `.html` Report**.
+    - All stacked panels are captured together in order when exporting a **Read-Only Summary Report (`.html`)**.
 
 ---
 

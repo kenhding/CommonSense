@@ -216,12 +216,11 @@ def _build_timeline_residency_series(
     upper_thr: float | None = None,
     lower_thr: float | None = None,
     adaptive_mode: str = "ADAPTIVE",
+    start_iso: str = "2025-03-10T10:00:00Z",
 ) -> list[dict]:
     """Build single-hemisphere `plotting_data` for residency/UI verification."""
     n_pts = len(lfp_values)
-    dts = pd.date_range(
-        "2025-03-10T10:00:00Z", periods=n_pts, freq="10min", tz="UTC"
-    )
+    dts = pd.date_range(start_iso, periods=n_pts, freq="10min", tz="UTC")
     eff_amps = amps_ma if amps_ma is not None else [1.5 for _ in range(n_pts)]
     return [
         {
@@ -250,14 +249,20 @@ class TestArchitecturalAndAssetContracts(unittest.TestCase):
         self,
     ) -> None:
         """Pure `dsp/*` and headless `core/*` modules must never import UI."""
-        headless_paths = list(sorted((APP_DIR / "dsp").glob("*.py"))) + [
-            APP_DIR / "core" / "__init__.py",
-            APP_DIR / "core" / "asset_loader.py",
-            APP_DIR / "core" / "config.py",
-            APP_DIR / "core" / "diagnostics.py",
-            APP_DIR / "core" / "session_store.py",
-        ]
-        self.assertGreaterEqual(len(headless_paths), 17)
+        headless_paths = (
+            list(sorted((APP_DIR / "commonsense_dbs").glob("*.py")))
+            + list(sorted((APP_DIR / "dsp").glob("*.py")))
+            + [
+                APP_DIR / "core" / "__init__.py",
+                APP_DIR / "core" / "asset_loader.py",
+                APP_DIR / "core" / "config.py",
+                APP_DIR / "core" / "diagnostics.py",
+                APP_DIR / "core" / "session_store.py",
+                APP_DIR / "processor.py",
+                APP_DIR / "model.py",
+            ]
+        )
+        self.assertGreaterEqual(len(headless_paths), 22)
         banned_roots = ("streamlit", "plotly", "st_aggrid")
 
         for py_path in headless_paths:
@@ -359,6 +364,7 @@ class TestArchitecturalAndAssetContracts(unittest.TestCase):
             "{{DEFAULT_CID}}": "0",
             "{{DOM_ID}}": "dbs_root",
             "{{SCENE_JSON}}": "{}",
+            "{{SVG_TEMPLATES_JSON}}": "{}",
             "{{SVG_JSON}}": '"<svg></svg>"',
             "__DBS_AGGRID_LABELS__": "{}",
             "__DBS_WIDGET_I18N__": "{}",
@@ -584,9 +590,32 @@ process.stdout.write(JSON.stringify({{
             r"[A-Za-z0-9._-]+/"
         )
 
-        tracked = subprocess.check_output(
-            ["git", "-C", str(APP_DIR), "ls-files"], text=True
-        ).splitlines()
+        git_ls = subprocess.run(
+            ["git", "-C", str(APP_DIR), "ls-files"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if git_ls.returncode == 0 and git_ls.stdout.strip():
+            tracked = git_ls.stdout.splitlines()
+        else:
+            skip_roots = {
+                ".git",
+                ".pixi",
+                "__pycache__",
+                ".mypy_cache",
+                ".pytest_cache",
+                ".ruff_cache",
+                "Data_Sample",
+                "site",
+            }
+            tracked = sorted(
+                p.relative_to(APP_DIR).as_posix()
+                for p in APP_DIR.rglob("*")
+                if p.is_file()
+                and not (set(p.relative_to(APP_DIR).parts) & skip_roots)
+                and not p.name.startswith(".coverage")
+            )
         for rel in tracked:
             p = APP_DIR / rel
             if not p.is_file() or p.suffix.lower() in {
@@ -2636,7 +2665,9 @@ process.stdout.write(out);
         card_html = TimelineViewMixin._build_bilateral_residency_html(
             res_night["hemispheres"]
         )
-        self.assertIn("n = 0 bins", card_html)
+        self.assertIn(
+            '<span class="dbs-residency-row-n">n = 0</span>', card_html
+        )
         self.assertIn('<div class="dbs-residency-zone-val">—</div>', card_html)
 
         # 5. Isolated CJK name from unpunctuated ClinicianNotes scrubbed in all crash outputs
@@ -2653,10 +2684,14 @@ process.stdout.write(out);
             dev_info={},
             loaded_file_names=[],
         )
-        with self.assertRaises(ValueError) as ctx_exc:
+        self.assertEqual(
             DataProcessor.prepare_brainsense_beta_burst_and_trends(
                 _rec([canary] * 1000)
-            )
+            ),
+            [],
+        )
+        with self.assertRaises(ValueError) as ctx_exc:
+            np.asarray([canary], dtype=float)
         rep_cjk = diag_mod.build_zero_phi_crash_report(
             ctx_exc.exception, panel="Burst Statistics", model=m_cjk
         )
@@ -2960,7 +2995,8 @@ class TestZeroUnexecutedFunctionsAndBranchSaturation(unittest.TestCase):
             "xaxis",
         )
 
-        # 5. TimelineViewMixin._apply_proposed_percentiles via button click
+        # 5. Live-reactive Threshold Source: Awake Percentiles removed;
+        #    Not Configured shows baseline P25/P50/P75; Custom Reference works
         prop_tl = _build_timeline_residency_series(
             [100.0 + 10.0 * k for k in range(12)],
             amps_ma=[1.6 for _ in range(12)],
@@ -2980,8 +3016,22 @@ class TestZeroUnexecutedFunctionsAndBranchSaturation(unittest.TestCase):
             timeout=30
         )
         self.assertEqual(len(at_pct.exception), 0)
-        at_pct.button(key="pct_cb_apply_pct_btn").click().run(timeout=30)
+        self.assertEqual(
+            at_pct.session_state["pct_cb_thr_src_mode"], "Not Configured"
+        )
+        opts_pct = list(at_pct.button_group(key="pct_cb_thr_src_mode").options)
+        self.assertNotIn("Awake Percentiles", opts_pct)
+        self.assertEqual(opts_pct, ["Not Configured", "Custom Reference"])
+        self.assertTrue(
+            any("Thresholds Not Configured" in m.value for m in at_pct.markdown)
+        )
+        at_pct.button_group(key="pct_cb_thr_src_mode").select(
+            "Custom Reference"
+        ).run(timeout=30)
         self.assertEqual(len(at_pct.exception), 0)
+        self.assertTrue(
+            any("No Closed-Loop Model" in c.value for c in at_pct.caption)
+        )
         self.assertGreater(
             float(at_pct.session_state["pct_cb_up_Left"]),
             float(at_pct.session_state["pct_cb_lo_Left"]),
@@ -3200,6 +3250,167 @@ class TestZeroUnexecutedFunctionsAndBranchSaturation(unittest.TestCase):
             np.sin(np.linspace(0.0, 80.0, 3200)), max_samples=500
         )
         self.assertTrue(np.isfinite(lzc_long))
+
+    def test_residency_episode_sync_compare_isolation_and_lfp_scale_tier(
+        self,
+    ) -> None:
+        """Verify persistent expander, episode threshold sync, cDBS card, and 256-pt tier."""
+        ep1 = _build_timeline_residency_series(
+            [90.0 + 5.0 * k for k in range(6)],
+            amps_ma=[1.4] * 6,
+            upper_thr=None,
+            lower_thr=None,
+            adaptive_mode="OFF",
+            start_iso="2026-01-01T09:00:00Z",
+        )[0]
+        ep2 = _build_timeline_residency_series(
+            [110.0 + 8.0 * k for k in range(6)],
+            amps_ma=[1.8] * 6,
+            upper_thr=145.0,
+            lower_thr=115.0,
+            adaptive_mode="ADAPTIVE",
+            start_iso="2026-01-05T09:00:00Z",
+        )[0]
+        ep3 = _build_timeline_residency_series(
+            [210.0 + 6.0 * k for k in range(6)],
+            amps_ma=[2.1] * 6,
+            upper_thr=240.0,
+            lower_thr=215.0,
+            adaptive_mode="ADAPTIVE",
+            start_iso="2026-01-10T09:00:00Z",
+        )[0]
+        merged = [
+            {
+                "Hemisphere": "Left",
+                "DateTime": ep1["DateTime"] + ep2["DateTime"] + ep3["DateTime"],
+                "LFP": ep1["LFP"] + ep2["LFP"] + ep3["LFP"],
+                "Amplitude": ep1["Amplitude"]
+                + ep2["Amplitude"]
+                + ep3["Amplitude"],
+                "UpperLfpThresholdSequence": [float("nan")] * 6
+                + [145.0] * 6
+                + [240.0] * 6,
+                "LowerLfpThresholdSequence": [float("nan")] * 6
+                + [115.0] * 6
+                + [215.0] * 6,
+                "AdaptiveModeSequence": ["Standard / Dual-Mode (256-pt FFT)"]
+                * 6
+                + ["Dual Threshold (256-pt FFT)"] * 12,
+                "SensingChannelSequence": ["ZERO_TWO_LEFT"] * 18,
+                "MonitorFrequencySequence": [19.53] * 18,
+                "adaptive_stamp": [
+                    {
+                        "adaptive": "ADAPTIVE",
+                        "start": ep2["DateTime"][0],
+                        "end": ep2["DateTime"][-1],
+                    },
+                    {
+                        "adaptive": "ADAPTIVE",
+                        "start": ep3["DateTime"][0],
+                        "end": ep3["DateTime"][-1],
+                    },
+                ],
+            }
+        ]
+
+        def _multi_ep_app(tl_data):
+            import streamlit as st
+            from view import DataView as DV
+
+            vw = DV()
+            sessions = vw.extract_recording_sessions(tl_data)
+            mode = st.radio("nav_mode", ["ep2", "ep3", "ep1", "cmp"], index=0)
+            if mode == "cmp":
+                vw.display_side_by_side_episodes(
+                    tl_data, sessions[0], sessions[1], key="cmp_sbs"
+                )
+                vw.display_adbs_threshold_residency_and_event_response(
+                    tl_data,
+                    x_range=None,
+                    key="ep_sync",
+                    is_compare_mode=True,
+                    compare_target_session=sessions[1],
+                )
+            else:
+                idx_map = {"ep1": 0, "ep2": 1, "ep3": 2}
+                s_cur = sessions[idx_map[mode]]
+                vw.display_adbs_threshold_residency_and_event_response(
+                    tl_data,
+                    x_range=(s_cur["start"], s_cur["end"]),
+                    key="ep_sync",
+                    is_compare_mode=False,
+                )
+
+        at_m = AppTest.from_function(_multi_ep_app, args=(merged,)).run(
+            timeout=30
+        )
+        self.assertEqual(len(at_m.exception), 0)
+        # User opens expander once and overrides Episode 2 thresholds manually
+        at_m.session_state["ep_sync_main_expander"] = True
+        from views.timeline_view import TimelineViewMixin
+
+        at_m.session_state["_ep_sync_expanded_persist"] = True
+        TimelineViewMixin._sync_residency_expander_state(
+            "ep_sync_main_expander", "_ep_sync_expanded_persist"
+        )
+        at_m.run(timeout=30)
+        at_m.button_group(key="ep_sync_thr_src_mode").select(
+            "Custom Reference"
+        ).run(timeout=30)
+        at_m.number_input(key="ep_sync_up_Left").set_value(199.0).run(
+            timeout=30
+        )
+        self.assertTrue(at_m.expander[0].proto.expanded)
+        self.assertEqual(float(at_m.session_state["ep_sync_up_Left"]), 199.0)
+
+        # Switch to Episode 3 (different hardware thresholds 240/215):
+        # expander stays open AND thresholds auto-sync to Episode 3 Hardware IPG!
+        at_m.radio[0].set_value("ep3").run(timeout=30)
+        self.assertTrue(at_m.expander[0].proto.expanded)
+        self.assertEqual(
+            at_m.session_state["ep_sync_thr_src_mode"], "Hardware IPG"
+        )
+        self.assertEqual(float(at_m.session_state["ep_sync_up_Left"]), 240.0)
+        self.assertEqual(float(at_m.session_state["ep_sync_lo_Left"]), 215.0)
+
+        # Switch to Open-Loop cDBS Episode 1: defaults to "Not Configured"
+        # with "Patient aDBS Group" 1-click option available!
+        at_m.radio[0].set_value("ep1").run(timeout=30)
+        self.assertTrue(at_m.expander[0].proto.expanded)
+        self.assertEqual(
+            at_m.session_state["ep_sync_thr_src_mode"], "Not Configured"
+        )
+        self.assertIn(
+            "Patient aDBS Group",
+            list(at_m.button_group(key="ep_sync_thr_src_mode").options),
+        )
+        at_m.button_group(key="ep_sync_thr_src_mode").select(
+            "Patient aDBS Group"
+        ).run(timeout=30)
+        self.assertEqual(len(at_m.exception), 0)
+        self.assertTrue(
+            any("Patient Hardware Reference" in m.value for m in at_m.markdown)
+        )
+
+        # Switch to Compare Mode (cDBS 256-pt vs Dual-Threshold aDBS 256-pt):
+        # ZERO false-positive LFP scale warning, and Residency isolates Episode 2!
+        at_m.radio[0].set_value("cmp").run(timeout=30)
+        self.assertEqual(len(at_m.exception), 0)
+        res_exp = next(
+            e
+            for e in at_m.expander
+            if "Threshold Zone Residency" in str(e.label)
+        )
+        self.assertTrue(res_exp.proto.expanded)
+        self.assertEqual(len(at_m.warning), 0)
+        self.assertTrue(
+            any(
+                "Matched Sensing Configuration" in c.value for c in at_m.caption
+            )
+        )
+        self.assertEqual(
+            at_m.session_state["ep_sync_analysis_win_mode"], "episode_2"
+        )
 
 
 if __name__ == "__main__":

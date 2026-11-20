@@ -87,14 +87,21 @@ pixi install
 pixi run app
 ```
 
-Or run directly with standard `pip` (`Python 3.10` or `3.11`):
+Or install as a standard editable Python package (`Python 3.11`) with two-tier packaging:
 
 ```bash
 python3.11 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+
+# Option A: Headless Research Toolbox & Agent SDK only (zero Streamlit/Plotly dependencies)
+pip install -e .
+
+# Option B: Full Interactive Clinical Workstation (adds Streamlit, Plotly & AgGrid)
+pip install -e ".[ui]"
 streamlit run main.py
 ```
+
+See [**Python Toolbox & Agent SDK (`commonsense_dbs`)**](../technical/python-toolbox-and-api.md) for batch cohort scripts and LLM/MCP tool usage.
 
 ### Build Documentation Locally
 

@@ -30,15 +30,15 @@
     {
       "filename": "demo_visit2_titration_calibration.json",
       "session_date": "2025-04-15T10:00:00.000Z",
-      "size_mb": 2.912,
-      "clinical_stage": "Visit 2 (+3 Months): 7-Step Dose-Response + PATS/PARRM + 15-Day cDBS Run-In to Initial Dual-Threshold aDBS"
+      "size_mb": 6.47,
+      "clinical_stage": "Visit 2 (+3 Months): Unilateral L & R Changing-mA Beta & Dose-Response + Clean Cardiac ECG (PATS) + Calibration & 15-Day cDBS Run-In to Initial aDBS"
     },
     {
       "filename": "demo_visit3_chronic_adbs.json",
       "session_date": "2025-07-15T11:00:00.000Z",
-      "size_mb": 0.832,
+      "size_mb": 0.877,
       "clinical_stage": "Visit 3 (+6 Months): 15-Day Recalibrated aDBS + 48h Outpatient cDBS Fallback + Multi-Symptom FFTs & Impedance"
     }
   ],
-  "total_size_mb": 6.508
+  "total_size_mb": 10.111
 }

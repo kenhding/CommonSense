@@ -87,14 +87,21 @@ pixi install
 pixi run app
 ```
 
-也可使用标准 `pip`（`Python 3.10` 或 `3.11`）直接创建虚拟环境运行：
+也可使用双层打包配置（`Python 3.11`）在虚拟环境中按需安装：
 
 ```bash
 python3.11 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+
+# 选项 A：仅安装无界面 Python 科研工具箱与智能体 SDK（零 Streamlit/Plotly 依赖）
+pip install -e .
+
+# 选项 B：安装完整交互式临床工作站（包含 Streamlit、Plotly 与 AgGrid）
+pip install -e ".[ui]"
 streamlit run main.py
 ```
+
+关于多中心队列批处理脚本与 LLM/MCP 智能体工具调用用法，请参阅 [**Python 工具箱与智能体 SDK (`commonsense_dbs`)**](../technical/python-toolbox-and-api.md)。
 
 ### 本地构建用户手册文档
 

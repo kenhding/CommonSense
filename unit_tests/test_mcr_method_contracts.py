@@ -427,6 +427,9 @@ class TestMcrMethodContracts(unittest.TestCase):
                 h_left["methods"]["strelow_ring"]["status"], "available"
             )
             self.assertEqual(
+                h_left["methods"]["muller_ring"]["status"], "available"
+            )
+            self.assertEqual(
                 h_left["methods"]["busch"]["status"], "not_applicable"
             )
             self.assertIsNone(h_left["methods"]["busch"]["raw_scores"])
@@ -435,10 +438,14 @@ class TestMcrMethodContracts(unittest.TestCase):
             )
             self.assertIsNone(h_left["methods"]["behnke"]["raw_scores"])
             self.assertEqual(
-                h_left["agreement"]["presentation_label"],
-                "Single-method estimate",
+                h_left["agreement"]["eligible_method_ids"],
+                ["strelow_ring", "muller_ring"],
             )
-            self.assertIsNone(h_left["agreement"]["agreed_contact"])
+            self.assertEqual(
+                h_left["agreement"]["presentation_label"],
+                "2/2 methods agree",
+            )
+            self.assertEqual(h_left["agreement"]["agreed_contact"], "2")
             self.assertIsNone(h_left.get("theta_cog_deg"))
             if code == "3391":
                 ind_ctx = h_left["indication_context"]

@@ -251,6 +251,7 @@
           ) {
             pb.style.minHeight = '';
           }
+          clearViewportScrollPin();
         }, 405);
       };
       if (typeof rootWin.requestAnimationFrame === 'function') {
@@ -319,6 +320,119 @@
   }
   rootWin.__dbsCheckActivePanelSwitches = checkActivePanelSwitches;
 
+  function getMainScrollContainer() {
+    return (
+      rootDoc.querySelector('[data-testid="stMain"]')
+      || rootDoc.querySelector('section.main')
+      || rootDoc.querySelector('[data-testid="stAppViewContainer"]')
+      || rootDoc.scrollingElement
+    );
+  }
+
+  function clearViewportScrollPin() {
+    rootWin.__dbsViewportScrollPin = null;
+    if (rootWin.__dbsViewportScrollPinTimer) {
+      clearInterval(rootWin.__dbsViewportScrollPinTimer);
+      rootWin.__dbsViewportScrollPinTimer = null;
+    }
+  }
+
+  function enforceViewportScrollPin() {
+    const pin = rootWin.__dbsViewportScrollPin;
+    if (!pin) {
+      clearViewportScrollPin();
+      return;
+    }
+    const elapsed = Date.now() - pin.startedMs;
+    if (elapsed > pin.durationMs) {
+      clearViewportScrollPin();
+      return;
+    }
+    const ms = getMainScrollContainer();
+    if (!ms || typeof ms.scrollTop !== 'number') return;
+    if (pin.mode === 'top_zero') {
+      if (ms.scrollTop > 2) {
+        ms.scrollTop = 0;
+      }
+      return;
+    }
+    if (pin.mode === 'anchor_rect' && pin.anchorKeyCls) {
+      const liveEl = rootDoc.querySelector('.' + pin.anchorKeyCls);
+      if (liveEl && liveEl.getBoundingClientRect) {
+        const r = liveEl.getBoundingClientRect();
+        if (r.height > 4 && r.width > 4) {
+          const drift = Math.round(r.top - pin.targetViewportTop);
+          if (Math.abs(drift) > 2) {
+            const nextTop = Math.round(ms.scrollTop + drift);
+            ms.scrollTop = 0 > nextTop ? 0 : nextTop;
+          }
+          pin.savedScrollTop = Math.round(ms.scrollTop);
+          return;
+        }
+      }
+      if (Math.abs(ms.scrollTop - pin.savedScrollTop) > 2) {
+        ms.scrollTop = pin.savedScrollTop;
+      }
+    }
+  }
+  rootWin.__dbsEnforceViewportScrollPin = enforceViewportScrollPin;
+
+  function armViewportScrollPin(anchorEl, mode, durationMs) {
+    const ms = getMainScrollContainer();
+    const curScroll = ms && typeof ms.scrollTop === 'number'
+      ? Math.round(ms.scrollTop)
+      : 0;
+    const keyCls = anchorEl ? extractStKeyToken(anchorEl) : '';
+    const rectTop = (anchorEl && anchorEl.getBoundingClientRect)
+      ? Math.round(anchorEl.getBoundingClientRect().top)
+      : 0;
+    rootWin.__dbsViewportScrollPin = {
+      mode: mode || 'anchor_rect',
+      anchorKeyCls: keyCls,
+      targetViewportTop: rectTop,
+      savedScrollTop: mode === 'top_zero' ? 0 : curScroll,
+      startedMs: Date.now(),
+      durationMs: durationMs || 2000
+    };
+    enforceViewportScrollPin();
+    if (!rootWin.__dbsViewportScrollPinTimer) {
+      rootWin.__dbsViewportScrollPinTimer = setInterval(function() {
+        if (typeof rootWin.__dbsEnforceViewportScrollPin === 'function') {
+          rootWin.__dbsEnforceViewportScrollPin();
+        }
+      }, 30);
+    }
+  }
+
+  rootWin.__dbsOnSectionControlMouseDown = function(e) {
+    if (!e || e.button !== 0 || !e.target || !e.target.closest) return;
+    if (!e.target.closest('[class*="_ch_tabstrip"]')) {
+      clearViewportScrollPin();
+    }
+    const sbNavBtn = e.target.closest(
+      '[data-testid="stSidebar"] [class*="sidebar_active_modality_nav"] button, [data-testid="stSidebar"] [class*="sidebar-active-modality-nav"] button'
+    );
+    if (sbNavBtn) {
+      try {
+        sbNavBtn.focus({ preventScroll: true });
+      } catch (_sbErr) {}
+      armViewportScrollPin(null, 'top_zero', 1800);
+      return;
+    }
+    const mainBtn = e.target.closest(
+      'section[data-testid="stMain"] button[data-variant="segmented_control"], section[data-testid="stMain"] button[data-variant="pills"]'
+    );
+    if (!mainBtn) return;
+    if (mainBtn.closest('[class*="_ch_tabstrip"]')) return;
+    try {
+      mainBtn.focus({ preventScroll: true });
+    } catch (_mErr) {}
+    const hostBox = mainBtn.closest('[class*="st-key-"]');
+    if (hostBox) {
+      armViewportScrollPin(hostBox, 'anchor_rect', 1600);
+    }
+  };
+
   rootWin.__dbsOnChTabMouseDown = function(e) {
     if (!e || e.button !== 0 || !e.target || !e.target.closest) return;
     const segBtn = e.target.closest(
@@ -337,6 +451,13 @@
     );
     const savedLeft = hasScroller ? scroller.scrollLeft : 0;
     e.preventDefault();
+    try {
+      segBtn.focus({ preventScroll: true });
+    } catch (_fErr) {}
+    const stripHost = segBtn.closest('[class*="_ch_tabstrip"]');
+    if (stripHost) {
+      armViewportScrollPin(stripHost, 'anchor_rect', 2200);
+    }
     if (hasScroller) {
       const restoreScroll = function() {
         if (Math.abs(scroller.scrollLeft - savedLeft) > 2) {
@@ -422,10 +543,44 @@
   if (!rootWin.__dbsChTabMotionInstalledV2) {
     rootWin.__dbsChTabMotionInstalledV2 = true;
     rootDoc.addEventListener('mousedown', function(e) {
+      if (typeof rootWin.__dbsOnSectionControlMouseDown === 'function') {
+        rootWin.__dbsOnSectionControlMouseDown(e);
+      }
       if (typeof rootWin.__dbsOnChTabMouseDown === 'function') {
         rootWin.__dbsOnChTabMouseDown(e);
       }
     }, { capture: true, passive: false });
+    const cancelPinOnUserScroll = function() {
+      clearViewportScrollPin();
+    };
+    rootDoc.addEventListener('wheel', cancelPinOnUserScroll, {
+      capture: true,
+      passive: true
+    });
+    rootDoc.addEventListener('touchmove', cancelPinOnUserScroll, {
+      capture: true,
+      passive: true
+    });
+    rootDoc.addEventListener('keydown', function(ke) {
+      if (!ke) return;
+      const k = String(ke.key || '');
+      if (
+        k === 'PageDown'
+        || k === 'PageUp'
+        || k === 'Home'
+        || k === 'End'
+        || k === 'ArrowDown'
+        || k === 'ArrowUp'
+        || k === ' '
+      ) {
+        clearViewportScrollPin();
+      }
+    }, { capture: true, passive: true });
+    rootDoc.addEventListener('scroll', function() {
+      if (typeof rootWin.__dbsEnforceViewportScrollPin === 'function') {
+        rootWin.__dbsEnforceViewportScrollPin();
+      }
+    }, { capture: true, passive: true });
   }
   if (rootWin.__dbsOverflowTooltipInstalledV22) {
     if (typeof rootWin.__dbsScanAgGridIframes === 'function') {
@@ -861,6 +1016,7 @@
     "Strelow # (%)": "Contact rank and relative score (%) using Strelow Weighted Endpoint Distance Projection (2022).",
     "Busch # (%)": "Contact rank and relative score (%) using Busch Frequency-Resolved Vertical-Pair × Flanking-Ring Projection (2023; 1A–2C only).",
     "Muller Ring # (%)": "Ring-level rank and relative score (%) using Muller Pattern-Based Ring Projection (2025; Rings 0–3).",
+    "Behnke Ring (Exp.) # (%)": "Ring-level rank and relative score (%) using experimental Behnke-derived normalized inverse-square midpoint projection (01, 12, 23; Rings 0–3; clinical validation not established).",
     "Pair Code": "Internal canonical electrode pair code.",
     "Fit Config": "Active FOOOF fit configuration for this bipolar pair (Global Baseline vs. Custom Channel Override).",
     "Type": "Bipolar channel geometry type (Hardware Ring, Directional Segment, or Reconstructed Virtual Ring).",
@@ -1278,6 +1434,10 @@
 
   function syncModalityChannelTabs() {
     if (isProgrammaticTabSync) return false;
+    const ms = getMainScrollContainer();
+    const savedMainTop = (ms && typeof ms.scrollTop === 'number')
+      ? ms.scrollTop
+      : null;
     const modState = rootWin.__dbsModalityChannelState || {};
     const allTabLists = rootDoc.querySelectorAll('[data-baseweb="tab-list"], [role="tablist"]');
     let didSwitch = false;
@@ -1305,11 +1465,23 @@
         isProgrammaticTabSync = false;
       }
     }
+    if (
+      didSwitch
+      && ms
+      && savedMainTop !== null
+      && Math.abs(ms.scrollTop - savedMainTop) > 2
+    ) {
+      ms.scrollTop = savedMainTop;
+    }
     return didSwitch;
   }
 
   function syncAllNestedTabs() {
     if (isProgrammaticTabSync) return;
+    const ms = getMainScrollContainer();
+    const savedMainTop = (ms && typeof ms.scrollTop === 'number')
+      ? ms.scrollTop
+      : null;
     let didSwitchAny = syncModalityChannelTabs();
     const stateMap = rootWin.__dbsSyncedSubTabState || {};
     const allTabLists = rootDoc.querySelectorAll('[data-baseweb="tab-list"], [role="tablist"]');
@@ -1342,6 +1514,14 @@
         isProgrammaticTabSync = false;
       }
     }
+    if (
+      didSwitchAny
+      && ms
+      && savedMainTop !== null
+      && Math.abs(ms.scrollTop - savedMainTop) > 2
+    ) {
+      ms.scrollTop = savedMainTop;
+    }
     if (didSwitchAny) {
       setTimeout(triggerPlotlyResize, 20);
       setTimeout(triggerPlotlyResize, 90);
@@ -1352,6 +1532,7 @@
     if (!e || !e.target || !e.target.closest) return;
     const anchorLink = e.target.closest('a.dbs-stack-outline-link, a.dbs-stack-sublink');
     if (!anchorLink) return;
+    clearViewportScrollPin();
     const href = anchorLink.getAttribute('href') || '';
     if (href.charAt(0) === '#' && href.length > 1) {
       e.preventDefault();
@@ -2036,6 +2217,9 @@
   syncChannelTabTooltips();
   syncCollapsedStackAdder();
   const obs = new MutationObserver(function() {
+    if (typeof rootWin.__dbsEnforceViewportScrollPin === 'function') {
+      rootWin.__dbsEnforceViewportScrollPin();
+    }
     if (typeof rootWin.__dbsCheckActivePanelSwitches === 'function') {
       rootWin.__dbsCheckActivePanelSwitches();
     }

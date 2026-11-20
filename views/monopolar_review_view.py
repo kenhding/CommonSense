@@ -8,6 +8,7 @@ Module (Layer 3 — UI).
 import html
 import json
 import re
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
@@ -20,13 +21,15 @@ from core.asset_loader import (
     render_html_template,
 )
 from core.config import (
+    BEDSIDE_SIDE_EFFECT_TYPES,
     BIOMARKER_BAND_LABELS,
     MEDTRONIC_LEAD_SPECS,
     ViewMixinHost,
     resolve_biomarker_band_spec,
+    resolve_canonical_mcr_method,
     resolve_lead_spec,
 )
-from core.i18n import tr_html_fragment, tr_text
+from core.i18n import localize_plotly_figure, tr_html_fragment, tr_text
 from core.plot_style import OKABE_ITO_PALETTE, is_colorblind_safe_active
 from core.session_store import (
     KEY_ACTIVE_DATASET_FP,
@@ -35,6 +38,18 @@ from core.session_store import (
 )
 from plotly.subplots import make_subplots
 from processor import DataProcessor
+
+
+def _format_mcr_method_short_label(method_key: str) -> str:
+    """Return localized human-readable MCR method badge label."""
+    return {
+        "behnke": "Behnke",
+        "strelow": "Strelow",
+        "busch": "Busch",
+        "strelow_ring": tr_text("Strelow Ring"),
+        "muller_ring": "Muller",
+        "behnke_ring_normalized": tr_text("Behnke Ring (Exp.)"),
+    }.get(method_key, method_key.replace("_", " ").title())
 
 
 class MonopolarReviewView(ViewMixinHost):
@@ -62,54 +77,130 @@ class MonopolarReviewView(ViewMixinHost):
         - Busch Frequency-Ratio Projection (2023): Frequency-by-frequency
           directional share (`P_1d2d(f) / mean_q P_1q2q(f)`) multiplied by
           flanking ring spectrum (`P_02(f)` or `P_13(f)`).
-        - Exploratory 3-Method Equal-Weight Aggregate & Ring-Anchored
+        - Exploratory Equal-Weight Aggregate & Ring-Anchored
           (`RING×SEG`) Calibration: Explicit CommonSense software extensions.
 
         """
-        tb_algo, tb_tune = st.columns([7.5, 4.5], vertical_alignment="center")
+        tb_scope, tb_tune = st.columns([7.8, 4.2], vertical_alignment="bottom")
 
-        with tb_algo:
-            method_label = st.selectbox(
-                "Projection method",
-                options=[
-                    "Multi-Method Comparison & Agreement (Default)",
-                    "Behnke Inverse-Square (2025)",
-                    "Strelow-Weighted Beta Estimate (2022)",
-                    "Busch Frequency-Ratio Projection (2023)",
-                    "Strelow-Derived Ring-Level Estimate (4 Rings)",
-                    "Muller Pattern-Based Ring Estimate (4 Rings, 2025)",
-                    "Exploratory 3-Method Equal-Weight Aggregate",
-                ],
-                index=0,
-                key=f"{field_name}_mcr_method",
+        ext_toggle_key = f"{field_name}_mcr_experimental_extensions"
+        method_state_key = f"{field_name}_mcr_method"
+        last_std_key = f"{field_name}_mcr_last_standard_method"
+        ext_proto_key = f"{field_name}_mcr_extension_protocol"
+        scope_pill_key = f"{field_name}_mcr_scope_pill"
+        legacy_scope_key = f"{field_name}_mcr_contact_scope"
+        last_method_key = f"_{field_name}_mcr_last_method_seen"
+        last_scope_key = f"_{field_name}_mcr_last_scope_seen"
+
+        seg_method_options = [
+            "Multi-Method Comparison & Agreement (Default)",
+            "Behnke Inverse-Square (2025)",
+            "Strelow-Weighted Beta Estimate (2022)",
+            "Busch Frequency-Ratio Projection (2023)",
+            "Exploratory Equal-Weight Aggregate",
+        ]
+        ring_std_options = [
+            "Multi-Method Comparison & Agreement (Default)",
+            "Strelow-Derived Ring-Level Estimate (4 Rings)",
+            "Muller Pattern-Based Ring Estimate (4 Rings, 2025)",
+            "Exploratory Equal-Weight Aggregate",
+        ]
+        standard_method_options = list(
+            dict.fromkeys(seg_method_options + ring_std_options)
+        )
+        exp_behnke_label = (
+            "Behnke-derived normalized ring estimate — Experimental"
+        )
+        canon_state_map = {
+            "behnke": "Behnke Inverse-Square (2025)",
+            "strelow": "Strelow-Weighted Beta Estimate (2022)",
+            "busch": "Busch Frequency-Ratio Projection (2023)",
+            "strelow_ring": "Strelow-Derived Ring-Level Estimate (4 Rings)",
+            "muller_ring": (
+                "Muller Pattern-Based Ring Estimate (4 Rings, 2025)"
+            ),
+            "comparison": seg_method_options[0],
+        }
+
+        def _normalize_method_state(ext_on: bool) -> None:
+            valid_m = (
+                standard_method_options + [exp_behnke_label]
+                if ext_on
+                else list(standard_method_options)
+            )
+            cur_m = st.session_state.get(method_state_key)
+            if cur_m is not None and cur_m not in valid_m:
+                cur_c = resolve_canonical_mcr_method(cur_m)
+                if cur_c == "behnke_ring_normalized":
+                    saved_s = st.session_state.get(last_std_key)
+                    st.session_state[method_state_key] = (
+                        exp_behnke_label
+                        if ext_on
+                        else (
+                            saved_s
+                            if saved_s in standard_method_options
+                            else seg_method_options[0]
+                        )
+                    )
+                else:
+                    st.session_state[method_state_key] = canon_state_map.get(
+                        cur_c, seg_method_options[0]
+                    )
+
+        _normalize_method_state(bool(st.session_state.get(ext_toggle_key)))
+
+        ring_canon_ids = (
+            "strelow_ring",
+            "muller_ring",
+            "behnke_ring_normalized",
+        )
+        seg_only_canon_ids = ("behnke", "strelow", "busch", "behnke_8contact")
+        norm_m = st.session_state.get(method_state_key)
+        norm_c = resolve_canonical_mcr_method(norm_m) if norm_m else ""
+        legacy_sc = str(st.session_state.get(legacy_scope_key, "") or "")
+        prev_seen_m = st.session_state.get(last_method_key)
+        scope_codes = ("scope_segments", "scope_rings")
+        if "Ring Levels Only" in legacy_sc:
+            target_pill = "scope_rings"
+        elif norm_m is not None and (
+            scope_pill_key not in st.session_state or norm_m != prev_seen_m
+        ):
+            if norm_c in ring_canon_ids:
+                target_pill = "scope_rings"
+            elif (
+                norm_c not in seg_only_canon_ids
+                and st.session_state.get(scope_pill_key) in scope_codes
+            ):
+                target_pill = str(st.session_state[scope_pill_key])
+            else:
+                target_pill = "scope_segments"
+        elif st.session_state.get(scope_pill_key) in scope_codes:
+            target_pill = str(st.session_state[scope_pill_key])
+        elif st.session_state.get(last_scope_key) in scope_codes:
+            target_pill = str(st.session_state[last_scope_key])
+        else:
+            target_pill = "scope_segments"
+        st.session_state[scope_pill_key] = target_pill
+
+        scope_label_map = {
+            "scope_segments": tr_text("6 Segments (1A–2C)"),
+            "scope_rings": tr_text("4 Rings (0–3)"),
+        }
+        with tb_scope:
+            sel_scope_raw = st.segmented_control(
+                ":material/layers: Contact Scope",
+                options=list(scope_codes),
+                format_func=scope_label_map.__getitem__,
+                key=scope_pill_key,
                 help=(
-                    "Compare available published directional projection "
-                    "methods side-by-side or inspect an individual "
-                    "estimator."
+                    "Rank the 6 directional segments (1A–2C, compatible with "
+                    "0–2 / 1–3 home sensing) or switch to 4 omnidirectional "
+                    "ring levels (0–3)."
                 ),
             )
-            st.caption(
-                ":material/tune: **Published Projection Rules:** "
-                "**Behnke** (`3D Inverse-Square`), **Strelow** "
-                "(`Endpoint Distance`), **Busch** (`Vertical×Ring`), and "
-                "**Muller** (`Pattern-Based Ring`)."
-            )
-        if "Muller" in str(method_label):
-            method = "muller_ring"
-        elif "Ring-Level" in str(method_label):
-            method = "strelow_ring"
-        elif "Strelow" in str(method_label):
-            method = "strelow"
-        elif "Busch" in str(method_label):
-            method = "busch"
-        elif "Behnke" in str(method_label) or "Euclidean" in str(method_label):
-            method = "behnke"
-        elif "Aggregate" in str(method_label) or "Ensemble" in str(
-            method_label
-        ):
-            method = "exploratory_aggregate"
-        else:
-            method = "comparison"
+        sel_scope = (
+            sel_scope_raw if sel_scope_raw in scope_codes else target_pill
+        )
 
         default_code = SessionStateStore(
             st.session_state
@@ -148,12 +239,9 @@ class MonopolarReviewView(ViewMixinHost):
                 st.session_state[fm_key] = min(95, int(b_pair[1] + 5.0))
 
         with tb_tune:
-            with self._popover_or_expander(
-                ":material/analytics: Target Biomarker & Scope"
-            ):
+            with self._popover_or_expander(":material/tune: Biomarker & Tune"):
                 st.markdown(
-                    "**:material/analytics: Target Biomarker & Lead Contact "
-                    "Scope**"
+                    "**:material/tune: Target Biomarker & Calibration**"
                 )
                 sel_band_lbl = st.selectbox(
                     "Target Frequency Band",
@@ -194,21 +282,10 @@ class MonopolarReviewView(ViewMixinHost):
                     index=0,
                     key=f"{field_name}_mcr_feature_mode",
                     help=(
-                        "FOOOF Periodic Power removes broadband 1/f impedance "
-                        "offsets before projecting onto contacts, preventing "
-                        "smaller directional segments (1A–2C) from being "
-                        "falsely ranked #1 due to higher contact impedance."
+                        "Separates the fitted aperiodic background from "
+                        "periodic spectral components; contact geometry and "
+                        "sensing differences may still affect estimates."
                     ),
-                )
-                scope_label = st.selectbox(
-                    "Contact ranking scope",
-                    options=[
-                        "All Physical Contacts (Rings 0, 3 + Segments 1A–2C)",
-                        "Directional Segments Only (1A–2C)",
-                        "Ring Levels Only (0, 1, 2, 3)",
-                    ],
-                    index=0,
-                    key=f"{field_name}_mcr_contact_scope",
                 )
                 anchor_label = st.selectbox(
                     "Ring-level calibration",
@@ -224,6 +301,87 @@ class MonopolarReviewView(ViewMixinHost):
                         "an optional CommonSense calibration extension."
                     ),
                 )
+                experimental_extensions_enabled = bool(
+                    st.toggle(
+                        "Experimental method extensions",
+                        key=ext_toggle_key,
+                        help=(
+                            "Show verified research extensions for additional "
+                            "recording layouts. Results are labelled "
+                            "experimental."
+                        ),
+                    )
+                )
+                _normalize_method_state(experimental_extensions_enabled)
+                ring_method_options = (
+                    ring_std_options + [exp_behnke_label]
+                    if experimental_extensions_enabled
+                    else list(ring_std_options)
+                )
+                method_options = (
+                    ring_method_options
+                    if sel_scope == "scope_rings"
+                    else list(seg_method_options)
+                )
+                if (
+                    method_state_key in st.session_state
+                    and st.session_state.get(method_state_key)
+                    not in method_options
+                ):
+                    saved_std_m = st.session_state.get(last_std_key)
+                    st.session_state[method_state_key] = (
+                        saved_std_m
+                        if saved_std_m in method_options
+                        else method_options[0]
+                    )
+                method_label = st.selectbox(
+                    "Projection method override",
+                    options=method_options,
+                    index=0,
+                    key=method_state_key,
+                    help=(
+                        "All eligible estimators run automatically and default "
+                        "to consensus. Optionally pin a single estimator for "
+                        "tie-breaking or sensitivity checks."
+                    ),
+                )
+        st.session_state[last_method_key] = str(method_label)
+        st.session_state[last_scope_key] = sel_scope
+        if sel_scope == "scope_rings":
+            if experimental_extensions_enabled:
+                st.caption(
+                    ":material/layers: **4-Ring Scope (`0, 1, 2, 3`):** "
+                    "**Strelow Ring** (`6-Pair Endpoint 1/d`) · "
+                    "**Muller** (`Pattern Matrix & Tree, 2025`) · "
+                    "**Behnke Ring** (`3-Pair 1/d² — Experimental`)."
+                )
+            else:
+                st.caption(
+                    ":material/layers: **4-Ring Scope (`0, 1, 2, 3`):** "
+                    "**Strelow Ring** (`6-Pair Endpoint 1/d`) · "
+                    "**Muller** (`Pattern Matrix & Tree, 2025`)."
+                )
+        else:
+            st.caption(
+                ":material/tune: **6-Segment Scope (`1A–2C`, `0` & `3` Omni "
+                "Rings Excluded):** **Behnke** (`3D 1/d²`) · **Strelow** "
+                "(`Endpoint 1/d`) · **Busch** (`Vertical×Ring`)."
+            )
+
+        method = resolve_canonical_mcr_method(method_label)
+        if (
+            method == "behnke_ring_normalized"
+            and experimental_extensions_enabled
+        ):
+            selected_extension_protocol_id = (
+                "commonsense_behnke_derived_ring3_normalized_v1"
+            )
+            st.session_state[ext_proto_key] = selected_extension_protocol_id
+        else:
+            if str(method_label) in standard_method_options:
+                st.session_state[last_std_key] = str(method_label)
+            selected_extension_protocol_id = None
+            st.session_state.pop(ext_proto_key, None)
 
         ring_anchor_mode = (
             "auto"
@@ -245,9 +403,9 @@ class MonopolarReviewView(ViewMixinHost):
         else:
             feature_mode = "fooof_periodic_13_30"
 
-        if "Directional Segments Only" in str(scope_label):
+        if "Directional Segments Only" in legacy_sc:
             contact_scope = "segments_only"
-        elif "Ring Levels Only" in str(scope_label):
+        elif sel_scope == "scope_rings":
             contact_scope = "rings_only"
         else:
             contact_scope = "all"
@@ -394,6 +552,10 @@ class MonopolarReviewView(ViewMixinHost):
         return {
             "field_name": field_name,
             "method": method,
+            "experimental_extensions_enabled": bool(
+                experimental_extensions_enabled
+            ),
+            "selected_extension_protocol_id": selected_extension_protocol_id,
             "ring_anchor_mode": ring_anchor_mode,
             "feature_mode": feature_mode,
             "contact_scope": contact_scope,
@@ -425,6 +587,20 @@ class MonopolarReviewView(ViewMixinHost):
             "missing_ring_pairs": tr_text(
                 "Missing required adjacent ring pairs — full 6-pair "
                 "BrainSense Survey montage required for ring contact ranking"
+            ),
+            "missing_adjacent_ring_pairs": tr_text(
+                "Required recordings unavailable"
+            ),
+            "behnke_ring_requires_linear_spectral_density": tr_text(
+                "Behnke-derived normalized ring estimate requires linear "
+                "raw or periodic spectral power (μV²/Hz)"
+            ),
+            "experimental_extension_disabled": tr_text(
+                "Enable Experimental method extensions to evaluate this "
+                "research protocol"
+            ),
+            "scope_incompatible_with_ring_extension": tr_text(
+                "Not applicable to directional segment scope"
             ),
             "virtual_proxy_excluded": tr_text(
                 "Virtual KVL ring proxies are excluded from published "
@@ -960,8 +1136,83 @@ class MonopolarReviewView(ViewMixinHost):
                     ),
                 )
 
+    def display_archived_experimental_mcr_readonly(
+        self, archived_mcr: dict, *, raw_inputs_absent: bool = False
+    ) -> None:
+        """Render read-only banner and provenance for archived MCR."""
+        if not isinstance(archived_mcr, dict) or not archived_mcr:
+            return
+        if raw_inputs_absent:
+            st.info(
+                tr_text(
+                    "Archived snapshot contains an experimental method "
+                    "extension result (Clinical validation not established). "
+                    "Raw time-domain inputs are absent in this snapshot; live "
+                    "recomputation is unavailable."
+                )
+            )
+        else:
+            st.info(
+                tr_text(
+                    "Archived snapshot contains an experimental method "
+                    "extension result (Clinical validation not established). "
+                    "Enable Experimental method extensions to recompute live."
+                )
+            )
+        arch_params = archived_mcr.get("params") or {}
+        for hemi_name, h_val in (archived_mcr.get("hemispheres") or {}).items():
+            if not isinstance(h_val, dict):
+                continue
+            m_id = str(
+                h_val.get("active_single_method")
+                or h_val.get("method")
+                or arch_params.get("method")
+                or "behnke_ring_normalized"
+            )
+            m_raw = (h_val.get("methods") or {}).get(m_id)
+            m_entry = m_raw if isinstance(m_raw, dict) else {}
+            protocol_id = str(
+                m_entry.get("protocol_id") or h_val.get("protocol_id") or "—"
+            )
+            scope_id = str(
+                m_entry.get("contact_scope")
+                or h_val.get("contact_scope")
+                or "—"
+            )
+            feat_id = str(
+                arch_params.get("feature_mode")
+                or h_val.get("feature_mode")
+                or m_entry.get("feature_id")
+                or "—"
+            )
+            raw_sc = m_entry.get("raw_scores")
+            if not isinstance(raw_sc, dict):
+                raw_sc = h_val.get("raw_scores") or {}
+            sc_parts = [
+                f"{k}={float(v):.4g}"
+                for k, v in raw_sc.items()
+                if isinstance(v, (int, float)) and not isinstance(v, bool)
+            ]
+            sc_str = ", ".join(sc_parts) if sc_parts else "—"
+            hemi_lbl = (
+                tr_text(f"{hemi_name} Hemisphere")
+                if hemi_name in ("Left", "Right")
+                else str(hemi_name)
+            )
+            st.caption(
+                tr_text(
+                    ":material/inventory_2: **Archived Experimental Result "
+                    "(Read-Only · Clinical validation not established):** "
+                    "**{0}** — Protocol `{1}` · Scope `{2}` · Feature `{3}` "
+                    "· Scores `{4}`"
+                ).format(hemi_lbl, protocol_id, scope_id, feat_id, sc_str)
+            )
+
     def display_monopolar_review_ranking(
-        self, mcr_data: dict, key_prefix: str = "mcr"
+        self,
+        mcr_data: dict,
+        key_prefix: str = "mcr",
+        archived_experimental_mcr: dict | None = None,
     ):
         """
 
@@ -996,6 +1247,10 @@ class MonopolarReviewView(ViewMixinHost):
                Phase-Reversal & wPLI Diagnostics
 
         """
+        if archived_experimental_mcr is not None:
+            self.display_archived_experimental_mcr_readonly(
+                archived_experimental_mcr, raw_inputs_absent=False
+            )
         if (mcr_data or {}).get("legacy_mcr_snapshot"):
             st.info(
                 tr_text(
@@ -1006,6 +1261,12 @@ class MonopolarReviewView(ViewMixinHost):
                         "results."
                     )
                 )
+            )
+        if (mcr_data or {}).get(
+            "archived_experimental_result"
+        ) and archived_experimental_mcr is None:
+            self.display_archived_experimental_mcr_readonly(
+                mcr_data, raw_inputs_absent=False
             )
         hemispheres = (mcr_data or {}).get("hemispheres", {})
         if not hemispheres:
@@ -1126,6 +1387,10 @@ class MonopolarReviewView(ViewMixinHost):
                         else "Strelow Directional (2022)"
                     ),
                     "busch": "Busch Frequency-Ratio (2023)",
+                    "muller_ring": "Muller Pattern-Based Ring Estimate (2025)",
+                    "behnke_ring_normalized": (
+                        "Behnke-derived normalized ring estimate — Experimental"
+                    ),
                 }
                 sel_m_raw = str(h_data.get("method", "comparison"))
                 algo_disp = tr_text(
@@ -1165,6 +1430,9 @@ class MonopolarReviewView(ViewMixinHost):
                     agreement.get("status") or agreement.get("state") or ""
                 )
                 sel_m_res = methods_map.get(sel_m_raw)
+                sel_m_avail = bool(
+                    sel_m_res and sel_m_res.get("status") == "available"
+                )
                 if (
                     sel_m_res
                     and sel_m_res.get("status", "available") != "available"
@@ -1174,7 +1442,10 @@ class MonopolarReviewView(ViewMixinHost):
                         f":material/warning: **{algo_disp}:** "
                         f"{self._format_mcr_method_reason(sel_m_res)}"
                     )
-                elif ag_status in ("unavailable", "no_method_available"):
+                elif not sel_m_avail and ag_status in (
+                    "unavailable",
+                    "no_method_available",
+                ):
                     prim_m = (
                         methods_map.get("strelow_ring")
                         if is_ring_lead
@@ -1202,10 +1473,24 @@ class MonopolarReviewView(ViewMixinHost):
                     )
                     ring_lbl_b = tr_text("Ring-contact ranking")
                     ag_lbl_b = tr_text("Method agreement")
+                    exp_ring_lbl_b = tr_text("Experimental ring-level estimate")
+                    exp_val_lbl_b = tr_text(
+                        "Clinical validation not established"
+                    )
+                    is_exp_active = (
+                        sel_m_raw == "behnke_ring_normalized"
+                        or str(h_data.get("active_single_method") or "")
+                        == "behnke_ring_normalized"
+                    )
                     scope_badge = (
-                        f" &nbsp; :green-badge[{ring_lbl_b}]"
-                        if is_ring_lead
-                        else f" &nbsp; :blue-badge[{ag_lbl_b}]"
+                        f" &nbsp; :orange-badge[{exp_ring_lbl_b} · "
+                        f"{exp_val_lbl_b}]"
+                        if is_exp_active
+                        else (
+                            f" &nbsp; :green-badge[{ring_lbl_b}]"
+                            if is_ring_lead
+                            else f" &nbsp; :blue-badge[{ag_lbl_b}]"
+                        )
                     )
                     st.markdown(
                         (
@@ -1244,7 +1529,8 @@ class MonopolarReviewView(ViewMixinHost):
                     if ag_status in ("no_consensus", "split_no_consensus"):
                         u_votes = agreement.get("unique_votes") or {}
                         nom_s = ", ".join(
-                            f"{mk_v}={c_v}" for mk_v, c_v in u_votes.items()
+                            f"{_format_mcr_method_short_label(str(mk_v))}={c_v}"
+                            for mk_v, c_v in u_votes.items()
                         )
                         elig_notes.append(
                             f"{tr_text('No contact consensus')} ({nom_s})"
@@ -1256,6 +1542,19 @@ class MonopolarReviewView(ViewMixinHost):
                         st.caption(
                             ":material/rule: **Montage & Method Eligibility:** "
                             f"{elig_joined}"
+                        )
+                    outer_chk = h_data.get("outer_ring_check") or {}
+                    if str(
+                        h_data.get("contact_scope") or ""
+                    ) == "directional_6_seg" and bool(
+                        outer_chk.get("triggered")
+                    ):
+                        oc_id = str(outer_chk.get("outer_contact") or "0")
+                        st.markdown(
+                            ":blue-badge[:material/layers: 4-Ring Check: "
+                            f"Outer Ring {oc_id} ranked 1st across ring pairs "
+                            "— switch Contact Scope to 4 Rings (0–3) to "
+                            "inspect]"
                         )
 
                     resolved_top1_cid = str(h_data.get("top1_contact") or "")
@@ -1284,7 +1583,13 @@ class MonopolarReviewView(ViewMixinHost):
                         or ""
                     )
                     ens_vtype = tr_text(
-                        str(
+                        (
+                            "Experimental ring-level estimate"
+                            if sel_m_avail
+                            else "Estimate unavailable"
+                        )
+                        if is_exp_active
+                        else str(
                             agreement.get("presentation_label")
                             or h_data.get(
                                 "ensemble_vote_type",
@@ -1365,11 +1670,9 @@ class MonopolarReviewView(ViewMixinHost):
                         if top2_src.startswith("dissenting_top1:")
                         else ""
                     )
-                    dissent_m_lbl = {
-                        "behnke": "Behnke",
-                        "strelow": "Strelow",
-                        "busch": "Busch",
-                    }.get(dissent_m_key, dissent_m_key.capitalize())
+                    dissent_m_lbl = _format_mcr_method_short_label(
+                        dissent_m_key
+                    )
                     top2_badge_lbl = (
                         f"{tr_text('Dissenting #1')} ({dissent_m_lbl})"
                         if dissent_m_key
@@ -1536,23 +1839,6 @@ class MonopolarReviewView(ViewMixinHost):
                             or "—"
                         )
                     )
-                    st.caption(
-                        (
-                            ":material/my_location: **Center-of-Gravity & "
-                            "Fractional Current Steering (`5%` Programmer "
-                            f"Steps):** {az_part}Axial Level Split: **"
-                            f"{ax_sp_disp}"
-                            f"** (`z_CoG = {zcog_disp}`)  \n"
-                            ":material/waves: **Simultaneous-Pass Dipole & "
-                            "Network Check:** "
-                            f"{rev_str}"
-                            " · Within-Pass wPLI = `"
-                            f"{wpli_disp}"
-                            "` ("
-                            f"{net_type_disp}"
-                            ")"
-                        )
-                    )
                     sense_compat = h_data.get("sense_compat") or (
                         DataProcessor.resolve_percept_compatible_sensing_pair(
                             resolved_top1_cid,
@@ -1572,16 +1858,35 @@ class MonopolarReviewView(ViewMixinHost):
                             "impedance_warning": "",
                         }
                     )
+                    adbs_info = h_data.get("adbs_compatibility") or {}
+                    alt_c = str(adbs_info.get("top1_adbs_contact") or "")
+                    alt_pair = str(
+                        adbs_info.get("top1_adbs_sense_pair") or ""
+                    ).replace("-", "–")
+                    ret_pct = adbs_info.get("adbs_retention_pct")
+                    ret_note_part = ""
                     if sense_compat.get("adbs_compatible") is True:
-                        compat_badge = (
-                            ":green-badge[✓ Simultaneous BrainSense / aDBS "
-                            "Compatible]"
+                        ok_lbl = tr_text(
+                            "✓ Simultaneous BrainSense / aDBS Compatible"
                         )
+                        compat_badge = f":green-badge[{ok_lbl}]"
                     elif sense_compat.get("adbs_compatible") is False:
-                        compat_badge = (
-                            ":orange-badge[Asymmetric Ring — Shift to Level 1/"
-                            "2 for aDBS]"
+                        asym_lbl = tr_text(
+                            "Asymmetric Ring — Shift to Level 1/2 for aDBS"
                         )
+                        compat_badge = f":orange-badge[{asym_lbl}]"
+                        if (
+                            alt_c
+                            and alt_c != resolved_top1_cid
+                            and ret_pct is not None
+                            and np.isfinite(float(ret_pct))
+                        ):
+                            ret_lbl = tr_text(
+                                f"Home-Monitor Alternative: Ring {alt_c} "
+                                f"retains {float(ret_pct):.0f}% score "
+                                f"(Sense {alt_pair})"
+                            )
+                            ret_note_part = f" &nbsp; :blue-badge[{ret_lbl}]"
                     else:
                         compat_badge = (
                             f":gray-badge[{tr_text('Not assessable')}]"
@@ -1589,20 +1894,32 @@ class MonopolarReviewView(ViewMixinHost):
                     imp_warn_part = (
                         (
                             " &nbsp; :red-badge[:material/warning: "
-                            f"{sense_compat['impedance_warning']}"
+                            f"{tr_text(str(sense_compat['impedance_warning']))}"
                             "]"
                         )
                         if sense_compat.get("impedance_warning")
                         else ""
                     )
+                    tab_inst_disp = tr_text(
+                        str(sense_compat.get("tablet_instruction", "—"))
+                    )
                     st.caption(
                         (
-                            ":material/tablet_mac: **Medtronic Percept™ Tablet "
-                            "Programming & Sensing Action:** `"
-                            f"{sense_compat.get('tablet_instruction', '—')}`"
+                            ":material/tablet_mac: **Stimulation & "
+                            "Home-Monitor Sensing:** `"
+                            f"{tab_inst_disp}`"
                             " &nbsp; "
                             f"{compat_badge}"
+                            f"{ret_note_part}"
                             f"{imp_warn_part}"
+                        )
+                    )
+                    st.caption(
+                        (
+                            ":material/my_location: **Spatial CoG & Network:** "
+                            f"{az_part}Axial Split: **{ax_sp_disp}** "
+                            f"(`z_CoG = {zcog_disp}`) · {rev_str} · "
+                            f"wPLI = `{wpli_disp}` ({net_type_disp})"
                         )
                     )
 
@@ -1711,8 +2028,25 @@ class MonopolarReviewView(ViewMixinHost):
                             or str(v_data.get("lead_type", "")).lower()
                             == "ring_4"
                         )
+                        v_active_m = resolve_canonical_mcr_method(
+                            v_data.get("active_single_method")
+                            or v_data.get("method")
+                            or "comparison"
+                        )
+                        ring_col_map = {
+                            "comparison": "Per-Method Ranks (Str · Mul)",
+                            "behnke_ring_normalized": (
+                                "Behnke-derived normalized ring estimate — "
+                                "Experimental"
+                            ),
+                            "muller_ring": (
+                                "Muller Pattern-Based Ring Estimate (2025)"
+                            ),
+                        }
                         method_col_lbl = (
-                            "Strelow Ring Rank & Score"
+                            ring_col_map.get(
+                                v_active_m, "Strelow Ring Rank & Score"
+                            )
                             if is_v_ring
                             else "Per-Method Ranks (Euc · Str · Bus)"
                         )
@@ -1737,11 +2071,9 @@ class MonopolarReviewView(ViewMixinHost):
                             if v_top2_src.startswith("dissenting_top1:")
                             else ""
                         )
-                        v_dissent_lbl = {
-                            "behnke": "Behnke",
-                            "strelow": "Strelow",
-                            "busch": "Busch",
-                        }.get(v_dissent_key, v_dissent_key.capitalize())
+                        v_dissent_lbl = _format_mcr_method_short_label(
+                            v_dissent_key
+                        )
                         v_dissent_hdr = _fmt_v_ord_str(tr_text("Dissenting #1"))
                         v_top2_rk_lbl = (
                             f"{v_dissent_hdr} ({v_dissent_lbl})"
@@ -1898,27 +2230,80 @@ class MonopolarReviewView(ViewMixinHost):
                                             else "—"
                                         ),
                                         "Contact": r["contact"],
-                                        ("Behnke # (%)"): _fmt_m_col(
-                                            r.get(
-                                                "rank_behnke",
-                                                r.get("rank_euclidean"),
-                                            ),
-                                            r.get(
-                                                "rel_pct_behnke",
-                                                r.get("rel_pct_euclidean"),
-                                            ),
-                                        ),
-                                        ("Strelow # (%)"): _fmt_m_col(
-                                            r.get("rank_strelow"),
-                                            r.get("rel_pct_strelow"),
-                                        ),
-                                        ("Busch # (%)"): _fmt_m_col(
-                                            r.get("rank_busch"),
-                                            r.get("rel_pct_busch"),
-                                        ),
-                                        ("Muller Ring # (%)"): _fmt_m_col(
-                                            r.get("rank_muller_ring"),
-                                            r.get("rel_pct_muller_ring"),
+                                        **(
+                                            {
+                                                "Strelow Ring # (%)": (
+                                                    _fmt_m_col(
+                                                        r.get(
+                                                            "rank_strelow_ring"
+                                                        ),
+                                                        r.get(
+                                                            "rel_pct_"
+                                                            "strelow_ring"
+                                                        ),
+                                                    )
+                                                ),
+                                                "Muller Ring # (%)": (
+                                                    _fmt_m_col(
+                                                        r.get(
+                                                            "rank_muller_ring"
+                                                        ),
+                                                        r.get(
+                                                            "rel_pct_"
+                                                            "muller_ring"
+                                                        ),
+                                                    )
+                                                ),
+                                                **(
+                                                    {
+                                                        "Behnke Ring "
+                                                        "(Exp.) # (%)": (
+                                                            _fmt_m_col(
+                                                                r.get(
+                                                                    "rank_"
+                                                                    "behnke_"
+                                                                    "ring_"
+                                                                    "normalized"
+                                                                ),
+                                                                r.get(
+                                                                    "rel_pct_"
+                                                                    "behnke_"
+                                                                    "ring_"
+                                                                    "normalized"
+                                                                ),
+                                                            )
+                                                        )
+                                                    }
+                                                    if v_data.get(
+                                                        "experimental_"
+                                                        "extensions_enabled"
+                                                    )
+                                                    else {}
+                                                ),
+                                            }
+                                            if is_v_ring
+                                            else {
+                                                "Behnke # (%)": _fmt_m_col(
+                                                    r.get(
+                                                        "rank_behnke",
+                                                        r.get("rank_euclidean"),
+                                                    ),
+                                                    r.get(
+                                                        "rel_pct_behnke",
+                                                        r.get(
+                                                            "rel_pct_euclidean"
+                                                        ),
+                                                    ),
+                                                ),
+                                                "Strelow # (%)": _fmt_m_col(
+                                                    r.get("rank_strelow"),
+                                                    r.get("rel_pct_strelow"),
+                                                ),
+                                                "Busch # (%)": _fmt_m_col(
+                                                    r.get("rank_busch"),
+                                                    r.get("rel_pct_busch"),
+                                                ),
+                                            }
                                         ),
                                         "FOOOF Periodic (%)": (
                                             round(float(r["fooof_rel_pct"]), 1)
@@ -2007,8 +2392,18 @@ class MonopolarReviewView(ViewMixinHost):
                             if ens_raw_t1
                             else tr_text("No contact consensus")
                         )
+                        v_is_exp = v_active_m == "behnke_ring_normalized"
+                        v_exp_ok = (
+                            v_methods.get("behnke_ring_normalized") or {}
+                        ).get("status") == "available"
                         ens_vtype_v = tr_text(
-                            str(
+                            (
+                                "Experimental ring-level estimate"
+                                if v_exp_ok
+                                else "Estimate unavailable"
+                            )
+                            if v_is_exp
+                            else str(
                                 v_ag.get("presentation_label")
                                 or v_data.get(
                                     "ensemble_vote_type",
@@ -2032,13 +2427,35 @@ class MonopolarReviewView(ViewMixinHost):
                                 or top1_map.get("muller_ring")
                                 or "—"
                             )
-                            st.caption(
-                                ":material/fact_check: **"
-                                f"{tr_text('Ring-contact ranking')}: `"
-                                f"{ens_disp}`** ({ens_vtype_v}) &nbsp;|&nbsp; "
-                                f"Strelow Ring: **`{str_r_disp}`** · "
-                                f"Muller Pattern (2025): **`{mul_r_disp}`**"
-                            )
+                            if v_data.get("experimental_extensions_enabled"):
+                                bn_m_v = (
+                                    v_methods.get("behnke_ring_normalized")
+                                    or {}
+                                )
+                                bn_r_disp = (
+                                    bn_m_v.get("unique_top_contact")
+                                    or top1_map.get("behnke_ring_normalized")
+                                    or "—"
+                                )
+                                st.caption(
+                                    ":material/fact_check: **"
+                                    f"{tr_text('Method agreement')}: `"
+                                    f"{ens_disp}`** ({ens_vtype_v}) "
+                                    "&nbsp;|&nbsp; "
+                                    f"Strelow Ring: **`{str_r_disp}`** · "
+                                    f"Muller Pattern (2025): **`{mul_r_disp}`**"
+                                    " · Behnke Ring (Exp.): "
+                                    f"**`{bn_r_disp}`**"
+                                )
+                            else:
+                                st.caption(
+                                    ":material/fact_check: **"
+                                    f"{tr_text('Method agreement')}: `"
+                                    f"{ens_disp}`** ({ens_vtype_v}) "
+                                    "&nbsp;|&nbsp; "
+                                    f"Strelow Ring: **`{str_r_disp}`** · "
+                                    f"Muller Pattern (2025): **`{mul_r_disp}`**"
+                                )
                         else:
                             euc_disp = (
                                 (v_methods.get("behnke") or {}).get(
@@ -2063,21 +2480,13 @@ class MonopolarReviewView(ViewMixinHost):
                                 or top1_map.get("busch")
                                 or "N/A"
                             )
-                            mul_d_disp = (
-                                (v_methods.get("muller_ring") or {}).get(
-                                    "unique_top_contact"
-                                )
-                                or top1_map.get("muller_ring")
-                                or "N/A"
-                            )
                             st.caption(
                                 ":material/fact_check: **"
                                 f"{tr_text('Method agreement')}: `"
                                 f"{ens_disp}`** ({ens_vtype_v}) &nbsp;|&nbsp; "
                                 f"Behnke: **`{euc_disp}`** · "
                                 f"Strelow: **`{str_disp}`** · "
-                                f"Busch: **`{bus_disp}`** · "
-                                f"Muller Ring: **`{mul_d_disp}`**"
+                                f"Busch: **`{bus_disp}`**"
                             )
 
                     _render_lead_view_and_table(h_data, "single")
@@ -2147,17 +2556,7 @@ class MonopolarReviewView(ViewMixinHost):
                                 }
                             )
                         df_tw_init = pd.DataFrame(init_tw_rows)
-                        se_type_opts = [
-                            "",
-                            "Capsular / Motor Contraction",
-                            "Dysarthria / Speech",
-                            "Paresthesia (Transient/Persistent)",
-                            "Diplopia / Gaze Deviation",
-                            "Stim-Induced Dyskinesia",
-                            "Gait / Ataxia",
-                            "Autonomic / Mood",
-                            "None at Max Tested mA",
-                        ]
+                        se_type_opts = list(BEDSIDE_SIDE_EFFECT_TYPES)
                         edited_tw_df = st.data_editor(
                             df_tw_init,
                             key=f"{key_prefix}_tw_editor_{hemi}",
@@ -2851,8 +3250,76 @@ class MonopolarReviewView(ViewMixinHost):
                         )
 
                 with wk_tab3:
+                    s2_view_data = h_data
+                    s2_methods = h_data.get("methods") or {}
+                    s2_opts = (
+                        [
+                            f"s2_{mk}"
+                            for mk in ("behnke", "strelow", "busch")
+                            if (s2_methods.get(mk) or {}).get("status")
+                            == "available"
+                        ]
+                        if (
+                            str(h_data.get("contact_scope") or "")
+                            == "directional_6_seg"
+                            and str(h_data.get("method") or "comparison")
+                            == "comparison"
+                        )
+                        else []
+                    )
+                    if len(s2_opts) >= 2:
+                        s2_lbl_map = {
+                            "s2_behnke": tr_text("Behnke (3D 1/d²)"),
+                            "s2_strelow": tr_text("Strelow (Endpoint 1/d)"),
+                            "s2_busch": tr_text("Busch (Frequency Ratio)"),
+                        }
+                        s2_pill_key = f"{key_prefix}_step2_m_pill_{hemi}"
+                        if st.session_state.get(s2_pill_key) not in s2_opts:
+                            st.session_state[s2_pill_key] = s2_opts[0]
+                        s2_raw = st.segmented_control(
+                            ":material/functions: Inspect Step 2 Estimator",
+                            options=s2_opts,
+                            format_func=s2_lbl_map.__getitem__,
+                            key=s2_pill_key,
+                        )
+                        s2_sel = s2_raw if s2_raw in s2_opts else s2_opts[0]
+                        if s2_sel == "s2_busch":
+                            s2_view_data = {
+                                **h_data,
+                                "method": "busch",
+                                "contrib_mode": "busch_spectral_product",
+                            }
+                        elif s2_sel == "s2_strelow":
+                            st_obj = s2_methods.get("strelow") or {}
+                            w_m = st_obj.get("weights") or {}
+                            c_m = st_obj.get("linear_contributions") or {}
+                            w_cids = list(h_data.get("weight_contacts") or [])
+                            w_pcodes = list(
+                                h_data.get("weight_pair_codes") or []
+                            )
+                            s2_view_data = {
+                                **h_data,
+                                "method": "strelow",
+                                "contrib_mode": "direct_linear_projection",
+                                "weight_matrix": [
+                                    [
+                                        float(w_m.get(c, {}).get(pc, 0.0))
+                                        for pc in w_pcodes
+                                    ]
+                                    for c in w_cids
+                                ],
+                                "contrib_matrix": [
+                                    [
+                                        float(c_m.get(c, {}).get(pc, 0.0))
+                                        for pc in w_pcodes
+                                    ]
+                                    for c in w_cids
+                                ],
+                            }
                     cmode = str(
-                        h_data.get("contrib_mode", "direct_linear_projection")
+                        s2_view_data.get(
+                            "contrib_mode", "direct_linear_projection"
+                        )
                     )
                     if cmode in (
                         "nonlinear_busch_spectral",
@@ -2887,7 +3354,9 @@ class MonopolarReviewView(ViewMixinHost):
                     self._render_mcr_step2_spatial_controls(
                         cfg_field_name, hemi, h_data
                     )
-                    fig_s2 = self._build_mcr_step2_weight_matrix_figure(h_data)
+                    fig_s2 = self._build_mcr_step2_weight_matrix_figure(
+                        s2_view_data
+                    )
                     self._render_and_capture_plotly(
                         fig_s2,
                         width="stretch",
@@ -2948,18 +3417,24 @@ class MonopolarReviewView(ViewMixinHost):
                                 dt_info.get("elimination_path") or []
                             )
                             s_pair = dt_info.get("selected_pair", "—")
-                            s_rk1 = dt_info.get("selection_rank1", "—")
-                            s_rk2 = dt_info.get("selection_rank2", "—")
+                            s_cands = list(
+                                dt_info.get("candidate_set")
+                                or dt_info.get("selected_contacts")
+                                or ()
+                            )
+                            s_c1 = s_cands[0] if len(s_cands) > 0 else "—"
+                            s_c2 = s_cands[1] if len(s_cands) > 1 else "—"
                             e_pair = dt_info.get("eliminated_pair", "—")
                             surv_pair = dt_info.get("surviving_pair", "—")
                             st.caption(
                                 ":material/account_tree: **Online Decision "
                                 "Tree (Fig. 4B–C):** Selection Tree "
-                                f"(`{sel_p_str}`) → Best Rings **`{s_pair}`** "
-                                f"(Rank #1: **`Ring {s_rk1}`**, Rank #2: "
-                                f"**`Ring {s_rk2}`**) &nbsp;|&nbsp; "
+                                f"(`{sel_p_str}`) → Candidate Set "
+                                f"**`{s_pair}`** (Unordered Candidates: "
+                                f"**`Ring {s_c1}`**, **`Ring {s_c2}`**) "
+                                "&nbsp;|&nbsp; "
                                 f"Elimination Tree (`{elim_p_str}`) → "
-                                f"Eliminate **`{e_pair}`** (Surviving Best: "
+                                f"Eliminate **`{e_pair}`** (Surviving Set: "
                                 f"**`{surv_pair}`**)"
                             )
 
@@ -3241,9 +3716,16 @@ class MonopolarReviewView(ViewMixinHost):
                 )
             )
 
+        x_axis_cfg: dict[str, Any] = dict(tickangle=-28, automargin=True)
+        if bip_list:
+            x_axis_cfg.update(
+                tickmode="array",
+                tickvals=list(pairs_lbl),
+                ticktext=list(pairs_lbl),
+            )
         fig.update_layout(
             barmode="group",
-            xaxis=dict(tickangle=-28, automargin=True),
+            xaxis=x_axis_cfg,
             yaxis=dict(title="Normalized Channel Feature (%)", range=[0, 108]),
             height=345,
             margin=dict(l=52, r=18, t=38, b=58),
@@ -3489,13 +3971,18 @@ class MonopolarReviewView(ViewMixinHost):
             horizontal_spacing=0.16,
         )
 
-        if w_mat.size > 0 and len(w_contacts) == w_mat.shape[0]:
+        has_step2_grid = w_mat.size > 0 and len(w_contacts) == w_mat.shape[0]
+        y_labels = [f"Contact {c}" for c in w_contacts]
+        x_pairs = [str(p) for p in w_pairs]
+        if has_step2_grid:
+            hover_y_grid = [[lbl for _ in x_pairs] for lbl in y_labels]
             w_disp = np.round(w_mat, 4)
             fig.add_trace(
                 go.Heatmap(
                     z=w_disp,
-                    x=w_pairs,
-                    y=[f"Contact {c}" for c in w_contacts],
+                    x=x_pairs,
+                    y=y_labels,
+                    customdata=hover_y_grid,
                     colorscale="Blues",
                     text=np.round(w_mat, 2),
                     texttemplate="%{text:.2f}",
@@ -3509,7 +3996,7 @@ class MonopolarReviewView(ViewMixinHost):
                         len=0.88,
                     ),
                     hovertemplate=(
-                        "<b>%{y} ← %{x}</b><br>Effective Weight W_cb: "
+                        "<b>%{customdata} ← %{x}</b><br>Effective Weight W_cb: "
                         "%{z:.4f}<extra></extra>"
                     ),
                 ),
@@ -3523,8 +4010,9 @@ class MonopolarReviewView(ViewMixinHost):
             fig.add_trace(
                 go.Heatmap(
                     z=c_disp,
-                    x=w_pairs,
-                    y=[f"Contact {c}" for c in w_contacts],
+                    x=x_pairs,
+                    y=y_labels,
+                    customdata=hover_y_grid,
                     colorscale=contrib_cmap,
                     text=c_mat,
                     texttemplate="%{text:.2g}",
@@ -3538,7 +4026,7 @@ class MonopolarReviewView(ViewMixinHost):
                         len=0.88,
                     ),
                     hovertemplate=(
-                        "<b>%{y} ← %{x}</b><br>Contribution C_cb: "
+                        "<b>%{customdata} ← %{x}</b><br>Contribution C_cb: "
                         "%{z:.4g}<extra></extra>"
                     ),
                 ),
@@ -3546,14 +4034,40 @@ class MonopolarReviewView(ViewMixinHost):
                 col=2,
             )
 
-        fig.update_xaxes(
-            title_text="Recorded Bipolar Pair (b)", tickangle=-30, row=1, col=1
+        x_tick_kw: dict[str, Any] = (
+            dict(
+                tickmode="array",
+                tickvals=list(x_pairs),
+                ticktext=list(x_pairs),
+            )
+            if has_step2_grid
+            else {}
+        )
+        y_tick_kw: dict[str, Any] = (
+            dict(
+                tickmode="array",
+                tickvals=list(y_labels),
+                ticktext=list(y_labels),
+            )
+            if has_step2_grid
+            else {}
         )
         fig.update_xaxes(
-            title_text="Recorded Bipolar Pair (b)", tickangle=-30, row=1, col=2
+            title_text="Recorded Bipolar Pair (b)",
+            tickangle=-30,
+            row=1,
+            col=1,
+            **x_tick_kw,
         )
-        fig.update_yaxes(autorange="reversed", row=1, col=1)
-        fig.update_yaxes(autorange="reversed", row=1, col=2)
+        fig.update_xaxes(
+            title_text="Recorded Bipolar Pair (b)",
+            tickangle=-30,
+            row=1,
+            col=2,
+            **x_tick_kw,
+        )
+        fig.update_yaxes(autorange="reversed", row=1, col=1, **y_tick_kw)
+        fig.update_yaxes(autorange="reversed", row=1, col=2, **y_tick_kw)
         fig.update_layout(
             height=380,
             margin=dict(l=64, r=64, t=58, b=62),
@@ -3562,19 +4076,137 @@ class MonopolarReviewView(ViewMixinHost):
         return fig
 
     @staticmethod
+    def _normalize_muller_axis_labels(
+        raw_labels: Any,
+    ) -> tuple[str, str, str, str] | None:
+        """Validate 4-element canonical Muller ring axis labels ('0'..'3')."""
+        if not isinstance(raw_labels, (list, tuple)) or len(raw_labels) != 4:
+            return None
+        out: list[str] = []
+        for item in raw_labels:
+            if not isinstance(item, str):
+                return None
+            lbl = item.strip()
+            if lbl not in ("0", "1", "2", "3") or lbl in out:
+                return None
+            out.append(lbl)
+        return (out[0], out[1], out[2], out[3])
+
+    @staticmethod
     def _build_mcr_muller_procedure_figure(h_data: dict) -> go.Figure:
         """Build 4-stage 4x4 heatmap figure for Muller et al. (2025) rings."""
-        methods = h_data.get("methods") or {}
-        mul_obj = methods.get("muller_ring") or {}
-        p_mats = mul_obj.get("pattern_matrices") or {}
-        row_labels = [
-            f"Ring {r}"
-            for r in (p_mats.get("row_labels") or ("0", "1", "2", "3"))
-        ]
-        col_labels = [
-            f"Ring {c}"
-            for c in (p_mats.get("col_labels") or ("3", "2", "1", "0"))
-        ]
+        methods = h_data.get("methods") if isinstance(h_data, Mapping) else None
+        mul_obj = (
+            methods.get("muller_ring") if isinstance(methods, Mapping) else None
+        )
+        p_mats = (
+            mul_obj.get("pattern_matrices")
+            if isinstance(mul_obj, Mapping)
+            else None
+        )
+        stages = (
+            ("arr_4x4", "Arr", "Arr (Bipolar)", "Blues"),
+            ("arr3_row_col_4x4", "Arr3", "Arr3 (Method 1)", "Teal"),
+            ("arr4_diag_4x4", "Arr4", "Arr4 (Method 2)", "Purples"),
+            ("arr_tot_4x4", "Arr_tot", "Arr_tot = max(Arr3, Arr4)", "YlOrRd"),
+        )
+        valid_mats: list[np.ndarray] = []
+        row_labels: list[str] = []
+        col_labels: list[str] = []
+        if isinstance(p_mats, Mapping):
+            row_seq = (
+                ("0", "1", "2", "3")
+                if "row_labels" not in p_mats
+                else MonopolarReviewView._normalize_muller_axis_labels(
+                    p_mats["row_labels"]
+                )
+            )
+            col_seq = (
+                ("3", "2", "1", "0")
+                if "col_labels" not in p_mats
+                else MonopolarReviewView._normalize_muller_axis_labels(
+                    p_mats["col_labels"]
+                )
+            )
+            if row_seq is not None and col_seq is not None:
+                row_labels = [f"Ring {r}" for r in row_seq]
+                col_labels = [f"Ring {c}" for c in col_seq]
+                for mat_key, leg_key, _, _ in stages:
+                    raw_mat = (
+                        p_mats[mat_key]
+                        if mat_key in p_mats
+                        else p_mats.get(leg_key)
+                    )
+                    if isinstance(raw_mat, np.ndarray):
+                        is_num_grid = raw_mat.shape == (
+                            4,
+                            4,
+                        ) and raw_mat.dtype.kind in ("i", "u", "f")
+                    else:
+                        is_num_grid = (
+                            isinstance(raw_mat, (list, tuple))
+                            and len(raw_mat) == 4
+                            and all(
+                                (
+                                    isinstance(r_v, np.ndarray)
+                                    and r_v.shape == (4,)
+                                    and r_v.dtype.kind in ("i", "u", "f")
+                                )
+                                or (
+                                    isinstance(r_v, (list, tuple))
+                                    and len(r_v) == 4
+                                    and all(
+                                        isinstance(
+                                            c_v,
+                                            (
+                                                int,
+                                                float,
+                                                np.integer,
+                                                np.floating,
+                                            ),
+                                        )
+                                        and not isinstance(
+                                            c_v, (bool, np.bool_)
+                                        )
+                                        for c_v in r_v
+                                    )
+                                )
+                                for r_v in raw_mat
+                            )
+                        )
+                    mat_np = np.full((1, 1), np.nan, dtype=float)
+                    if is_num_grid:
+                        try:
+                            mat_np = np.asarray(raw_mat, dtype=float)
+                        except OverflowError:
+                            pass
+                    if mat_np.shape != (4, 4) or not np.all(
+                        np.isfinite(mat_np)
+                    ):
+                        valid_mats = []
+                        break
+                    valid_mats.append(mat_np)
+        if len(valid_mats) != 4:
+            empty_fig = go.Figure()
+            empty_fig.update_layout(
+                height=180,
+                margin=dict(l=24, r=24, t=24, b=24),
+                template="plotly_white",
+                xaxis=dict(visible=False),
+                yaxis=dict(visible=False),
+                annotations=[
+                    dict(
+                        text="Muller pattern matrices unavailable",
+                        x=0.5,
+                        y=0.5,
+                        xref="paper",
+                        yref="paper",
+                        showarrow=False,
+                        font=dict(size=13, color="#64748B"),
+                    )
+                ],
+            )
+            return localize_plotly_figure(empty_fig)
         fig = make_subplots(
             rows=1,
             cols=4,
@@ -3587,43 +4219,53 @@ class MonopolarReviewView(ViewMixinHost):
             ),
             horizontal_spacing=0.06,
         )
-        stages = (
-            ("arr_4x4", "Arr", "Arr (Bipolar)", "Blues"),
-            ("arr3_row_col_4x4", "Arr3", "Arr3 (Method 1)", "Teal"),
-            ("arr4_diag_4x4", "Arr4", "Arr4 (Method 2)", "Purples"),
-            ("arr_tot_4x4", "Arr_tot", "Arr_tot = max(Arr3, Arr4)", "YlOrRd"),
-        )
-        zero_4x4 = [[0.0, 0.0, 0.0, 0.0]] * 4
-        for col_idx, (mat_key, leg_key, title_lbl, cmap) in enumerate(
-            stages, start=1
+        muller_hover_grid = [
+            [[r_lbl, c_lbl] for c_lbl in col_labels] for r_lbl in row_labels
+        ]
+        for col_idx, ((_, _, title_lbl, cmap), mat_np) in enumerate(
+            zip(stages, valid_mats), start=1
         ):
-            raw_mat = p_mats.get(mat_key, p_mats.get(leg_key)) or zero_4x4
-            mat_np = np.asarray(raw_mat, dtype=float)
             fig.add_trace(
                 go.Heatmap(
                     z=mat_np,
                     x=col_labels,
                     y=row_labels,
+                    customdata=muller_hover_grid,
                     colorscale=cmap,
                     text=np.round(mat_np, 2),
                     texttemplate="%{text:.2f}",
                     showscale=False,
                     hovertemplate=(
-                        f"<b>{title_lbl}</b><br>%{{y}} × %{{x}}: "
+                        f"<b>{title_lbl}</b><br>"
+                        "%{customdata[0]} × %{customdata[1]}: "
                         "%{z:.4f}<extra></extra>"
                     ),
                 ),
                 row=1,
                 col=col_idx,
             )
-            fig.update_xaxes(tickangle=-25, row=1, col=col_idx)
-            fig.update_yaxes(autorange="reversed", row=1, col=col_idx)
+            fig.update_xaxes(
+                tickangle=-25,
+                tickmode="array",
+                tickvals=col_labels,
+                ticktext=list(col_labels),
+                row=1,
+                col=col_idx,
+            )
+            fig.update_yaxes(
+                autorange="reversed",
+                tickmode="array",
+                tickvals=row_labels,
+                ticktext=list(row_labels),
+                row=1,
+                col=col_idx,
+            )
         fig.update_layout(
             height=330,
             margin=dict(l=48, r=24, t=54, b=48),
             template="plotly_white",
         )
-        return fig
+        return localize_plotly_figure(fig)
 
     @classmethod
     def _load_lead_svg_template(cls, is_directional: bool = True) -> str:
@@ -3806,8 +4448,9 @@ class MonopolarReviewView(ViewMixinHost):
             "behnke": "B",
             "strelow": "S",
             "busch": "Bu",
-            "strelow_ring": "Ring",
+            "strelow_ring": "S",
             "muller_ring": "M",
+            "behnke_ring_normalized": "BN",
         }
         method_full_label = {
             "comparison": tr_text("Method Comparison & Agreement"),
@@ -3816,6 +4459,9 @@ class MonopolarReviewView(ViewMixinHost):
             "busch": tr_text("Busch Vertical×Ring (2023)"),
             "strelow_ring": tr_text("Strelow-derived ring-level estimate"),
             "muller_ring": tr_text("Muller Pattern-Based Ring Estimate (2025)"),
+            "behnke_ring_normalized": tr_text(
+                "Behnke-derived normalized ring estimate — Experimental"
+            ),
         }
 
         ord_sfx = {1: "st", 2: "nd", 3: "rd"}
@@ -3848,13 +4494,59 @@ class MonopolarReviewView(ViewMixinHost):
             f_v = float(val)
             return f_v if np.isfinite(f_v) else default
 
-        def _build_algo_contacts_dict(algo_k: str) -> dict:
+        mode_views_map = h_data.get("mode_views") or {}
+
+        def _resolve_algo_scope(algo_k: str) -> tuple[dict, list[dict]]:
+            is_ring_ak = (
+                (not has_seg_rows)
+                if algo_k == "comparison"
+                else algo_k
+                in ("strelow_ring", "muller_ring", "behnke_ring_normalized")
+            )
+            if is_ring_ak == (not has_seg_rows) and c_rows:
+                return h_data, list(c_rows)
+            mv_key = "rings" if is_ring_ak else "directional"
+            mv_obj = mode_views_map.get(mv_key)
+            if isinstance(mv_obj, dict) and mv_obj.get("contact_rows"):
+                return mv_obj, list(mv_obj["contact_rows"])
+            target_cids = (
+                ("0", "1", "2", "3")
+                if is_ring_ak
+                else ("1A", "1B", "1C", "2A", "2B", "2C")
+            )
+            synth_rows = []
+            for tc_id in target_cids:
+                base_r = (
+                    row_by_c.get(tc_id)
+                    or row_by_c.get(tc_id[:1])
+                    or row_by_c.get(f"{tc_id}A")
+                    or {}
+                )
+                synth_rows.append({**base_r, "contact": tc_id})
+            return h_data, synth_rows
+
+        ext_en_flag = bool(h_data.get("experimental_extensions_enabled"))
+
+        def _build_algo_contacts_dict(
+            algo_k: str, src_view: dict, ak_rows: list[dict]
+        ) -> dict:
             out_c = {}
             is_comp = algo_k == "comparison"
+            is_ring_comp = not any(len(r["contact"]) == 2 for r in ak_rows)
+            comp_pool: tuple[str, ...] = (
+                (
+                    ("strelow_ring", "muller_ring", "behnke_ring_normalized")
+                    if ext_en_flag
+                    else ("strelow_ring", "muller_ring")
+                )
+                if is_ring_comp
+                else ("behnke", "strelow", "busch")
+            )
+            src_ag = (src_view.get("agreement") or {}) or agreement
             m_obj = methods.get(algo_k) or {}
             m_avail = (
                 bool(
-                    agreement.get("available_method_ids")
+                    src_ag.get("available_method_ids")
                     or not h_data.get("methods")
                 )
                 if is_comp
@@ -3869,42 +4561,44 @@ class MonopolarReviewView(ViewMixinHost):
                 set(m_obj.get("top_contacts") or ()) if not is_comp else set()
             )
             is_tied_method = len(top_cids) > 1
-            agreed_cid = agreement.get("agreed_contact")
-            top2_cid_h = str(h_data.get("top2_contact") or "")
-            top2_src_h = str(h_data.get("top2_source") or "")
+            agreed_cid = src_ag.get("agreed_contact")
+            top2_cid_h = str(src_view.get("top2_contact") or "")
+            top2_src_h = str(src_view.get("top2_source") or "")
             is_agreed_r2 = bool(
                 agreed_cid
                 and top2_cid_h
                 and top2_src_h.startswith("agreed_rank2:")
             )
             nom_order_map: dict[str, int] = {}
-            for m_idx, mk_c in enumerate(("behnke", "strelow", "busch")):
+            for m_idx, mk_c in enumerate(comp_pool):
                 m_c_obj = methods.get(mk_c) or {}
                 if m_c_obj.get("status") == "available":
                     for tc in m_c_obj.get("top_contacts") or ():
                         nom_order_map.setdefault(str(tc), m_idx)
             comp_order = sorted(
-                range(len(c_rows)),
+                range(len(ak_rows)),
                 key=lambda i_c: (
                     0
-                    if (agreed_cid and c_rows[i_c]["contact"] == agreed_cid)
+                    if (agreed_cid and ak_rows[i_c]["contact"] == agreed_cid)
                     else (
                         1
-                        if (top2_cid_h and c_rows[i_c]["contact"] == top2_cid_h)
+                        if (
+                            top2_cid_h and ak_rows[i_c]["contact"] == top2_cid_h
+                        )
                         else (
-                            2 if c_rows[i_c]["contact"] in nom_order_map else 3
+                            2 if ak_rows[i_c]["contact"] in nom_order_map else 3
                         )
                     ),
-                    nom_order_map.get(c_rows[i_c]["contact"], 99),
+                    nom_order_map.get(ak_rows[i_c]["contact"], 99),
                     i_c,
                 ),
             )
             comp_order_map = {
-                c_rows[i_c]["contact"]: order_idx + 1
+                ak_rows[i_c]["contact"]: order_idx + 1
                 for order_idx, i_c in enumerate(comp_order)
             }
 
-            for idx_r, r in enumerate(c_rows):
+            for idx_r, r in enumerate(ak_rows):
                 cid = r["contact"]
                 is_act = bool(r.get("is_active_clinical", False))
                 fooof_v = _safe_float(r.get("fooof_rel_pct"), 0.0)
@@ -3925,7 +4619,7 @@ class MonopolarReviewView(ViewMixinHost):
                 if is_comp:
                     c_noms = [
                         mk_check
-                        for mk_check in ("behnke", "strelow", "busch")
+                        for mk_check in comp_pool
                         if (methods.get(mk_check) or {}).get("status")
                         == "available"
                         and cid
@@ -3944,7 +4638,7 @@ class MonopolarReviewView(ViewMixinHost):
                             cid
                         )
                         is not None
-                        for mk_i in ("behnke", "strelow", "busch")
+                        for mk_i in comp_pool
                     )
                     pct_v: float | None = None
                     raw_sc_v = None
@@ -3956,7 +4650,7 @@ class MonopolarReviewView(ViewMixinHost):
                         ag_pres_lbl = _fmt_ord_str(
                             tr_text(
                                 str(
-                                    agreement.get(
+                                    src_ag.get(
                                         "presentation_label", "Agreed #1"
                                     )
                                 )
@@ -4010,7 +4704,9 @@ class MonopolarReviewView(ViewMixinHost):
                         rank_badge = tr_text("Estimate unavailable")
                         clust_v = "Estimate unavailable"
                     rk_shift = 0
-                elif not m_avail or cid not in rk_map:
+                elif not m_avail or (
+                    cid not in rk_map and cid[:1] not in rk_map
+                ):
                     rk = 99
                     disp_ord = 99
                     pct_v = 0.0
@@ -4023,12 +4719,14 @@ class MonopolarReviewView(ViewMixinHost):
                     clust_v = rank_badge
                     rk_shift = 0
                 else:
-                    rk = int(rk_map[cid])
+                    lookup_cid = cid if cid in rk_map else cid[:1]
+                    rk = int(rk_map[lookup_cid])
                     disp_ord = rk
-                    pct_v = float(pct_map.get(cid, 0.0))
+                    pct_v = float(pct_map.get(lookup_cid, 0.0))
                     raw_sc_v = (
-                        float(raw_map[cid])
-                        if cid in raw_map and raw_map[cid] is not None
+                        float(raw_map[lookup_cid])
+                        if lookup_cid in raw_map
+                        and raw_map[lookup_cid] is not None
                         else None
                     )
                     badge_lbl = _hemi_lbl(cid)
@@ -4041,7 +4739,9 @@ class MonopolarReviewView(ViewMixinHost):
                     rk_shift = (
                         int(raw_rk_v - rk) if (raw_rk_v > 0 and rk < 99) else 0
                     )
-                    if cid in top_cids and is_tied_method:
+                    if (
+                        cid in top_cids or lookup_cid in top_cids
+                    ) and is_tied_method:
                         tonal_rk = 2
                         score_lbl = f"1st ({tr_text('Tied')})"
                         pill_lbl = _hemi_lbl(cid)
@@ -4099,18 +4799,23 @@ class MonopolarReviewView(ViewMixinHost):
                 }
             return out_c
 
-        fallback_cid = (
-            c_rows[0]["contact"] if c_rows else ("1A" if has_seg_rows else "0")
-        )
-
-        level_prefix = "Level" if has_seg_rows else "Ring"
-        levels_cfg = {
-            str(lvl_idx): {
-                "label": tr_text(f"{level_prefix} {_hemi_lbl(str(lvl_idx))}"),
-                "mm": f"{lvl_idx * d_mm:.1f} mm",
-            }
-            for lvl_idx in (0, 1, 2, 3)
+        levels_by_kind = {
+            "dir": {
+                str(lvl_idx): {
+                    "label": tr_text(f"Level {_hemi_lbl(str(lvl_idx))}"),
+                    "mm": f"{lvl_idx * d_mm:.1f} mm",
+                }
+                for lvl_idx in (0, 1, 2, 3)
+            },
+            "ring": {
+                str(lvl_idx): {
+                    "label": tr_text(f"Ring {_hemi_lbl(str(lvl_idx))}"),
+                    "mm": f"{lvl_idx * d_mm:.1f} mm",
+                }
+                for lvl_idx in (0, 1, 2, 3)
+            },
         }
+        levels_cfg = levels_by_kind["dir" if has_seg_rows else "ring"]
 
         stim_levels_cfg = {}
         for lvl_idx in (0, 1, 2, 3):
@@ -4155,14 +4860,27 @@ class MonopolarReviewView(ViewMixinHost):
                 stim_levels_cfg[lvl_s] = None
 
         all_tpl_cids = (
-            ("3", "2B", "2A", "2C", "1B", "1A", "1C", "0")
-            if has_seg_rows
-            else ("3", "2", "1", "0")
+            "3",
+            "2",
+            "1",
+            "0",
+            "2B",
+            "2A",
+            "2C",
+            "1B",
+            "1A",
+            "1C",
+        )
+        omni_tip = tr_text(
+            "Omnidirectional ring — excluded from 6-segment ranking, used "
+            "for 0–2 / 1–3 home sensing, or switch Contact Scope to "
+            "4 Rings (0–3) to rank."
         )
         passive_labels = {
             c: {
                 "hemi_label": _hemi_lbl(c),
-                "sub_label": (tr_text("Passive Ring") if len(c) == 1 else ""),
+                "sub_label": (tr_text("Omni Ring") if len(c) == 1 else ""),
+                "tooltip": (omni_tip if len(c) == 1 else ""),
                 "metal_grad": f"url(#{dom_id}_metalGrad)",
             }
             for c in all_tpl_cids
@@ -4174,10 +4892,13 @@ class MonopolarReviewView(ViewMixinHost):
             if v_s is not None
         ]
 
-        def _build_algo_scene_cog(algo_k: str) -> tuple:
-            cg = cog_all.get(algo_k) or {}
-            z_lvl_raw = cg.get("z_cog_level", h_data.get("z_cog_level"))
-            z_mm_raw = cg.get("z_cog_mm", h_data.get("z_cog_mm"))
+        def _build_algo_scene_cog(
+            algo_k: str, src_view: dict, is_ring_v: bool
+        ) -> tuple:
+            src_cogs = src_view.get("cog_by_algo") or {}
+            cg = src_cogs.get(algo_k) or cog_all.get(algo_k) or {}
+            z_lvl_raw = cg.get("z_cog_level", src_view.get("z_cog_level"))
+            z_mm_raw = cg.get("z_cog_mm", src_view.get("z_cog_mm"))
             if z_lvl_raw is None or z_mm_raw is None:
                 return (
                     {
@@ -4192,9 +4913,9 @@ class MonopolarReviewView(ViewMixinHost):
             z_lvl = float(np.clip(float(z_lvl_raw), -0.2, 3.2))
             z_mm = float(z_mm_raw)
             y_c = round(366.0 - z_lvl * 78.0, 1)
-            th_raw = cg.get("theta_cog_deg", h_data.get("theta_cog_deg"))
+            th_raw = cg.get("theta_cog_deg", src_view.get("theta_cog_deg"))
             th_c = float(th_raw) if th_raw is not None else float("nan")
-            th_val = bool(np.isfinite(th_c) and has_seg_rows)
+            th_val = bool(np.isfinite(th_c) and not is_ring_v)
             x_c = 230.0
             dy_box = 0.0
             for y_stim in active_stim_ys:
@@ -4220,59 +4941,78 @@ class MonopolarReviewView(ViewMixinHost):
                 },
             )
 
-        if has_seg_rows:
+        if h_data.get("visible_modes"):
+            mode_keys = tuple(h_data["visible_modes"])
+        elif has_seg_rows:
             mode_keys = ("comparison", "behnke", "strelow", "busch")
-        elif lead_type == "directional_1_3_3_1":
-            mode_keys = (
-                "strelow_ring",
-                "muller_ring",
-                "behnke",
-                "strelow",
-                "busch",
-            )
         else:
-            mode_keys = ("strelow_ring", "muller_ring")
+            mode_keys = ("comparison", "strelow_ring", "muller_ring") + (
+                ("behnke_ring_normalized",) if ext_en_flag else ()
+            )
 
+        all_algo_keys = tuple(dict.fromkeys(mode_keys))
         algo_views_dict = {}
-        for ak in mode_keys:
-            cdict = _build_algo_contacts_dict(ak)
-            zc, th = _build_algo_scene_cog(ak)
+        for ak in all_algo_keys:
+            src_v_ak, ak_rows_v = _resolve_algo_scope(ak)
+            cdict = _build_algo_contacts_dict(ak, src_v_ak, ak_rows_v)
+            ak_is_ring = not any(len(c) == 2 for c in cdict)
+            zc, th = _build_algo_scene_cog(ak, src_v_ak, ak_is_ring)
             ord_cids = sorted(
                 cdict.keys(),
                 key=lambda k, cd=cdict: (cd[k].get("display_order", 99), k),
             )
             m_obj_ak = methods.get(ak) or {}
+            src_ag_ak = (src_v_ak.get("agreement") or {}) or agreement
+            ak_fb_cid = ak_rows_v[0]["contact"]
             if ak == "comparison":
-                is_av_ak = bool(
-                    agreement.get("available_method_ids")
-                    or any(
-                        (methods.get(m_i) or {}).get("status") == "available"
-                        for m_i in ("behnke", "strelow", "busch")
+                ak_comp_pool = (
+                    (
+                        (
+                            "strelow_ring",
+                            "muller_ring",
+                            "behnke_ring_normalized",
+                        )
+                        if ext_en_flag
+                        else ("strelow_ring", "muller_ring")
                     )
+                    if ak_is_ring
+                    else ("behnke", "strelow", "busch")
                 )
-                t1_ak = agreement.get("agreed_contact") or (
-                    ord_cids[0] if ord_cids else fallback_cid
+                is_av_ak = bool(
+                    src_ag_ak.get("available_method_ids")
+                    or [
+                        m_i
+                        for m_i in ak_comp_pool
+                        if (methods.get(m_i) or {}).get("status") == "available"
+                    ]
                 )
+                u_top_ak = src_ag_ak.get("agreed_contact")
+                t1_ak = u_top_ak or ord_cids[0]
                 reason_ak = "" if is_av_ak else tr_text("Estimate unavailable")
             else:
                 is_av_ak = m_obj_ak.get("status") == "available"
+                u_top_ak = m_obj_ak.get("unique_top_contact")
                 t1_ak = (
-                    m_obj_ak.get("unique_top_contact")
+                    u_top_ak
                     or (
                         (m_obj_ak.get("top_contacts") or [None])[0]
                         if is_av_ak
                         else None
                     )
-                    or (ord_cids[0] if ord_cids else fallback_cid)
+                    or ord_cids[0]
                 )
                 reason_ak = (
                     "" if is_av_ak else cls._format_mcr_method_reason(m_obj_ak)
                 )
+            sel_insp_cid = t1_ak if t1_ak in cdict else ak_fb_cid
             algo_views_dict[ak] = {
                 "label": method_full_label.get(ak, ak),
                 "available": bool(is_av_ak),
+                "is_ring_view": ak_is_ring,
                 "reason": reason_ak,
-                "top1": t1_ak if t1_ak in cdict else fallback_cid,
+                "unique_top_contact": u_top_ak,
+                "selected_inspection_contact": sel_insp_cid,
+                "top1": sel_insp_cid,
                 "ordered_cids": ord_cids,
                 "contacts": cdict,
                 "zcog": zc,
@@ -4281,13 +5021,14 @@ class MonopolarReviewView(ViewMixinHost):
 
         raw_init = str(
             h_data.get("default_ui_mode")
+            or h_data.get("initial_inspection_mode")
             or h_data.get("method")
-            or ("comparison" if has_seg_rows else "strelow_ring")
+            or "comparison"
         )
         if raw_init in ("euclidean",):
             raw_init = "behnke"
         elif raw_init in ("ensemble", "exploratory_aggregate", "unavailable"):
-            raw_init = "comparison" if has_seg_rows else "strelow_ring"
+            raw_init = "comparison"
         init_algo = (
             raw_init
             if (
@@ -4299,12 +5040,13 @@ class MonopolarReviewView(ViewMixinHost):
 
         init_view = algo_views_dict[init_algo]
         js_contacts = init_view["contacts"]
-        default_cid = init_view["top1"]
+        default_cid = init_view["selected_inspection_contact"]
         zcog_init = init_view["zcog"]
         theta_init = init_view["theta"]
         scene_cfg = {
             "colorblind_safe": cb_safe,
             "levels": levels_cfg,
+            "levels_by_kind": levels_by_kind,
             "stim_levels": stim_levels_cfg,
             "passive_labels": passive_labels,
             "wheel_titles": {
@@ -4328,15 +5070,27 @@ class MonopolarReviewView(ViewMixinHost):
             },
         }
 
-        svg_tpl = cls._load_lead_svg_template(is_directional=has_seg_rows)
-        svg_markup = tr_html_fragment(
-            svg_tpl.replace("tpl_shaftGrad", f"{dom_id}_shaftGrad")
-            .replace("tpl_metalGrad", f"{dom_id}_metalGrad")
-            .replace("tpl_cylSheen", f"{dom_id}_cylSheen")
-            .replace("tpl_vecArrow", f"{dom_id}_vecArrow")
-        )
+        def _prep_svg_tpl(is_dir_tpl: bool) -> str:
+            raw_tpl = cls._load_lead_svg_template(is_directional=is_dir_tpl)
+            return tr_html_fragment(
+                raw_tpl.replace("tpl_shaftGrad", f"{dom_id}_shaftGrad")
+                .replace("tpl_metalGrad", f"{dom_id}_metalGrad")
+                .replace("tpl_cylSheen", f"{dom_id}_cylSheen")
+                .replace("tpl_vecArrow", f"{dom_id}_vecArrow")
+            )
+
+        svg_templates_map = {
+            "ring": _prep_svg_tpl(False),
+            "dir": _prep_svg_tpl(True),
+        }
+        svg_markup = svg_templates_map[
+            "ring" if init_view["is_ring_view"] else "dir"
+        ]
 
         svg_json_str = json.dumps(svg_markup).replace("<", "\\u003c")
+        svg_templates_json_str = json.dumps(svg_templates_map).replace(
+            "<", "\\u003c"
+        )
         contacts_json_str = json.dumps(js_contacts).replace("<", "\\u003c")
         scene_json_str = json.dumps(scene_cfg).replace("<", "\\u003c")
         algo_views_json_str = json.dumps(algo_views_dict).replace(
@@ -4462,151 +5216,169 @@ class MonopolarReviewView(ViewMixinHost):
             + "</div>"
         )
 
-        # Build Compact Method × Contact Matrix for Directional Views
-        matrix_html = ""
+        # Build Scope-Pure 1:1 Method × Contact Matrix (6-Segment or 4-Ring)
         if has_seg_rows:
-            seg_cols = [
+            matrix_cols = [
                 c for c in ("1A", "1B", "1C", "2A", "2B", "2C") if c in row_by_c
             ] or [r["contact"] for r in c_rows]
-            th_cells = "".join(
-                f'<th scope="col">{html.escape(c)}</th>' for c in seg_cols
+            std_matrix_methods: tuple[str, ...] = (
+                "behnke",
+                "strelow",
+                "busch",
             )
-            tr_rows: list[str] = []
-            for mk_row in ("behnke", "strelow", "busch", "muller_ring"):
-                m_row_obj = methods.get(mk_row) or {}
-                m_row_lbl = html.escape(method_full_label.get(mk_row, mk_row))
-                if m_row_obj.get("status") == "available":
-                    rks_r = m_row_obj.get("ranks") or {}
-                    rels_r = m_row_obj.get("relative_scores") or {}
-                    tops_r = set(m_row_obj.get("top_contacts") or ())
-                    tied_r = len(tops_r) > 1
-                    td_cells: list[str] = []
-                    for c_col in seg_cols:
-                        rk_c = rks_r.get(c_col, rks_r.get(c_col[:1]))
-                        rel_c = rels_r.get(c_col, rels_r.get(c_col[:1]))
-                        if rk_c is not None and rel_c is not None:
-                            is_t1 = (
-                                c_col in tops_r
-                                or c_col[:1] in tops_r
-                                or int(rk_c) == 1
-                            )
-                            cls_cell = (
-                                (
-                                    "mcr-matrix-cell mcr-matrix-cell--top1"
-                                    + (
-                                        " mcr-matrix-cell--tied"
-                                        if tied_r and is_t1
-                                        else ""
-                                    )
+            exp_matrix_methods: tuple[str, ...] = ()
+        else:
+            matrix_cols = ["0", "1", "2", "3"]
+            std_matrix_methods = ("strelow_ring", "muller_ring")
+            exp_matrix_methods = (
+                ("behnke_ring_normalized",) if ext_en_flag else ()
+            )
+
+        th_cells = "".join(
+            f'<th scope="col">{html.escape(c)}</th>' for c in matrix_cols
+        )
+        tr_rows: list[str] = []
+
+        def _append_matrix_row(mk_row: str) -> None:
+            m_row_obj = methods.get(mk_row) or {}
+            m_row_lbl = html.escape(method_full_label.get(mk_row, mk_row))
+            if m_row_obj.get("status") == "available":
+                rks_r = m_row_obj.get("ranks") or {}
+                rels_r = m_row_obj.get("relative_scores") or {}
+                tops_r = set(m_row_obj.get("top_contacts") or ())
+                tied_r = len(tops_r) > 1
+                td_cells: list[str] = []
+                for c_col in matrix_cols:
+                    rk_c = rks_r.get(c_col)
+                    rel_c = rels_r.get(c_col)
+                    if rk_c is not None and rel_c is not None:
+                        is_t1 = c_col in tops_r or int(rk_c) == 1
+                        cls_cell = (
+                            (
+                                "mcr-matrix-cell mcr-matrix-cell--top1"
+                                + (
+                                    " mcr-matrix-cell--tied"
+                                    if tied_r and is_t1
+                                    else ""
                                 )
-                                if is_t1
-                                else (
-                                    "mcr-matrix-cell mcr-matrix-cell--top2"
-                                    if int(rk_c) == 2
-                                    else "mcr-matrix-cell"
-                                )
                             )
-                            tied_esc = html.escape(tr_text("Tied"))
-                            rk_html = (
-                                f"{_ord_html(1)} ({tied_esc})"
-                                if (tied_r and is_t1)
-                                else _ord_html(int(rk_c))
+                            if is_t1
+                            else (
+                                "mcr-matrix-cell mcr-matrix-cell--top2"
+                                if int(rk_c) == 2
+                                else "mcr-matrix-cell"
                             )
-                            sc_fmt = f"({float(rel_c):.0f})"
-                            td_cells.append(
-                                f'<td class="{cls_cell}">'
-                                '<button type="button" class="mcr-matrix-btn" '
-                                f'data-matrix-method="{mk_row}" '
-                                f'data-matrix-contact="{c_col}">'
-                                f'<span class="mcr-matrix-rk">{rk_html}</span> '
-                                f'<span class="mcr-matrix-sc">{sc_fmt}</span>'
-                                "</button></td>"
-                            )
-                        else:
-                            td_cells.append(
-                                '<td class="mcr-matrix-cell">—</td>'
-                            )
-                    if tied_r:
-                        stat_html = html.escape(
-                            f"{tr_text('Tied highest scores')}: "
-                            f"{', '.join(sorted(tops_r))}"
                         )
-                    elif m_row_obj.get("unique_top_contact"):
-                        u_top_esc = html.escape(
-                            str(m_row_obj["unique_top_contact"])
+                        tied_esc = html.escape(tr_text("Tied"))
+                        rk_html = (
+                            f"{_ord_html(1)} ({tied_esc})"
+                            if (tied_r and is_t1)
+                            else _ord_html(int(rk_c))
                         )
-                        stat_html = f"{_ord_html(1)}: {u_top_esc}"
+                        sc_fmt = f"({float(rel_c):.0f})"
+                        td_cells.append(
+                            f'<td class="{cls_cell}">'
+                            '<button type="button" class="mcr-matrix-btn" '
+                            f'data-matrix-method="{mk_row}" '
+                            f'data-matrix-contact="{c_col}">'
+                            f'<span class="mcr-matrix-rk">{rk_html}</span> '
+                            f'<span class="mcr-matrix-sc">{sc_fmt}</span>'
+                            "</button></td>"
+                        )
                     else:
-                        stat_html = "—"
-                    tr_rows.append(
-                        f'<tr data-method-row="{mk_row}">'
-                        '<th scope="row" class="mcr-matrix-mhdr">'
-                        f"{m_row_lbl}</th>"
-                        + "".join(td_cells)
-                        + f'<td class="mcr-matrix-stat">{stat_html}</td>'
-                        "</tr>"
+                        td_cells.append('<td class="mcr-matrix-cell">—</td>')
+                if tied_r:
+                    stat_html = html.escape(
+                        f"{tr_text('Tied highest scores')}: "
+                        f"{', '.join(sorted(tops_r))}"
                     )
+                elif m_row_obj.get("unique_top_contact"):
+                    u_top_esc = html.escape(
+                        str(m_row_obj["unique_top_contact"])
+                    )
+                    stat_html = f"{_ord_html(1)}: {u_top_esc}"
                 else:
-                    unav_reason = html.escape(
-                        cls._format_mcr_method_reason(m_row_obj)
-                    )
-                    unav_lbl = html.escape(tr_text("Unavailable"))
-                    tr_rows.append(
-                        f'<tr data-method-row="{mk_row}" '
-                        'class="mcr-matrix-row--unavail">'
-                        '<th scope="row" class="mcr-matrix-mhdr">'
-                        f"{m_row_lbl}</th>"
-                        f'<td colspan="{len(seg_cols)}" '
-                        'class="mcr-matrix-unavail">'
-                        f"{unav_reason}</td>"
-                        f'<td class="mcr-matrix-stat">{unav_lbl}</td>'
-                        "</tr>"
-                    )
-            ag_pres = html.escape(
+                    stat_html = "—"
+                tr_rows.append(
+                    f'<tr data-method-row="{mk_row}">'
+                    '<th scope="row" class="mcr-matrix-mhdr">'
+                    f"{m_row_lbl}</th>"
+                    + "".join(td_cells)
+                    + f'<td class="mcr-matrix-stat">{stat_html}</td>'
+                    "</tr>"
+                )
+            else:
+                unav_reason = html.escape(
+                    cls._format_mcr_method_reason(m_row_obj)
+                )
+                unav_lbl = html.escape(tr_text("Unavailable"))
+                tr_rows.append(
+                    f'<tr data-method-row="{mk_row}" '
+                    'class="mcr-matrix-row--unavail">'
+                    '<th scope="row" class="mcr-matrix-mhdr">'
+                    f"{m_row_lbl}</th>"
+                    f'<td colspan="{len(matrix_cols)}" '
+                    'class="mcr-matrix-unavail">'
+                    f"{unav_reason}</td>"
+                    f'<td class="mcr-matrix-stat">{unav_lbl}</td>'
+                    "</tr>"
+                )
+
+        for mk_std in std_matrix_methods:
+            _append_matrix_row(mk_std)
+        if exp_matrix_methods:
+            exp_div_lbl = html.escape(
                 tr_text(
-                    str(
-                        agreement.get(
-                            "presentation_label", "No contact consensus"
-                        )
-                    )
+                    "Experimental Extension (included while Experimental "
+                    "extensions are enabled)"
                 )
             )
-            lvl_ag_lbl = (agreement.get("level_agreement") or {}).get(
-                "label"
-            ) or ""
-            dir_ag_lbl = (agreement.get("direction_agreement") or {}).get(
-                "label"
-            ) or ""
-            sec_ag_parts = [
-                tr_text(str(x)) for x in (lvl_ag_lbl, dir_ag_lbl) if x
-            ]
-            sec_joined = html.escape(" · ".join(sec_ag_parts))
-            sec_ag_html = (
-                f' <span class="mcr-matrix-sub">({sec_joined})</span>'
-                if sec_ag_parts
-                else ""
+            tr_rows.append(
+                '<tr class="mcr-matrix-row--exp-divider">'
+                f'<td colspan="{len(matrix_cols) + 2}" '
+                'class="mcr-matrix-exp-hdr">'
+                f"{exp_div_lbl}</td></tr>"
             )
-            ag_hdr_lbl = html.escape(tr_text("Method agreement"))
-            rel_unit_lbl = html.escape(
-                tr_text("Relative score (method maximum = 100)")
+            for mk_exp in exp_matrix_methods:
+                _append_matrix_row(mk_exp)
+
+        ag_pres = html.escape(
+            tr_text(
+                str(agreement.get("presentation_label", "No contact consensus"))
             )
-            m_th_lbl = html.escape(tr_text("Method"))
-            ldr_th_lbl = html.escape(tr_text("Leader / Status"))
-            ui_frags = load_html_fragments("templates/ui_components.html")
-            matrix_html = (
-                render_html_template(
-                    ui_frags["mcr_method_matrix"],
-                    ag_hdr_lbl=ag_hdr_lbl,
-                    ag_pres=ag_pres,
-                    sec_ag_html=sec_ag_html,
-                    rel_unit_lbl=rel_unit_lbl,
-                    m_th_lbl=m_th_lbl,
-                    th_cells=th_cells,
-                    ldr_th_lbl=ldr_th_lbl,
-                    tr_rows_html="".join(tr_rows),
-                )
-                + "\n"
+        )
+        lvl_ag_lbl = (agreement.get("level_agreement") or {}).get("label") or ""
+        dir_ag_lbl = (agreement.get("direction_agreement") or {}).get(
+            "label"
+        ) or ""
+        sec_ag_parts = [tr_text(str(x)) for x in (lvl_ag_lbl, dir_ag_lbl) if x]
+        sec_joined = html.escape(" · ".join(sec_ag_parts))
+        sec_ag_html = (
+            f' <span class="mcr-matrix-sub">({sec_joined})</span>'
+            if sec_ag_parts
+            else ""
+        )
+        ag_hdr_lbl = html.escape(tr_text("Method agreement"))
+        rel_unit_lbl = html.escape(
+            tr_text("Relative score (method maximum = 100)")
+        )
+        m_th_lbl = html.escape(tr_text("Method"))
+        ldr_th_lbl = html.escape(tr_text("Leader / Status"))
+        ui_frags = load_html_fragments("templates/ui_components.html")
+        matrix_html = (
+            render_html_template(
+                ui_frags["mcr_method_matrix"],
+                ag_hdr_lbl=ag_hdr_lbl,
+                ag_pres=ag_pres,
+                sec_ag_html=sec_ag_html,
+                rel_unit_lbl=rel_unit_lbl,
+                m_th_lbl=m_th_lbl,
+                th_cells=th_cells,
+                ldr_th_lbl=ldr_th_lbl,
+                tr_rows_html="".join(tr_rows),
             )
+            + "\n"
+        )
 
         script_body = (
             load_asset_text("js/mcr_workbench.js")
@@ -4617,6 +5389,7 @@ class MonopolarReviewView(ViewMixinHost):
             .replace("{{ALGO_VIEWS_JSON}}", algo_views_json_str)
             .replace("{{CONTACTS_JSON}}", contacts_json_str)
             .replace("{{SCENE_JSON}}", scene_json_str)
+            .replace("{{SVG_TEMPLATES_JSON}}", svg_templates_json_str)
             .replace("{{SVG_JSON}}", svg_json_str)
         )
         assert "<" not in script_body, (

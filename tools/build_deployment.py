@@ -66,9 +66,12 @@ LEGACY_ROOT_FILES = [
 ROOT_COMPANION_FILES = [
     "entrypoint.py",
     "pyproject.toml",
+    "processor.py",
+    "model.py",
 ]
 
 COMPANION_PACKAGES = [
+    "commonsense_dbs",
     "core",
     "dsp",
     "views",

@@ -1,37 +1,38 @@
-# Klinische Berichte, Snapshots & Barrierefreiheit
+# Zusammenfassende Berichte, Sitzungs-Snapshots & Barrierefreiheit
 
-Am Ende einer ambulanten Programmiersitzung oder einer interdisziplinären THS-Fallkonferenz können Sie unten im Arbeitsbereich unter **`Bericht & Klinischen Snapshot exportieren`** Ihre Analyse als wiederladbaren `.json`-Snapshot, als eigenständigen interaktiven `.html`-Bericht oder als optionale Text-Zusammenfassung der Parameter archivieren.
-
----
-
-## 1. Wiederladbare `.json`-Klinik-Snapshots (Primäres Zustandsarchiv)
-
-Tragen Sie optional eine kurze einzeilige Anmerkung unter **`Klinische Beurteilung & Verlaufsnotizen (im Snapshot & HTML-Bericht eingebettet)`** ein und klicken Sie anschließend auf **`Snapshot exportieren (.json — in App wiederladbar)`**, um eine kompakte, exakt reproduzierbare Sitzungsdatei zu speichern:
-
-- **Komprimierter Signal-Footprint:** Speichert gezielt nur die aktiven/ausgewählten Aufnahmen als kompakte `float64`-Signalpuffer (`core/report_exporter.py`) zusammen mit dem exakten UI-Zustand (`snapshot_ui_state`, markierte AgGrid-Zeilen, `PATS`-/ `PARRM`-Artefaktbereinigungsparameter, angepasste `aDBS`-Schwellen sowie optionale klinische Verlaufsnotiz).
-- **Sekundenschnelle Wiederherstellung:** Ziehen Sie einen gespeicherten `.json`-Snapshot zu einem späteren Zeitpunkt wieder auf das Upload-Feld von CommonSense, um exakt dieselbe visuelle Arbeitsumgebung wiederherzustellen – ideal für longitudinale Verlaufskontrollen, interdisziplinäre THS-Boards oder Lehrsammlungen.
+Am Ende einer ambulanten Programmiersitzung oder einer interdisziplinären THS-Fallkonferenz können Sie unten im Arbeitsbereich unter **`Zusammenfassenden Bericht & Sitzungs-Snapshot exportieren`** Ihre Analyse als wiederladbaren `.json`-Sitzungs-Snapshot, als eigenständigen interaktiven `.html`-Zusammenfassungsbericht oder als optionale Text-Zusammenfassung der Parameter archivieren.
 
 ---
 
-## 2. Eigenständiger interaktiver `.html`-Befundbericht
+## 1. Wiederladbare `.json`-Sitzungs-Snapshots (Primäres Zustandsarchiv)
 
-Ein Klick auf **`Schreibgeschützten Klinikbericht exportieren (.html)`** erzeugt eine **einzige, vollständig in sich geschlossene `.html`-Datei** mit folgendem Inhalt:
+Tragen Sie optional mehrzeilige Sitzungs- und Verlaufsnotizen unter **`Optionale Sitzungs- & Verlaufsnotizen (im Sitzungs-Snapshot & Zusammenfassungsbericht eingebettet)`** ein und klicken Sie anschließend auf **`Sitzungs-Snapshot exportieren (.json — in App wiederladbar)`**, um eine kompakte, exakt reproduzierbare Sitzungsdatei zu speichern:
+
+- **Komprimierter Signal-Footprint:** Speichert gezielt nur die aktiven/ausgewählten Aufnahmen als kompakte `float64`-Signalpuffer (`core/report_exporter.py`) zusammen mit dem exakten UI-Zustand (`snapshot_ui_state`, markierte AgGrid-Zeilen, `PATS`-/ `PARRM`-Artefaktbereinigungsparameter, angepasste `aDBS`-Schwellen sowie optionale Verlaufsnotiz).
+- **Sekundenschnelle Wiederherstellung:** Ziehen Sie einen gespeicherten `.json`-Sitzungs-Snapshot zu einem späteren Zeitpunkt wieder auf das Upload-Feld von CommonSense, um exakt dieselbe visuelle Arbeitsumgebung wiederherzustellen – ideal für longitudinale Verlaufskontrollen, interdisziplinäre THS-Boards oder Lehrsammlungen.
+
+---
+
+## 2. Eigenständiger interaktiver `.html`-Zusammenfassungsbericht
+
+Ein Klick auf **`Schreibgeschützten Zusammenfassungsbericht exportieren (.html)`** erzeugt eine **einzige, vollständig in sich geschlossene `.html`-Datei** mit folgendem Inhalt:
 
 - Maskierte Patienten-/Sitzungs-Metadatenkarten, Elektrodengeometrie und aktive Therapieübersicht
 - Sämtliche während der Sitzung gerenderten interaktiven **Plotly**-Grafiken (inklusive Zoom, Hover-Tooltips, Legendenfilterung und aktivem **`Farbsicherer Modus`**)
-- Schreibgeschützte Konfigurations-Badges, welche die verwendeten Filtergrenzen, `FOOOF`-Einstellungen, `PATS`-/ `PARRM`-Schalter und `aDBS`-Perzentilgrenzen für jede Abbildung nachvollziehbar dokumentieren
+- Schreibgeschützte Konfigurations-Badges, welche die verwendeten Filtergrenzen, `FOOOF`-Einstellungen, `PATS`-/ `PARRM`-Schalter sowie Hardware-`aDBS`- / Referenzschwellen für jede Abbildung nachvollziehbar dokumentieren
 
 Kolleginnen und Kollegen können die `.html`-Datei in jedem gängigen Desktop-Browser vollständig offline öffnen – ohne CommonSense- oder Python-Installation.
 
 ---
 
-## 3. Optionale Parameter-Zusammenfassung zum Kopieren (`EN` / `DE` / `中文`)
+## 3. Modalitätsübergreifende Datenzusammenfassung (`EN` / `DE` / `中文`)
 
-Wenn Sie CommonSense auf einem Klinikarbeitsplatz nutzen und exakte Hardware- und Stimulationswerte ohne manuelles Abtippen vom Medtronic Arztprogrammiergerät in Ihre Dokumentation übernehmen möchten:
+Wenn Sie CommonSense auf einem Klinikarbeitsplatz nutzen und exakte Hardware-, Stimulations-, Langzeit- und ON-State-Titrationswerte ohne manuelles Abtippen vom Medtronic Arztprogrammiergerät in Ihre Dokumentation übernehmen möchten:
 
-1. Klappen Sie unterhalb der beiden Haupt-Exportbuttons den Bereich **`Parameter-Zusammenfassung kopieren (EN / DE / 中文)`** auf.
-2. Wählen Sie **Englisch (`EN`)**, **Deutsch (`DE` *Deutsche Zusammenfassung*)** oder **Vereinfachtes Chinesisch (`ZH` *简体中文程控病历摘要*)** (automatisch passend zur aktiven Oberflächensprache vorausgewählt).
-3. Klicken Sie oben rechts im Textfeld auf das **Kopiersymbol**, um aktive Stimulationsparameter (`Kontakte`, `mA`, `µs`, `Hz`, `Δ mA`), monopolare Impedanzbereiche (`Ω`), `MCR`-Kontaktrankings sowie `aDBS`-Sensing-`FOI` und Zonen-Aufenthaltsdauern zu kopieren.
+1. Klappen Sie unterhalb der beiden Haupt-Exportbuttons den Bereich **`Datenzusammenfassung (EN / DE / 中文)`** auf.
+2. Wählen Sie **Englisch (`EN`)**, **Deutsch (`DE` *Deutsche Zusammenfassung*)** oder **Vereinfachtes Chinesisch (`ZH` *中文病历参数摘要*)** (automatisch passend zur aktiven Oberflächensprache vorausgewählt).
+3. Standardmäßig bleibt die **Datenzusammenfassung** mit automatischem Zeilenumbruch über alle Modalitäten live synchronisiert (auch beim Stapeln, Umordnen oder Schließen einzelner Panels). Klicken Sie oben rechts auf das **Kopiersymbol**, um Stimulationsparameter (`Kontakte`, `mA`, `µs`, `Hz`, `Δ mA`), Impedanzen (`Ω`), chronische `LFP`-Zonen (Tag/Nacht + Schlafplan + Ereignisse), `ON-State BrainSense Streaming`-Therapiefenster/Nebenwirkungen, `MCR`-Rankings sowie klinische Notizen zu übernehmen.
+4. Über **`An Datenzusammenfassung anhängen`** (LFP-Timeline) übernehmen Sie klinische Kontextnotizen in den unteren Notizbereich, über **`Datenzusammenfassung aktualisieren`** (ON-State BrainSense Streaming) synchronisieren Sie Therapiefenster und Nebenwirkungen in den eigenen ON-State-Streaming-Abschnitt, oder Sie schalten **`Entwurf bearbeiten`** ein, um den umbrochenen Text vor dem Kopieren oder `.html`-Export anzupassen (inkl. **`Auf Live-Abgleich zurücksetzen`**).
 
 *(Für detaillierte kontaktweise Impedanzverläufe von Visite zu Visite und `ΔΩ`-Tabellen nutzen Sie direkt **`Impedanzen -> Mehrvisiten-Impedanzverlauf`** im Hauptarbeitsbereich.)*
 

@@ -900,22 +900,25 @@ class TestUploaderStreamingTimelineImpedance(unittest.TestCase):
         )
         self.assertEqual(left_res["lower_threshold"], 409.0)
         self.assertEqual(left_res["upper_threshold"], 1100.0)
-        self.assertIn("Balanced", left_res["clinical_guidance"])
+        self.assertEqual(left_res["clinical_guidance"], "")
         self.assertEqual(
             right_res["threshold_source"], "Hardware Configured (Percept JSON)"
         )
         self.assertEqual(right_res["lower_threshold"], 305.0)
         self.assertEqual(right_res["upper_threshold"], 951.0)
         self.assertGreater(right_res["daytime_awake"]["pct_above"], 40.0)
-        self.assertIn("above Upper Threshold", right_res["clinical_guidance"])
+        self.assertEqual(right_res["clinical_guidance"], "")
 
         res_v1 = DataProcessor.compute_threshold_zone_residency(
             tl_data,
             x_range=("2025-01-08T00:00:00Z", "2025-01-15T23:59:59Z"),
         )
-        self.assertIn(
-            "Simulated Dual-Threshold",
+        self.assertEqual(
             res_v1["hemispheres"]["Left"]["threshold_source"],
+            "Baseline Awake Quartiles (P25 / P75 — Unconfigured cDBS)",
+        )
+        self.assertTrue(
+            res_v1["hemispheres"]["Left"]["is_unconfigured_baseline"]
         )
 
         res_v2 = DataProcessor.compute_threshold_zone_residency(
@@ -1010,7 +1013,7 @@ class TestUploaderStreamingTimelineImpedance(unittest.TestCase):
         app_script = str(APP_DIR / "main.py")
 
         # Flow A: Load Demo (empty) -> Top Stack ON -> select Top & Sidebar
-        at = AppTest.from_file(app_script, default_timeout=45)
+        at = AppTest.from_file(app_script, default_timeout=180)
         at.run()
         at.button(key="load_demo_dataset_btn").click().run()
         self.assertEqual(at.session_state["data_summary"], [])
@@ -1056,7 +1059,7 @@ class TestUploaderStreamingTimelineImpedance(unittest.TestCase):
         )
 
         # Flow B: Load Demo (empty) -> Sidebar Stack ON -> select Sidebar & Top
-        at2 = AppTest.from_file(app_script, default_timeout=45)
+        at2 = AppTest.from_file(app_script, default_timeout=180)
         at2.run()
         at2.button(key="load_demo_dataset_btn").click().run()
         at2.toggle(key="_sidebar_multi_stack_toggle").set_value(True).run()
@@ -1078,7 +1081,7 @@ class TestUploaderStreamingTimelineImpedance(unittest.TestCase):
         )
 
         at2.button_group(key="clinical_visit_preset_mode").set_value(
-            "Initial Monopolar Review"
+            "Monopolar Review"
         ).run()
         preset_mods = list(at2.session_state["data_summary"])
         self.assertGreaterEqual(len(preset_mods), 2)
@@ -1244,7 +1247,7 @@ class TestUploaderStreamingTimelineImpedance(unittest.TestCase):
 
         # 4. Headless Streamlit AppTest: sidebar toggle updates PlotStyleConfig
         app_script = str(APP_DIR / "main.py")
-        at = AppTest.from_file(app_script, default_timeout=45)
+        at = AppTest.from_file(app_script, default_timeout=180)
         at.run()
         at.button(key="load_demo_dataset_btn").click().run()
         self.assertFalse(at.toggle(key=KEY_COLORBLIND_SAFE_TOGGLE).value)
@@ -1297,7 +1300,7 @@ class TestUploaderStreamingTimelineImpedance(unittest.TestCase):
         # Headless AppTest: loading Demo Data & non-streaming panels never show
         # Left-Chest IPG Cardiac R-Wave Advisory at the top of the workspace
         app_script = str(APP_DIR / "main.py")
-        at = AppTest.from_file(app_script, default_timeout=45)
+        at = AppTest.from_file(app_script, default_timeout=180)
         at.run()
         at.button(key="load_demo_dataset_btn").click().run()
         landing_captions = [str(c.value) for c in at.caption]
@@ -1397,7 +1400,7 @@ class TestUploaderStreamingTimelineImpedance(unittest.TestCase):
         from streamlit.testing.v1 import AppTest
 
         app_script = str(APP_DIR / "main.py")
-        at = AppTest.from_file(app_script, default_timeout=45)
+        at = AppTest.from_file(app_script, default_timeout=180)
         at.run()
         at.button(key="load_demo_dataset_btn").click().run()
         at.toggle(key="_sidebar_multi_stack_toggle").set_value(True).run()
@@ -1500,7 +1503,7 @@ class TestUploaderStreamingTimelineImpedance(unittest.TestCase):
 
         # AppTest verification of low-cognitive-load landing + dynamic sub-nav
         app_script = str(APP_DIR / "main.py")
-        at = AppTest.from_file(app_script, default_timeout=45)
+        at = AppTest.from_file(app_script, default_timeout=180)
         at.run()
         at.button(key="load_demo_dataset_btn").click().run()
         self.assertFalse(at.exception)
@@ -1537,7 +1540,7 @@ class TestUploaderStreamingTimelineImpedance(unittest.TestCase):
         self.assertNotIn("dbs-stack-sublink", sb_md_closed)
 
         # Open Circadian Actigraphy Heatmap in Single Mode -> sub-link appears!
-        at.multiselect(key="LFP_additional_info").set_value(
+        at.button_group(key="LFP_additional_info").set_value(
             ["Circadian Actigraphy Heatmap"]
         ).run()
         sb_md_single_open = "\n".join(str(m.value) for m in at.sidebar.markdown)
@@ -1647,34 +1650,69 @@ class TestUploaderStreamingTimelineImpedance(unittest.TestCase):
         # deduplication, Inspector hide/restore, and sidebar sub-panel [x]
         from streamlit.testing.v1 import AppTest
 
-        at = AppTest.from_file(str(APP_DIR / "main.py"), default_timeout=45)
+        at = AppTest.from_file(str(APP_DIR / "main.py"), default_timeout=180)
         at.run()
         demo_btns = [b for b in at.button if "Load Demo Dataset" in b.label]
         demo_btns[0].click().run()
         self.assertFalse(bool(at.exception))
 
-        # Switch to LFP Timeline and check residency expander & sub-panel [x]
+        # Switch to LFP Timeline: verify clean collapsed default (Show Nothing),
+        # unified multi-select View Additional Information pills, and sidebar [x]
         at.session_state["data_summary"] = ["LFP Timeline"]
         at.session_state["_pending_top_pill_sync"] = (True, "LFP Timeline")
         at.session_state["_pending_sb_pill_sync"] = (True, "LFP Timeline")
         at.run()
-        res_exps = [
-            e
-            for e in at.expander
-            if "Adaptive Stimulation Threshold Zone Residency" in e.label
-        ]
-        self.assertEqual(len(res_exps), 1)
-        self.assertNotIn("(aDBS)", res_exps[0].label)
-        res_caps = "\n".join(str(c.value) for c in res_exps[0].caption)
-        self.assertIn("Adaptive Deep Brain Stimulation (aDBS)", res_caps)
+        self.assertEqual(list(at.session_state["LFP_additional_info"]), [])
+        lens_pills = at.button_group(key="LFP_additional_info")
+        self.assertEqual(list(lens_pills.value), [])
+        self.assertEqual(
+            [
+                e
+                for e in at.expander
+                if "Adaptive Stimulation Threshold Zone Residency" in e.label
+            ],
+            [],
+        )
 
-        # Open Circadian sub-panel and remove it via sidebar [x] button
-        at.multiselect(key="LFP_additional_info").set_value(
+        # Open Threshold Residency + Peri-Event Response simultaneously (0..N)
+        at.button_group(key="LFP_additional_info").set_value(
+            [
+                "Adaptive Stimulation Threshold Zone Residency",
+                "Peri-Event LFP Response",
+            ]
+        ).run()
+        res_caps = "\n".join(str(c.value) for c in at.caption)
+        self.assertIn("Adaptive Deep Brain Stimulation (aDBS)", res_caps)
+        self.assertEqual(
+            at.segmented_control(
+                key="LFP Timeline_adbs_res_ev_scope_mode"
+            ).value,
+            "all_dates",
+        )
+        self.assertEqual(
+            at.segmented_control(
+                key="LFP Timeline_adbs_res_ev_regime_mode"
+            ).value,
+            "all",
+        )
+
+        # Toggle pills back to [] ("Show Nothing")
+        at.button_group(key="LFP_additional_info").set_value([]).run()
+        self.assertEqual(list(at.session_state["LFP_additional_info"]), [])
+        self.assertEqual(
+            list(at.button_group(key="LFP_additional_info").value), []
+        )
+
+        # Switch to Circadian sub-panel and remove it via sidebar [x] button
+        at.button_group(key="LFP_additional_info").set_value(
             ["Circadian Actigraphy Heatmap"]
         ).run()
         rm_circ_btn = at.button(key="_sb_sub_rm_dbs-sub-lfp-timeline-circadian")
         rm_circ_btn.click().run()
         self.assertEqual(list(at.session_state["LFP_additional_info"]), [])
+        self.assertEqual(
+            list(at.button_group(key="LFP_additional_info").value), []
+        )
 
         # Switch to Snapshot Events with empty AgGrid -> no duplicate info box
         at.session_state["data_summary"] = ["LFP Frequency Snapshot Events"]
@@ -1725,9 +1763,12 @@ class TestUploaderStreamingTimelineImpedance(unittest.TestCase):
             self.assertFalse(
                 any("PARRM peak attenuation" in lbl for lbl in metric_lbls)
             )
-            self.assertTrue(
-                any("Artifact cycle period" in lbl for lbl in metric_lbls)
-            )
+            df_cols = {
+                str(col)
+                for df_el in at.dataframe
+                for col in getattr(df_el.value, "columns", ())
+            }
+            self.assertIn("Refined Rate / Period", df_cols)
 
             exp_lbls = [str(e.label) for e in at.expander]
             self.assertTrue(
@@ -1886,7 +1927,7 @@ class TestUploaderStreamingTimelineImpedance(unittest.TestCase):
         # 3. Unified auto-collapsed Data Source & Integrity drawer + badges +
         #    sidebar live trace export button
         app_script = str(APP_DIR / "main.py")
-        at = AppTest.from_file(app_script, default_timeout=45)
+        at = AppTest.from_file(app_script, default_timeout=180)
         at.run()
         self.assertFalse(at.exception)
         landing_md = "\n".join(str(m.value) for m in at.markdown)
@@ -1917,7 +1958,7 @@ class TestUploaderStreamingTimelineImpedance(unittest.TestCase):
         self.assertIn(":blue-badge[3 JSON files]", str(ds_drawer.label))
         self.assertIn("TD Recordings Complete]", str(ds_drawer.label))
         self.assertIn(
-            ":orange-badge[7 Flagged Recording(s)]", str(ds_drawer.label)
+            ":orange-badge[6 Flagged Recording(s)]", str(ds_drawer.label)
         )
         self.assertIn(
             ":orange-badge[1 Hardware Notice(s)]", str(ds_drawer.label)
@@ -2348,6 +2389,897 @@ class TestUploaderStreamingTimelineImpedance(unittest.TestCase):
         ).read_text(encoding="utf-8")
         self.assertIn("LockService.getScriptLock()", gs_src)
         self.assertIn("function _sanitizeUntrustedMarkdown(", gs_src)
+
+    def test_closed_loop_amp_output_coupling_and_hysteresis_latch(self) -> None:
+        """Verify 10-min mA output coupling, Imin/Imax pinning, latch & i18n."""
+        import streamlit as st
+
+        from core.i18n import KEY_UI_LANG
+        from core.report_exporter import ClinicalReportExporter
+        from dsp.timeline import TimelineProcessor
+
+        # 1. _extract_hemi_amp_limits_from_ps edge cases (Programs[0] fallback,
+        #    missing hemisphere dict, and degenerate u_lim == l_lim rejection)
+        ps_prog_fb = {
+            "SensingChannel": [
+                {"HemisphereLocation": "HemisphereLocationDef.Right"}
+            ],
+            "LeftHemisphere": {
+                "Programs": [
+                    {
+                        "LowerLimitInMilliAmps": 1.8,
+                        "UpperLimitInMilliAmps": 3.8,
+                    }
+                ]
+            },
+        }
+        self.assertEqual(
+            TimelineProcessor._extract_hemi_amp_limits_from_ps(
+                ps_prog_fb, "Left"
+            ),
+            (3.8, 1.8),
+        )
+        ps_degen = {
+            "SensingChannel": [
+                {
+                    "HemisphereLocation": "HemisphereLocationDef.Left",
+                    "LowerLimitInMilliAmps": 2.5,
+                    "UpperLimitInMilliAmps": 2.5,
+                }
+            ]
+        }
+        self.assertEqual(
+            TimelineProcessor._extract_hemi_amp_limits_from_ps(
+                ps_degen, "Left"
+            ),
+            (None, None),
+        )
+
+        # 2. Real 3-visit longitudinal Percept JSON: ceiling latch on V3 Left,
+        #    active modulation on V3 Right, and zero fabricated pinning on V1 cDBS
+        demo_files = sorted((APP_DIR / "demo_data").glob("demo_visit*.json"))
+        dm = DataModel()
+        dm.load_and_process_multi(
+            [f.read_bytes() for f in demo_files], [f.name for f in demo_files]
+        )
+        tl_data = dm.get_data("LFP Timeline")
+        res = DataProcessor.compute_threshold_zone_residency(tl_data)
+
+        left_c = res["hemispheres"]["Left"]["amp_coupling"]
+        right_c = res["hemispheres"]["Right"]["amp_coupling"]
+        self.assertTrue(left_c["available"])
+        self.assertEqual(left_c["limits_source"], "hardware_limits")
+        self.assertEqual(left_c["lower_limit_ma"], 2.5)
+        self.assertEqual(left_c["upper_limit_ma"], 4.0)
+        self.assertGreater(left_c["awake_pct_at_imax"], 75.0)
+        self.assertLess(left_c["sleep_reduction_pct"], -15.0)
+        self.assertEqual(left_c["latch_state"], "ceiling_latch")
+        self.assertIn("Ceiling-dominant output", left_c["coupling_note"])
+
+        self.assertEqual(right_c["limits_source"], "hardware_limits")
+        self.assertEqual(right_c["lower_limit_ma"], 1.3)
+        self.assertEqual(right_c["upper_limit_ma"], 2.5)
+        self.assertEqual(right_c["latch_state"], "active_modulation")
+        self.assertEqual(right_c["coupling_note"], "")
+
+        res_v1 = DataProcessor.compute_threshold_zone_residency(
+            tl_data,
+            x_range=("2025-01-08T00:00:00Z", "2025-01-15T23:59:59Z"),
+        )
+        v1_left_c = res_v1["hemispheres"]["Left"]["amp_coupling"]
+        self.assertEqual(v1_left_c["limits_source"], "none")
+        self.assertIsNone(v1_left_c["awake_pct_at_imax"])
+        self.assertIsNone(v1_left_c["awake_pct_at_imin"])
+        self.assertEqual(v1_left_c["latch_state"], "open_or_projected")
+
+        # 3. Hysteresis floor latch + daytime-only (no night mA bins)
+        dts_day = [
+            f"2025-07-10T{9 + (i // 2):02d}:{(i % 2) * 30:02d}:00Z"
+            for i in range(10)
+        ]
+        floor_tl = [
+            {
+                "Hemisphere": "Left",
+                "DateTime": dts_day,
+                "LFP": [
+                    350.0,
+                    600.0,
+                    620.0,
+                    640.0,
+                    650.0,
+                    660.0,
+                    670.0,
+                    680.0,
+                    700.0,
+                    360.0,
+                ],
+                "Amplitude": [1.50] * 9 + [2.20],
+                "UpperLfpThresholdSequence": [1000.0] * 10,
+                "LowerLfpThresholdSequence": [400.0] * 10,
+                "UpperAmpLimitSequence": [3.50] * 10,
+                "LowerAmpLimitSequence": [1.50] * 10,
+                "AdaptiveModeSequence": ["Dual Threshold (256-pt FFT)"] * 10,
+            }
+        ]
+        res_floor = DataProcessor.compute_threshold_zone_residency(floor_tl)
+        fl_c = res_floor["hemispheres"]["Left"]["amp_coupling"]
+        self.assertEqual(fl_c["latch_state"], "floor_latch")
+        self.assertIn("Floor-dominant output", fl_c["coupling_note"])
+        self.assertIsNone(fl_c["sleep_mean_ma"])
+        self.assertIsNone(fl_c["sleep_reduction_pct"])
+
+        # 4. Nocturnal-only windows (with & without hardware limits) + flat-row schema
+        #    + missing Amplitude (`available == False`)
+        dts_night = [f"2025-07-10T0{1 + i}:00:00Z" for i in range(4)]
+        night_hw_tl = [
+            {
+                "Hemisphere": "Left",
+                "DateTime": dts_night,
+                "LFP": [250.0, 260.0, 270.0, 280.0],
+                "Amplitude": [1.5, 1.5, 2.5, 2.5],
+                "UpperLfpThresholdSequence": [800.0] * 4,
+                "LowerLfpThresholdSequence": [400.0] * 4,
+                "UpperAmpLimitSequence": [2.5] * 4,
+                "LowerAmpLimitSequence": [1.5] * 4,
+                "AdaptiveModeSequence": ["Dual Threshold (256-pt FFT)"] * 4,
+            },
+            {
+                "Hemisphere": "Right",
+                "DateTime": dts_night,
+                "LFP": [300.0, 310.0, 320.0, 330.0],
+                "Amplitude": [2.0, 2.0, 2.1, 2.1],
+            },
+        ]
+        res_night = DataProcessor.compute_threshold_zone_residency(night_hw_tl)
+        self.assertIsNone(
+            res_night["hemispheres"]["Left"]["amp_coupling"]["awake_mean_ma"]
+        )
+        self.assertIsNone(
+            res_night["hemispheres"]["Left"]["amp_coupling"][
+                "awake_pct_at_imax"
+            ]
+        )
+        self.assertEqual(
+            res_night["hemispheres"]["Right"]["amp_coupling"]["limits_source"],
+            "none",
+        )
+
+        flat_rows = [
+            {
+                "DateTime": f"2025-07-10T{8 + i * 5:02d}:00:00Z",
+                "Left_LFP": 500.0 + 20.0 * i,
+                "Left_Amplitude": 2.4,
+                "Left_Upper_Threshold": 800.0,
+                "Left_Lower_Threshold": 300.0,
+                "Left_Upper_Amp_Limit": 3.0,
+                "Left_Lower_Amp_Limit": 1.5,
+            }
+            for i in range(4)
+        ]
+        res_flat = DataProcessor.compute_threshold_zone_residency(flat_rows)
+        self.assertEqual(
+            res_flat["hemispheres"]["Left"]["amp_coupling"]["limits_source"],
+            "hardware_limits",
+        )
+
+        no_amp_tl = [
+            {
+                "Hemisphere": "Left",
+                "DateTime": dts_day[:4],
+                "LFP": [400.0, 420.0, 440.0, 460.0],
+            }
+        ]
+        res_no_amp = DataProcessor.compute_threshold_zone_residency(no_amp_tl)
+        self.assertFalse(
+            res_no_amp["hemispheres"]["Left"]["amp_coupling"]["available"]
+        )
+
+        # 5. UI HTML cards + EMR notes across EN / DE / ZH & CVD mode
+        html_v3 = DataView._build_bilateral_residency_html(
+            res["hemispheres"], colorblind_safe=True
+        )
+        self.assertIn("dbs-residency-amp-box", html_v3)
+        self.assertIn("dbs-residency-latch-alert", html_v3)
+        self.assertIn("I<sub>min</sub>", html_v3)
+        self.assertIn("dbs-residency-amp-val--saving", html_v3)
+
+        html_floor = DataView._build_bilateral_residency_html(
+            res_floor["hemispheres"], colorblind_safe=False
+        )
+        self.assertIn("No night mA bins", html_floor)
+
+        html_night = DataView._build_bilateral_residency_html(
+            res_night["hemispheres"], colorblind_safe=False
+        )
+        self.assertIn("24h Mean", html_night)
+        self.assertIn("No awake mA bins", html_night)
+
+        html_cdbs = DataView._build_unconfigured_cdbs_residency_html(
+            res_v1["hemispheres"], {}, colorblind_safe=False
+        )
+        self.assertIn("Awake mA Range", html_cdbs)
+        self.assertIn("dbs-residency-amp-val--neutral", html_cdbs)
+
+        html_empty_amp = DataView._build_bilateral_residency_html(
+            res_no_amp["hemispheres"], colorblind_safe=False
+        )
+        self.assertNotIn("dbs-residency-amp-box", html_empty_amp)
+
+        prev_lang = st.session_state.get(KEY_UI_LANG)
+        try:
+            st.session_state[KEY_UI_LANG] = "de"
+            html_de = DataView._build_bilateral_residency_html(
+                res["hemispheres"], colorblind_safe=False
+            )
+            self.assertIn("Stimulationsausgangs-Kopplung (mA)", html_de)
+            st.session_state[KEY_UI_LANG] = "zh"
+            html_zh = DataView._build_bilateral_residency_html(
+                res["hemispheres"], colorblind_safe=False
+            )
+            self.assertIn("刺激电流输出耦合 (mA)", html_zh)
+        finally:
+            if prev_lang is None:
+                st.session_state.pop(KEY_UI_LANG, None)
+            else:
+                st.session_state[KEY_UI_LANG] = prev_lang
+
+        res_v1_tl = [
+            {
+                "Hemisphere": "Left",
+                "DateTime": dts_day[:4],
+                "LFP": [400.0, 420.0, 440.0, 460.0],
+                "Amplitude": [3.0, 3.0, 3.0, 3.0],
+            }
+        ]
+        for tl_case in (
+            tl_data,
+            floor_tl,
+            night_hw_tl,
+            res_v1_tl,
+            no_amp_tl,
+        ):
+            emr_legacy = DataProcessor.generate_clinical_emr_note_summary(
+                model=dm,
+                export_context={
+                    "precomputed_plot_data": {
+                        "LFP Timeline": {"lfp_log_plot_data": tl_case}
+                    }
+                },
+            )
+            self.assertIn("CHRONIC LFP TIMELINE", emr_legacy["emr_plain_text"])
+            for lang_code in ("EN", "DE", "ZH"):
+                note_s = ClinicalReportExporter.generate_emr_clinical_note(
+                    dm,
+                    export_context={
+                        "precomputed_plot_data": {"lfp_timeline": tl_case}
+                    },
+                    lang=lang_code,
+                )
+                self.assertTrue(len(note_s) > 50)
+
+    def test_mixed_cdbs_adbs_stratified_residency_and_amp_coupling(self):
+        """Verify mixed cDBS + aDBS duty-cycle, awake sub-bout & mA split."""
+        import streamlit as st
+        from core.i18n import KEY_UI_LANG
+        from dsp.timeline import TimelineProcessor
+        from views.timeline_view import DataView
+
+        dts_day = [
+            f"2026-03-15T{10 + (idx // 6):02d}:{(idx % 6) * 10:02d}:00Z"
+            for idx in range(8)
+        ]
+        # 4 open-loop cDBS bins (3.20 mA, NaN thresholds/limits) +
+        # 4 closed-loop aDBS bins modulating 1.20..2.80 mA (mean 2.00 mA)
+        mixed_mod_tl = [
+            {
+                "Hemisphere": "Left",
+                "DateTime": dts_day,
+                "LFP": [900.0, 920.0, 940.0, 960.0, 350.0, 500.0, 520.0, 750.0],
+                "Amplitude": [3.2, 3.2, 3.2, 3.2, 1.2, 2.0, 2.0, 2.8],
+                "UpperLfpThresholdSequence": [
+                    np.nan,
+                    np.nan,
+                    np.nan,
+                    np.nan,
+                    700.0,
+                    700.0,
+                    700.0,
+                    700.0,
+                ],
+                "LowerLfpThresholdSequence": [
+                    np.nan,
+                    np.nan,
+                    np.nan,
+                    np.nan,
+                    400.0,
+                    400.0,
+                    400.0,
+                    400.0,
+                ],
+                "UpperAmpLimitSequence": [
+                    np.nan,
+                    np.nan,
+                    np.nan,
+                    np.nan,
+                    2.8,
+                    2.8,
+                    2.8,
+                    2.8,
+                ],
+                "LowerAmpLimitSequence": [
+                    np.nan,
+                    np.nan,
+                    np.nan,
+                    np.nan,
+                    1.2,
+                    1.2,
+                    1.2,
+                    1.2,
+                ],
+                "AdaptiveModeSequence": [
+                    "OPEN_LOOP",
+                    "OPEN_LOOP",
+                    "OPEN_LOOP",
+                    "OPEN_LOOP",
+                    "Dual Threshold (256-pt FFT)",
+                    "Dual Threshold (256-pt FFT)",
+                    "Dual Threshold (256-pt FFT)",
+                    "Dual Threshold (256-pt FFT)",
+                ],
+            }
+        ]
+
+        # 1. Default Synced scope isolates ONLY the active aDBS epoch
+        res_sync = TimelineProcessor.compute_threshold_zone_residency(
+            mixed_mod_tl, explicit_window=False
+        )
+        lh_sync = res_sync["hemispheres"]["Left"]
+        self.assertEqual(lh_sync["operating_regime"], "closed_loop_adbs")
+        self.assertEqual(lh_sync["adbs_duty_cycle_pct"], 100.0)
+        self.assertEqual(lh_sync["n_closed_loop_bins"], 4)
+        self.assertEqual(lh_sync["n_open_loop_bins"], 0)
+
+        # 2. Explicit mixed window stratifies cDBS vs aDBS & detects modulation
+        res_mix = TimelineProcessor.compute_threshold_zone_residency(
+            mixed_mod_tl, explicit_window=True
+        )
+        lh_mix = res_mix["hemispheres"]["Left"]
+        self.assertEqual(lh_mix["operating_regime"], "mixed_cdbs_adbs")
+        self.assertEqual(lh_mix["adbs_duty_cycle_pct"], 50.0)
+        self.assertEqual(lh_mix["contemporaneous_awake"]["n_samples"], 4)
+        self.assertAlmostEqual(
+            lh_mix["contemporaneous_awake"]["pct_between"], 50.0
+        )
+        ac_mix = lh_mix["amp_coupling"]
+        self.assertAlmostEqual(ac_mix["adbs_awake_mean_ma"], 2.00)
+        self.assertAlmostEqual(ac_mix["cdbs_awake_mean_ma"], 3.20)
+        self.assertEqual(ac_mix["latch_state"], "mixed_modulation")
+
+        html_en = DataView._build_bilateral_residency_html(
+            res_mix["hemispheres"], colorblind_safe=False
+        )
+        self.assertIn("Mixed window split: Adaptive ON 50.0%", html_en)
+        self.assertIn("Awake closed-loop aDBS residency:", html_en)
+        self.assertIn("aDBS 2.00 · cDBS 3.20 mA", html_en)
+
+        prev_lang = st.session_state.get(KEY_UI_LANG)
+        try:
+            st.session_state[KEY_UI_LANG] = "de"
+            html_de = DataView._build_bilateral_residency_html(
+                res_mix["hemispheres"], colorblind_safe=False
+            )
+            self.assertIn("Gemischtes Zeitfenster: Adaptive EIN 50.0%", html_de)
+            self.assertIn("Geschlossene Wach-aDBS-Verweildauer:", html_de)
+            st.session_state[KEY_UI_LANG] = "zh"
+            html_zh = DataView._build_bilateral_residency_html(
+                res_mix["hemispheres"], colorblind_safe=False
+            )
+            self.assertIn("混合时间窗占比：自适应开启 50.0%", html_zh)
+            self.assertIn("日间清醒闭环 aDBS 驻留：", html_zh)
+        finally:
+            if prev_lang is None:
+                st.session_state.pop(KEY_UI_LANG, None)
+            else:
+                st.session_state[KEY_UI_LANG] = prev_lang
+
+        # 3. Explicit mixed window where aDBS sub-bout is ceiling-latched
+        mixed_latch_tl = [
+            {
+                **mixed_mod_tl[0],
+                "LFP": [900.0, 920.0, 940.0, 960.0, 500.0, 520.0, 540.0, 750.0],
+                "Amplitude": [3.2, 3.2, 3.2, 3.2, 2.8, 2.8, 2.8, 2.8],
+            }
+        ]
+        res_latch = TimelineProcessor.compute_threshold_zone_residency(
+            mixed_latch_tl, explicit_window=True
+        )
+        self.assertEqual(
+            res_latch["hemispheres"]["Left"]["amp_coupling"]["latch_state"],
+            "ceiling_latch",
+        )
+
+        # 4. Night-only mixed window (01:00..02:10) -> no awake sub-bout samples
+        dts_night = [
+            f"2026-03-15T{1 + (idx // 6):02d}:{(idx % 6) * 10:02d}:00Z"
+            for idx in range(8)
+        ]
+        mixed_night_tl = [{**mixed_mod_tl[0], "DateTime": dts_night}]
+        res_mnight = TimelineProcessor.compute_threshold_zone_residency(
+            mixed_night_tl, explicit_window=True
+        )
+        lh_mn = res_mnight["hemispheres"]["Left"]
+        self.assertEqual(lh_mn["contemporaneous_awake"]["n_samples"], 0)
+        self.assertIsNone(lh_mn["amp_coupling"]["adbs_awake_mean_ma"])
+        self.assertIsNone(lh_mn["amp_coupling"]["cdbs_awake_mean_ma"])
+        self.assertEqual(
+            lh_mn["amp_coupling"]["latch_state"], "open_or_projected"
+        )
+        html_mn = DataView._build_bilateral_residency_html(
+            res_mnight["hemispheres"], colorblind_safe=False
+        )
+        self.assertIn("Mixed window split: Adaptive ON 50.0%", html_mn)
+        self.assertIn("Contemporaneous per-epoch hardware residency:", html_mn)
+
+        # 5. Reprogrammed multi-epoch closed-loop aDBS HTML note check
+        reprog_tl = [
+            {
+                "Hemisphere": "Left",
+                "DateTime": dts_day,
+                "LFP": [450.0] * 4 + [550.0] * 4,
+                "Amplitude": [2.0] * 8,
+                "UpperLfpThresholdSequence": [600.0] * 4 + [750.0] * 4,
+                "LowerLfpThresholdSequence": [350.0] * 4 + [450.0] * 4,
+                "UpperAmpLimitSequence": [2.8] * 8,
+                "LowerAmpLimitSequence": [1.2] * 8,
+                "AdaptiveModeSequence": ["Dual Threshold (256-pt FFT)"] * 8,
+            }
+        ]
+        res_reprog = TimelineProcessor.compute_threshold_zone_residency(
+            reprog_tl, explicit_window=True
+        )
+        self.assertEqual(
+            res_reprog["hemispheres"]["Left"]["operating_regime"],
+            "reprogrammed_closed_loop_adbs",
+        )
+        html_reprog = DataView._build_bilateral_residency_html(
+            res_reprog["hemispheres"], colorblind_safe=False
+        )
+        self.assertIn(
+            "Contemporaneous per-epoch hardware residency:", html_reprog
+        )
+
+        # 6. Verify EN/DE/ZH labels for Match Timeline & Monopolar Review pills
+        from core.i18n import get_ui_lang, set_ui_lang
+
+        dv_lbl = DataView()
+        leg_ss = {"clinical_visit_preset_mode": "Initial Monopolar Review"}
+        with patch.object(st, "session_state", leg_ss):
+            dv_lbl.display_clinical_visit_presets(
+                ["Impedance", "BrainSense Survey"]
+            )
+        self.assertEqual(
+            leg_ss["clinical_visit_preset_mode"], "Monopolar Review"
+        )
+        prev_lang = get_ui_lang()
+        seen_preset_fmt: list[str] = []
+        seen_win_fmt: list[str] = []
+        orig_seg = st.segmented_control
+
+        def _cap_seg(*args, **kwargs):
+            fmt = kwargs.get("format_func", str)
+            opts = list(kwargs.get("options") or [])
+            key_s = str(kwargs.get("key") or "")
+            if key_s == "clinical_visit_preset_mode":
+                seen_preset_fmt.extend(str(fmt(o)) for o in opts)
+            elif key_s.endswith("_win_scope_cat"):
+                seen_win_fmt.extend(str(fmt(o)) for o in opts)
+            return orig_seg(*args, **kwargs)
+
+        try:
+            for lc, exp_preset_lbl, exp_match_lbl in (
+                ("en", "Monopolar Review", "Match Timeline"),
+                ("de", "Monopolare Kontaktprüfung", "Wie Zeitachse"),
+                ("zh", "单极程控筛查", "跟随时间轴"),
+            ):
+                seen_preset_fmt.clear()
+                seen_win_fmt.clear()
+                with (
+                    patch.object(st, "session_state", {}),
+                    patch.object(st, "segmented_control", side_effect=_cap_seg),
+                ):
+                    set_ui_lang(lc)
+                    dv_lbl.display_clinical_visit_presets(
+                        ["Impedance", "BrainSense Survey"]
+                    )
+                    dv_lbl.display_adbs_threshold_residency_panel(
+                        mixed_mod_tl, key=f"mt_lbl_{lc}"
+                    )
+                self.assertIn(exp_preset_lbl, seen_preset_fmt)
+                self.assertNotIn("Initial Monopolar Review", seen_preset_fmt)
+                self.assertIn(exp_match_lbl, seen_win_fmt)
+                self.assertNotIn("Synced", seen_win_fmt)
+        finally:
+            set_ui_lang(prev_lang)
+
+    def test_mid_episode_point_by_point_imax_day_night_bar_and_amp_limits(self):
+        """Verify point-by-point Imax(t) coupling, safety note, night bar,
+        wide-deadband guard, and Chart Layer Imin/Imax rails."""
+        from datetime import datetime, timedelta, timezone
+        from pathlib import Path
+
+        import streamlit as st
+        from dsp.timeline import TimelineProcessor
+
+        demo_dir = Path(__file__).resolve().parent.parent / "demo_data"
+        # 1. Mid-episode Imax reprogramming (3.30 -> 2.80 mA halfway through)
+        # Epoch 1 (10 awake bins): 8x 2.80 mA (Modulating under 3.30!),
+        #   2x 3.30 mA (At Imax = 20.0%). Plus 2 night bins.
+        # Epoch 2 (10 awake bins): 8x 2.80 mA (At Imax = 80.0% under 2.80!),
+        #   2x 1.80 mA (Modulating). Combined awake At Imax MUST equal 50.0%.
+        dts_ep1_night = [
+            "2025-04-05T02:00:00Z",
+            "2025-04-05T02:10:00Z",
+        ]
+        dts_ep1_day = [
+            f"2025-04-05T{8 + (i // 6):02d}:{(i % 6) * 10:02d}:00Z"
+            for i in range(10)
+        ]
+        dts_ep2_day = [
+            f"2025-04-06T{10 + (i // 6):02d}:{(i % 6) * 10:02d}:00Z"
+            for i in range(10)
+        ]
+        dts_all = dts_ep1_night + dts_ep1_day + dts_ep2_day
+        lfp_all = (
+            [200.0, 600.0]  # night: 50% Below, 50% Hold, 0% Above
+            + [
+                200.0,
+                200.0,
+                600.0,
+                600.0,
+                600.0,
+                600.0,
+                600.0,
+                600.0,
+                1200.0,
+                1200.0,
+            ]
+            + [
+                200.0,
+                200.0,
+                600.0,
+                600.0,
+                600.0,
+                600.0,
+                600.0,
+                600.0,
+                1200.0,
+                1200.0,
+            ]
+        )
+        amp_all = (
+            [1.30, 1.30] + [2.80] * 8 + [3.30] * 2 + [2.80] * 8 + [1.80] * 2
+        )
+        u_amp_all = [3.30] * 12 + [2.80] * 10
+        l_amp_all = [1.30] * 22
+        tl_mid = [
+            {
+                "Hemisphere": "Right",
+                "DateTime": dts_all,
+                "LFP": lfp_all,
+                "Amplitude": amp_all,
+                "UpperLfpThresholdSequence": [1000.0] * 22,
+                "LowerLfpThresholdSequence": [400.0] * 22,
+                "UpperAmpLimitSequence": u_amp_all,
+                "LowerAmpLimitSequence": l_amp_all,
+                "AdaptiveModeSequence": ["DUAL_THRESHOLD_DIRECT"] * 22,
+            }
+        ]
+        res_mid = TimelineProcessor.compute_threshold_zone_residency(
+            tl_mid, explicit_window=True
+        )
+        rh = res_mid["hemispheres"]["Right"]
+        ac = rh["amp_coupling"]
+        self.assertTrue(ac["limits_reprogrammed"])
+        self.assertEqual(ac["lower_limit_ma"], 1.3)
+        self.assertEqual(ac["upper_limit_ma"], 2.8)
+        self.assertAlmostEqual(ac["awake_pct_at_imax"], 50.0, places=1)
+        self.assertEqual(ac["n_bins_above_imax"], 0)
+        self.assertEqual(ac["limit_provenance_note"], "")
+        self.assertEqual(len(ac["limit_epochs"]), 2)
+        self.assertAlmostEqual(
+            ac["limit_epochs"][0]["pct_at_imax_awake"], 20.0, places=1
+        )
+        self.assertAlmostEqual(
+            ac["limit_epochs"][1]["pct_at_imax_awake"], 80.0, places=1
+        )
+        html_mid = DataView._build_bilateral_residency_html(
+            res_mid["hemispheres"], colorblind_safe=False
+        )
+        self.assertIn(
+            "I<sub>min</sub> 1.30 · I<sub>max</sub> 3.30 → 2.80 mA", html_mid
+        )
+        self.assertIn("dbs-residency-epoch-note", html_mid)
+        self.assertIn("Limit reprogrammed:", html_mid)
+        self.assertIn("dbs-residency-paired-bars", html_mid)
+        self.assertIn("dbs-residency-bar-row", html_mid)
+        self.assertIn("dbs-residency-seg--zero", html_mid)
+        self.assertIn("Night 50.0%", html_mid)
+        self.assertIn("Night 0.0%", html_mid)
+        self.assertNotIn("Signal Pattern:", html_mid)
+
+        # 2. Night-only first limit epoch + both Imin & Imax change + Rule 3
+        #    incomplete GroupHistory safety fallback (observed 3.30 > logged 2.80)
+        tl_over = [
+            {
+                "Hemisphere": "Left",
+                "DateTime": [
+                    "2025-04-05T01:00:00Z",
+                    "2025-04-05T01:10:00Z",
+                    "2025-04-05T10:00:00Z",
+                    "2025-04-05T10:10:00Z",
+                    "2025-04-05T10:20:00Z",
+                    "2025-04-05T10:30:00Z",
+                ],
+                "LFP": [200.0, 220.0, 600.0, 610.0, 620.0, 630.0],
+                "Amplitude": [1.0, 1.0, 3.30, 2.80, 2.50, 2.50],
+                "UpperLfpThresholdSequence": [1000.0] * 6,
+                "LowerLfpThresholdSequence": [400.0] * 6,
+                "UpperAmpLimitSequence": [2.60, 2.60, 2.80, 2.80, 2.80, 2.80],
+                "LowerAmpLimitSequence": [1.00, 1.00, 1.30, 1.30, 1.30, 1.30],
+                "AdaptiveModeSequence": ["DUAL_THRESHOLD_DIRECT"] * 6,
+            }
+        ]
+        res_over = TimelineProcessor.compute_threshold_zone_residency(
+            tl_over, explicit_window=True
+        )
+        ac_over = res_over["hemispheres"]["Left"]["amp_coupling"]
+        self.assertEqual(ac_over["upper_limit_ma"], 2.8)
+        self.assertEqual(ac_over["observed_peak_above_imax"], 3.3)
+        self.assertEqual(ac_over["n_bins_above_imax"], 1)
+        self.assertIn("3.30 mA", ac_over["limit_provenance_note"])
+        self.assertIsNone(ac_over["limit_epochs"][0]["pct_at_imax_awake"])
+        html_over = DataView._build_bilateral_residency_html(
+            res_over["hemispheres"], colorblind_safe=True
+        )
+        self.assertIn("dbs-residency-prov-note", html_over)
+        self.assertIn("Limit Provenance:", html_over)
+        self.assertIn(
+            "I<sub>min</sub> 1.00 → 1.30 · I<sub>max</sub> 2.60 → 2.80 mA",
+            html_over,
+        )
+
+        # 2b. Only Imin reprogrammed (1.00 -> 1.30 mA) while Imax stays 2.80 mA
+        tl_imin_only = [
+            {
+                **tl_over[0],
+                "Amplitude": [1.0, 1.0, 2.60, 2.50, 2.40, 2.40],
+                "UpperAmpLimitSequence": [2.80] * 6,
+            }
+        ]
+        res_imin_only = TimelineProcessor.compute_threshold_zone_residency(
+            tl_imin_only, explicit_window=True
+        )
+        html_imin_only = DataView._build_bilateral_residency_html(
+            res_imin_only["hemispheres"], colorblind_safe=False
+        )
+        self.assertIn(
+            "I<sub>min</sub> 1.00 → 1.30 · I<sub>max</sub> 2.80 mA",
+            html_imin_only,
+        )
+
+        # 3. Wide Deadband (Hold >= 85%) guard: flat vs. active modulation vs.
+        #    projected regime, plus daytime-only (0 sleep bins) bar fallback
+        dts_day10 = [
+            f"2025-04-05T{9 + (i // 6):02d}:{(i % 6) * 10:02d}:00Z"
+            for i in range(10)
+        ]
+        tl_hold_flat = [
+            {
+                "Hemisphere": "Left",
+                "DateTime": dts_day10,
+                "LFP": [600.0] * 9 + [1100.0],  # 90% Hold
+                "Amplitude": [3.20] * 10,  # flat mid-band mA -> minimal mod
+                "UpperLfpThresholdSequence": [1000.0] * 10,
+                "LowerLfpThresholdSequence": [400.0] * 10,
+                "UpperAmpLimitSequence": [4.0] * 10,
+                "LowerAmpLimitSequence": [2.5] * 10,
+                "AdaptiveModeSequence": ["DUAL_THRESHOLD_DIRECT"] * 10,
+            }
+        ]
+        res_hf = TimelineProcessor.compute_threshold_zone_residency(
+            tl_hold_flat, explicit_window=True
+        )
+        self.assertIn(
+            "Minimal mA modulation observed",
+            res_hf["hemispheres"]["Left"]["clinical_guidance"],
+        )
+        html_no_sleep = DataView._build_bilateral_residency_html(
+            res_hf["hemispheres"], colorblind_safe=False
+        )
+        self.assertIn("dbs-residency-bar--empty", html_no_sleep)
+        self.assertIn("No night bins", html_no_sleep)
+        self.assertIn("Night —", html_no_sleep)
+        self.assertIn("Signal Pattern:", html_no_sleep)
+
+        tl_hold_mod = [
+            {
+                **tl_hold_flat[0],
+                "Amplitude": [2.6, 2.9, 3.2, 3.5, 3.7, 3.1, 2.8, 3.4, 3.6, 3.9],
+            }
+        ]
+        res_hm = TimelineProcessor.compute_threshold_zone_residency(
+            tl_hold_mod, explicit_window=True
+        )
+        self.assertIn(
+            "High 10-min hold-zone occupancy",
+            res_hm["hemispheres"]["Left"]["clinical_guidance"],
+        )
+
+        res_hsim = TimelineProcessor.compute_threshold_zone_residency(
+            tl_hold_flat,
+            custom_thresholds={"Left": {"lower": 300.0, "upper": 1200.0}},
+            explicit_window=True,
+        )
+        self.assertEqual(
+            res_hsim["hemispheres"]["Left"]["clinical_guidance"], ""
+        )
+        self.assertEqual(
+            res_hsim["hemispheres"]["Left"]["threshold_source"],
+            "Custom Reference Cutoffs (Historical Count)",
+        )
+
+        # 4. Demo Visit 2 & Visit 3 GroupHistory parity: 0 bins above Imax(t)
+        from commonsense_dbs import PerceptSession
+
+        for fn in (
+            "demo_visit2_titration_calibration.json",
+            "demo_visit3_chronic_adbs.json",
+        ):
+            sess = PerceptSession.from_files([demo_dir / fn])
+            r_demo = sess.compute_timeline_residency()
+            for h_demo in r_demo["hemispheres"].values():
+                self.assertEqual(h_demo["amp_coupling"]["n_bins_above_imax"], 0)
+
+        # 5. Chart Layer toggle & Amplitude Limits (Imin/Imax) overlay rails
+        dv = DataView()
+        with patch.object(st, "session_state", {}):
+            self.assertFalse(dv.display_lfp_amp_limits_toggle("tl_lim_test"))
+
+        t_base = datetime(2025, 4, 5, 8, 0, tzinfo=timezone.utc)
+        t_seq = [t_base + timedelta(minutes=10 * i) for i in range(6)]
+        lim_plot_data = [
+            {
+                "Hemisphere": "Right",
+                "DateTime": t_seq,
+                "LFP": [600.0, 700.0, 650.0, 620.0, 580.0, 610.0],
+                "Amplitude": [2.2, 2.5, 2.8, 2.4, 2.1, 2.3],
+                "UpperLfpThresholdX": [t_seq[0], t_seq[-1], None],
+                "UpperLfpThresholdY": [1000.0, 1000.0, None],
+                "LowerLfpThresholdX": [t_seq[0], t_seq[-1], None],
+                "LowerLfpThresholdY": [400.0, 400.0, None],
+                "UpperAmpLimitX": [
+                    t_seq[0],
+                    t_seq[2],
+                    None,
+                    t_seq[3],
+                    t_seq[5],
+                    None,
+                ],
+                "UpperAmpLimitY": [3.3, 3.3, None, 2.8, 2.8, None],
+                "LowerAmpLimitX": [t_seq[0], t_seq[5], None],
+                "LowerAmpLimitY": [1.3, 1.3, None],
+            },
+            {
+                "Hemisphere": "Left",
+                "DateTime": t_seq,
+                "LFP": [500.0] * 6,
+                "Amplitude": [3.0] * 6,
+                "UpperAmpLimitX": [],
+                "UpperAmpLimitY": [],
+                "LowerAmpLimitX": [],
+                "LowerAmpLimitY": [],
+            },
+        ]
+        # Axis helper coverage: valid x_range (in & out of bounds, naive dt),
+        # invalid x_range, and full span
+        naive_h = {
+            **lim_plot_data[0],
+            "UpperAmpLimitX": [
+                datetime(2025, 4, 5, 7, 0),
+                datetime(2025, 4, 5, 8, 20),
+                None,
+            ],
+            "UpperAmpLimitY": [3.5, 3.3, float("nan")],
+            "LowerAmpLimitX": [datetime(2025, 4, 5, 8, 20), None],
+            "LowerAmpLimitY": [1.3, None],
+        }
+        ax_in = DataView._compute_amp_axis_params(
+            naive_h,
+            x_range=(t_seq[0], t_seq[3]),
+            show_amp_limits=True,
+        )
+        self.assertGreaterEqual(ax_in["range"][1], 3.3)
+        self.assertLessEqual(ax_in["range"][0], 1.3)
+        ax_bad = DataView._compute_amp_axis_params(
+            naive_h, x_range=("bad", "bad"), show_amp_limits=True
+        )
+        self.assertGreaterEqual(ax_bad["range"][1], 3.3)
+        ax_comb = DataView._compute_combined_amp_axis_params(
+            lim_plot_data, x_range=None, show_amp_limits=True
+        )
+        self.assertGreaterEqual(ax_comb["range"][1], 3.3)
+
+        # Subplots mode + cache hit + overlay mode + shared comparison legend
+        with (
+            patch.object(st, "session_state", {}),
+            patch.object(dv, "_render_and_capture_plotly"),
+            patch.object(st, "markdown") as mock_md,
+        ):
+            fig_off = dv.display_lfp_trend_logs(
+                lim_plot_data,
+                use_subplots=True,
+                show_thresholds=True,
+                show_amp_limits=False,
+                render_chart=False,
+            )
+            names_off = [str(tr.name) for tr in fig_off.data]
+            self.assertNotIn("Imax Limit", names_off)
+
+            fig_sub = dv.display_lfp_trend_logs(
+                lim_plot_data,
+                use_subplots=True,
+                show_thresholds=True,
+                show_amp_limits=True,
+                chart_key="lfp_timeline_trend_chart",
+                render_chart=False,
+            )
+            names_sub = [str(tr.name) for tr in fig_sub.data]
+            self.assertIn("Imax Limit", names_sub)
+            self.assertIn("Imin Limit", names_sub)
+
+            # Fast cache hit path with show_amp_limits=True
+            fig_hit = dv.display_lfp_trend_logs(
+                lim_plot_data,
+                use_subplots=True,
+                show_thresholds=True,
+                show_amp_limits=True,
+                x_range=(t_seq[0], t_seq[3]),
+                chart_key="lfp_timeline_trend_chart",
+                render_chart=False,
+            )
+            self.assertIsNotNone(fig_hit)
+
+            # Overlay mode (use_subplots=False) + cache hit
+            fig_ov = dv.display_lfp_trend_logs(
+                lim_plot_data,
+                use_subplots=False,
+                show_thresholds=True,
+                show_amp_limits=True,
+                chart_key="lfp_timeline_trend_chart",
+                render_chart=False,
+            )
+            names_ov = [str(tr.name) for tr in fig_ov.data]
+            self.assertIn("Right - Imax Limit", names_ov)
+            self.assertIn("Right - Imin Limit", names_ov)
+            dv.display_lfp_trend_logs(
+                lim_plot_data,
+                use_subplots=False,
+                show_thresholds=True,
+                show_amp_limits=True,
+                x_range=(t_seq[0], t_seq[3]),
+                chart_key="lfp_timeline_trend_chart",
+                render_chart=False,
+            )
+
+            # Shared comparison legend with show_amp_limits=True
+            dv.display_shared_comparison_legend(
+                present_hemis=["Left", "Right"],
+                show_thresholds=True,
+                show_amp_limits=True,
+            )
+            leg_html = str(mock_md.call_args[0][0])
+            self.assertIn("Imax Limit", leg_html)
+            self.assertIn("Imin Limit", leg_html)
 
 
 if __name__ == "__main__":

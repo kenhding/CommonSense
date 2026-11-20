@@ -1,5 +1,6 @@
 """Root Streamlit & AgGrid view facade for the CommonSense DBS Platform."""
 
+from collections.abc import Callable
 import contextlib
 from datetime import datetime
 import hashlib
@@ -9,6 +10,7 @@ from numbers import Integral
 import os
 import re
 import sys
+from typing import Any
 
 import pandas as pd
 import plotly.graph_objects as go
@@ -27,13 +29,16 @@ from core.asset_loader import (
     render_loading_banner_html,
 )
 from core.config import (
-    DEFAULT_DEMO_SCOPE_LABEL,
     DEMO_DATASET_SCOPES,
     PLOTLY_CONFIG,
+    compute_text_digest,
+    format_utc_badge,
+    sanitize_utc_offset_minutes,
+    shift_datetime_obj,
+    shift_iso_timestamp_str,
 )
 from core.diagnostics import (
     KEY_SENT_BUG_REPORTS,
-    SAFE_ERROR_CONTEXT_TAGS,
     build_mailto_fallback_url,
     normalize_structured_error_tags,
     scrub_report_user_note,
@@ -55,9 +60,16 @@ from core.plot_style import (
 from core.report_exporter import ClinicalReportExporter
 from core.session_store import (
     KEY_ACTIVE_DATASET_FP,
+    KEY_DATA_SUMMARY_DRAFT_BASE_HASH,
+    KEY_DATA_SUMMARY_DRAFT_ENABLED,
+    KEY_DATA_SUMMARY_DRAFT_LANG,
+    KEY_DATA_SUMMARY_DRAFT_TEXT,
+    KEY_DISPLAY_TZ_OFFSET_MIN,
     KEY_LFP_SELECTED_EVENTS,
     KEY_SNAPSHOT_AGGRID_PRESELECT,
     KEY_VISIT_PRESET,
+    is_patient_scoped_ui_state_key,
+    is_ui_state_owner_matching_model,
 )
 from processor import DataProcessor
 from views import (
@@ -306,6 +318,11 @@ _AGGRID_HEADER_TOOLTIPS: dict[str, str] = {
         "Ring-level rank and relative score (%) using Muller Pattern-Based "
         "Ring Projection (2025; Rings 0–3)."
     ),
+    "Behnke Ring (Exp.) # (%)": (
+        "Ring-level rank and relative score (%) using experimental "
+        "Behnke-derived normalized inverse-square midpoint projection "
+        "(01, 12, 23; Rings 0–3; clinical validation not established)."
+    ),
     "Pair Code": "Internal canonical electrode pair code.",
     "Fit Config": (
         "Active FOOOF fit configuration for this bipolar pair (Global "
@@ -401,11 +418,15 @@ class DataView(
         self._default_std_color = "rgba(128, 128, 128, 0.2)"
         self._amplitude_dash = "dash"  # Default dash style for amplitude
         self._captured_report_figures = []
+        self.timeline_lens_counts: dict[str, int] = {}
         self._current_report_section = "General"
         self._current_report_subsection = ""
         self._active_fragment_capture_id = None
         self._active_fragment_buffer = None
         self._sidebar_subnav_slots = None
+        self._active_export_refresh_fn: Callable[[Any, dict], None] | None = (
+            None
+        )
 
     def reset_report_capture(self):
         """Reset captured figures and tables at the start of a render pass."""
@@ -415,6 +436,13 @@ class DataView(
         self._active_fragment_capture_id = None
         self._active_fragment_buffer = None
         self._sidebar_subnav_slots = None
+        self._active_export_refresh_fn = None
+
+    def refresh_detached_export_packet(self, model, export_context: dict):
+        """Refresh detached export state after `@st.fragment` panel reruns."""
+        refresh_fn = self._active_export_refresh_fn
+        if refresh_fn is not None:
+            refresh_fn(model, export_context)
 
     @contextlib.contextmanager
     def fragment_report_capture_scope(
@@ -531,20 +559,32 @@ class DataView(
 
     _popover_or_expander = popover_or_expander
 
-    _ISO_TIMESTAMP_RE = re.compile(
-        r"^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})"
-        r"(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?$"
-    )
+    @classmethod
+    def _get_active_display_tz_offset_min(cls) -> int:
+        """Return active display timezone offset in signed minutes."""
+        raw_m = st.session_state.get(KEY_DISPLAY_TZ_OFFSET_MIN, 0)
+        return sanitize_utc_offset_minutes(raw_m)
 
     @classmethod
-    def _format_iso_timestamp_display(cls, value: str) -> str:
-        """Format ISO-8601 device timestamps as YYYY-MM-DD HH:MM:SS."""
-        if not isinstance(value, str) or "T" not in value:
-            return value
-        m = cls._ISO_TIMESTAMP_RE.match(value.strip())
-        if m:
-            return f"{m.group(1)} {m.group(2)}"
-        return value
+    def _format_iso_timestamp_display(
+        cls,
+        value: Any,
+        utc_offset_minutes: int | None = None,
+    ) -> str:
+        """Format ISO-8601 timestamps as YYYY-MM-DD HH:MM:SS in display TZ."""
+        off_min = (
+            sanitize_utc_offset_minutes(utc_offset_minutes)
+            if utc_offset_minutes is not None
+            else cls._get_active_display_tz_offset_min()
+        )
+        if not isinstance(value, str):
+            dt_sh = shift_datetime_obj(value, offset_minutes=off_min)
+            return (
+                dt_sh.strftime("%Y-%m-%d %H:%M:%S")
+                if dt_sh is not None
+                else str(value)
+            )
+        return shift_iso_timestamp_str(value, offset_minutes=off_min)
 
     def _inject_responsive_typography_css(self):
         """Inject fluid CSS clamp() rules and overflow-only tooltip script."""
@@ -599,7 +639,8 @@ class DataView(
     )
     _DATE_LIKE_KEY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
     _ISO_TS_NORM_RE = re.compile(
-        r"(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})(?:\.\d+)?Z?"
+        r"(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})(?:\.\d+)?"
+        r"(?:Z|[+-]\d{2}:\d{2})?"
     )
     _RECENT_TAB_DATES: dict[str, str] = {}
 
@@ -613,7 +654,13 @@ class DataView(
             txt = txt.split("|", 1)[0].strip()
         if txt.startswith("Stitched (") and ":" in txt:
             txt = txt.split(":", 1)[1].strip()
-        txt = cls._ISO_TS_NORM_RE.sub(r"\1 \2", txt).strip()
+        tz_off_m = cls._get_active_display_tz_offset_min()
+        txt = cls._ISO_TS_NORM_RE.sub(
+            lambda m: shift_iso_timestamp_str(
+                m.group(0), offset_minutes=tz_off_m
+            ),
+            txt,
+        ).strip()
         if re.search(r"\d{4}-\d{2}-\d{2}", txt):
             return txt
         return ""
@@ -951,124 +998,159 @@ class DataView(
             )
 
         with st.container(border=True):
-            ctx_tags = st.multiselect(
-                "Structured reproduction context (Zero-PHI):",
-                options=list(SAFE_ERROR_CONTEXT_TAGS),
-                default=[],
-                key=f"bug_report_ctx_tags_{safe_key}",
-                placeholder="Select optional workflow step(s)...",
-            )
-            clean_tags = normalize_structured_error_tags(ctx_tags)
-            user_note = st.text_input(
-                "Optional context for developer (do not enter patient data):",
-                key=f"bug_report_note_{safe_key}",
-                placeholder=(
-                    "e.g., Toggled Extended Beta preset in BrainSense Streaming"
-                ),
-            )
-            clean_note = scrub_report_user_note(
-                report,
-                user_note,
-                max_len=240,
-            )
-            payload_preview = dict(report)
-            payload_preview.pop("structured_context", None)
-            if clean_tags:
-                payload_preview["structured_context"] = clean_tags
-            if clean_note:
-                payload_preview["reporter_note"] = clean_note
-            json_str = json.dumps(payload_preview, indent=2, ensure_ascii=False)
+            btns_slot = st.container()
+            with st.expander(
+                ":material/visibility: Inspect anonymous diagnostic payload "
+                "(Zero patient data)",
+                expanded=False,
+            ):
+                user_note = st.text_input(
+                    "Optional context for developer "
+                    "(do not enter patient data):",
+                    key=f"bug_report_note_{safe_key}",
+                    placeholder=(
+                        "e.g., Toggled Extended Beta preset in "
+                        "BrainSense Streaming"
+                    ),
+                )
+                clean_tags = normalize_structured_error_tags(
+                    report.get("structured_context")
+                )
+                clean_note = scrub_report_user_note(
+                    report,
+                    user_note,
+                    max_len=240,
+                )
+                payload_preview = dict(report)
+                payload_preview.pop("structured_context", None)
+                if clean_tags:
+                    payload_preview["structured_context"] = clean_tags
+                if clean_note:
+                    payload_preview["reporter_note"] = clean_note
+                json_str = json.dumps(
+                    payload_preview, indent=2, ensure_ascii=False
+                )
+                st.caption(
+                    "Transparency preview: only script frames, rerun UI "
+                    "breadcrumbs, and array shape counts are included."
+                )
+                st.code(json_str, language="json")
+
             mailto_url = build_mailto_fallback_url(
                 report,
                 user_note=user_note,
                 structured_context=clean_tags,
             )
 
+            fb_store_key = "_pending_bug_report_feedback"
+            pending_fb = st.session_state.get(fb_store_key)
+            feedback_msg = ""
+            feedback_ok = False
+            if (
+                isinstance(pending_fb, dict)
+                and pending_fb.get("report_id") == rep_id
+            ):
+                st.session_state.pop(fb_store_key, None)
+                feedback_msg = str(pending_fb.get("message") or "")
+                feedback_ok = bool(pending_fb.get("ok"))
+
             sent_map = st.session_state.get(KEY_SENT_BUG_REPORTS)
             if not isinstance(sent_map, dict):
                 sent_map = {}
             already_sent_msg = sent_map.get(rep_id)
-            feedback_msg = ""
-            feedback_ok = False
 
-            col_send, col_mail, col_dl = st.columns(3)
-            with col_send:
-                if already_sent_msg:
-                    st.button(
-                        ":material/check_circle: Bug Report Sent",
-                        key=f"bug_report_sent_btn_{safe_key}",
-                        disabled=True,
-                        width="stretch",
+            def _dispatch_send_bug_report() -> None:
+                cur_sent = st.session_state.get(KEY_SENT_BUG_REPORTS)
+                if not isinstance(cur_sent, dict):
+                    cur_sent = {}
+                note_val = str(
+                    st.session_state.get(
+                        f"bug_report_note_{safe_key}", user_note
                     )
-                elif st.button(
-                    ":material/bug_report: Send Bug Report (1-Click)",
-                    key=f"bug_report_send_btn_{safe_key}",
-                    type="primary",
-                    width="stretch",
-                    help=(
-                        "Sends this Anonymized (No Patient Data) script error "
-                        "directly to the developer issue tracker over HTTPS."
-                    ),
-                ):
-                    send_res = send_bug_report_webhook(
-                        report,
-                        user_note=user_note,
-                        structured_context=clean_tags,
-                    )
-                    feedback_msg = send_res.message
-                    feedback_ok = send_res.ok
-                    if send_res.ok:
-                        sent_map[rep_id] = send_res.message
-                        st.session_state[KEY_SENT_BUG_REPORTS] = sent_map
+                    or ""
+                )
+                send_res = send_bug_report_webhook(
+                    report,
+                    user_note=note_val,
+                    structured_context=clean_tags,
+                )
+                st.session_state[fb_store_key] = {
+                    "report_id": rep_id,
+                    "ok": bool(send_res.ok),
+                    "message": str(send_res.message),
+                }
+                if send_res.ok:
+                    cur_sent[rep_id] = str(send_res.message)
+                    st.session_state[KEY_SENT_BUG_REPORTS] = cur_sent
 
-            with col_mail:
-                if hasattr(st, "link_button"):
-                    st.link_button(
-                        ":material/mail: Report via Email App",
-                        url=mailto_url,
+            with btns_slot:
+                col_send, col_mail, col_dl = st.columns(3)
+                with col_send:
+                    if already_sent_msg:
+                        st.button(
+                            ":material/check_circle: Bug Report Sent",
+                            key=f"bug_report_sent_btn_{safe_key}",
+                            disabled=True,
+                            width="stretch",
+                        )
+                    elif (
+                        st.button(
+                            ":material/bug_report: Send Bug Report (1-Click)",
+                            key=f"bug_report_send_btn_{safe_key}",
+                            type="primary",
+                            on_click=_dispatch_send_bug_report,
+                            width="stretch",
+                            help=(
+                                "Sends this Anonymized (No Patient Data) "
+                                "script error directly to the developer issue "
+                                "tracker over HTTPS."
+                            ),
+                        )
+                        and not feedback_msg
+                    ):
+                        _dispatch_send_bug_report()
+                        post_fb = st.session_state.pop(fb_store_key, {})
+                        feedback_msg = str(post_fb.get("message") or "")
+                        feedback_ok = bool(post_fb.get("ok"))
+
+                with col_mail:
+                    if hasattr(st, "link_button"):
+                        st.link_button(
+                            ":material/mail: Report via Email App",
+                            url=mailto_url,
+                            width="stretch",
+                            help=(
+                                "Opens your default email client "
+                                "pre-addressed to the developer with an "
+                                "anonymized error summary."
+                            ),
+                        )
+                    else:
+                        st.markdown(f"[Report via Email App]({mailto_url})")
+
+                with col_dl:
+                    st.download_button(
+                        label=":material/download: Download Diagnostic (.json)",
+                        data=json_str.encode("utf-8"),
+                        file_name=f"CommonSense_Diagnostic_{rep_id}.json",
+                        mime="application/json",
+                        key=f"bug_report_dl_btn_{safe_key}",
+                        on_click="ignore",
                         width="stretch",
                         help=(
-                            "Opens your default email client pre-addressed to "
-                            "the developer with an anonymized error summary."
+                            "Downloads the Anonymized (No Patient Data) "
+                            "diagnostic JSON bundle for offline or "
+                            "firewall-restricted clinic PCs."
                         ),
                     )
-                else:
-                    st.markdown(f"[Report via Email App]({mailto_url})")
 
-            with col_dl:
-                st.download_button(
-                    label=":material/download: Download Diagnostic (.json)",
-                    data=json_str.encode("utf-8"),
-                    file_name=f"CommonSense_Diagnostic_{rep_id}.json",
-                    mime="application/json",
-                    key=f"bug_report_dl_btn_{safe_key}",
-                    on_click="ignore",
-                    width="stretch",
-                    help=(
-                        "Downloads the Anonymized (No Patient Data) diagnostic "
-                        "JSON bundle for offline or firewall-restricted clinic "
-                        "PCs."
-                    ),
-                )
-
-            if already_sent_msg:
-                st.success(f":material/check_circle: {already_sent_msg}")
-            elif feedback_msg:
-                if feedback_ok:
-                    st.success(f":material/check_circle: {feedback_msg}")
-                else:
-                    st.info(f":material/info: {feedback_msg}")
-
-            with st.expander(
-                ":material/visibility: Inspect anonymous diagnostic payload "
-                "(Zero patient data)",
-                expanded=False,
-            ):
-                st.caption(
-                    "Transparency preview: only script frames, rerun UI "
-                    "breadcrumbs, and array shape counts are included."
-                )
-                st.code(json_str, language="json")
+                if already_sent_msg:
+                    st.success(f":material/check_circle: {already_sent_msg}")
+                elif feedback_msg:
+                    if feedback_ok:
+                        st.success(f":material/check_circle: {feedback_msg}")
+                    else:
+                        st.warning(f":material/warning: {feedback_msg}")
 
     def _resolve_asset_path(self, filename: str):
         base_dir = getattr(
@@ -1292,7 +1374,7 @@ class DataView(
                 tr(
                     "snapshot.loaded_banner",
                     default=(
-                        ":material/restore_page: **App Clinical Snapshot "
+                        ":material/restore_page: **Session Snapshot "
                         "Loaded** · Exported `{exp_at}` · **Source:** "
                         "`{src_str}` · **Scope:** `{mods_str}`"
                     ),
@@ -1306,7 +1388,7 @@ class DataView(
                     tr(
                         "snapshot.notes_banner",
                         default=(
-                            ":material/clinical_notes: **Clinician Snapshot "
+                            ":material/clinical_notes: **Session Snapshot "
                             "Notes:** {notes}"
                         ),
                         notes=notes,
@@ -1450,13 +1532,15 @@ class DataView(
 
             if st.session_state.get("_use_demo_file", False):
                 scope_opts = list(DEMO_DATASET_SCOPES.keys())
-                cur_scope = st.session_state.get(
-                    "demo_dataset_scope", DEFAULT_DEMO_SCOPE_LABEL
-                )
-                scope_idx = (
-                    scope_opts.index(cur_scope)
-                    if cur_scope in scope_opts
-                    else 0
+                if (
+                    "demo_dataset_scope" in st.session_state
+                    and st.session_state["demo_dataset_scope"] not in scope_opts
+                ):
+                    st.session_state["demo_dataset_scope"] = scope_opts[0]
+                sb_kwargs = (
+                    {}
+                    if "demo_dataset_scope" in st.session_state
+                    else {"index": 0}
                 )
                 st.selectbox(
                     tr(
@@ -1464,7 +1548,6 @@ class DataView(
                         default=":material/science: Demo Visit Scope",
                     ),
                     options=scope_opts,
-                    index=scope_idx,
                     key="demo_dataset_scope",
                     format_func=tr_text,
                     help=tr(
@@ -1475,6 +1558,7 @@ class DataView(
                             "visit."
                         ),
                     ),
+                    **sb_kwargs,
                 )
 
         return uploaded
@@ -1504,8 +1588,7 @@ class DataView(
         if is_snapshot_mode:
             badges.append(
                 tr_text(
-                    ":violet-badge[:material/restore_page: "
-                    "App Clinical Snapshot]"
+                    ":violet-badge[:material/restore_page: Session Snapshot]"
                 )
             )
         elif len(fnames) == 1:
@@ -1706,25 +1789,36 @@ class DataView(
 
         preset_options = [
             "Custom Selection",
-            "Initial Monopolar Review",
+            "Monopolar Review",
             "Outpatient Follow-Up",
             "aDBS Calibration & Audit",
         ]
         preset_key = KEY_VISIT_PRESET
         applied_key = "_applied_clinical_visit_preset"
         expected_mods_key = "_preset_expected_modalities"
-        if (
-            preset_key not in st.session_state
-            or st.session_state.get(preset_key) not in preset_options
-        ):
+        norm_preset = {
+            "Initial Monopolar Review": "Monopolar Review",
+        }.get(
+            str(st.session_state.get(preset_key) or ""),
+            st.session_state.get(preset_key),
+        )
+        if norm_preset not in preset_options:
             st.session_state[preset_key] = "Custom Selection"
+        else:
+            st.session_state[preset_key] = norm_preset
 
         # Auto-unlock back to 'Custom Selection' when user manually edits
         # modality tags in `data_summary` after applying a workflow preset.
         cur_preset_val = st.session_state.get(preset_key, "Custom Selection")
+        cur_applied_val = {
+            "Initial Monopolar Review": "Monopolar Review",
+        }.get(
+            str(st.session_state.get(applied_key) or ""),
+            st.session_state.get(applied_key),
+        )
         if (
             cur_preset_val != "Custom Selection"
-            and st.session_state.get(applied_key) == cur_preset_val
+            and cur_applied_val == cur_preset_val
             and "data_summary" in st.session_state
             and expected_mods_key in st.session_state
         ):
@@ -1741,7 +1835,7 @@ class DataView(
             st.session_state[applied_key] = chosen_mode
             avail_set = set(summary_list)
             target_mods: list[str] = []
-            if chosen_mode == "Initial Monopolar Review":
+            if chosen_mode == "Monopolar Review":
                 target_mods = [
                     m
                     for m in (
@@ -1797,6 +1891,17 @@ class DataView(
                     )
                     if m in avail_set
                 ]
+                if any(
+                    m in avail_set
+                    for m in (
+                        "LFP Timeline",
+                        "Chronic LFP Timeline (Trend Logs)",
+                        "LFP Trend Logs",
+                    )
+                ):
+                    st.session_state["LFP_additional_info"] = [
+                        "Adaptive Stimulation Threshold Zone Residency"
+                    ]
             if chosen_mode != "Custom Selection" and target_mods:
                 st.session_state["data_summary"] = list(target_mods)
                 st.session_state["_canonical_stack_order"] = list(target_mods)
@@ -1846,7 +1951,7 @@ class DataView(
             default=(
                 "1-click clinical routine presets auto-configure relevant "
                 "Percept™ data modalities and sub-panels "
-                "(Initial Monopolar Review, Routine Outpatient Follow-Up, "
+                "(Monopolar Review, Routine Outpatient Follow-Up, "
                 "or Closed-Loop Adaptive Deep Brain Stimulation (aDBS) "
                 "Calibration). You can freely add or remove individual "
                 "modalities below afterward."
@@ -2106,6 +2211,127 @@ class DataView(
         st.session_state[ord_key] = list(active_out)
         return active_out
 
+    def _render_additional_info_pills(
+        self,
+        header: str,
+        summary_list: list,
+        key: str,
+        show_header: bool,
+        default: list | None,
+        display_labels: dict[str, str],
+    ) -> list:
+        """Render unified multi-select Additional Information filter chips."""
+        if not summary_list:
+            st.session_state[key] = []
+            return []
+
+        if key in st.session_state and isinstance(st.session_state[key], list):
+            filtered_k = [x for x in st.session_state[key] if x in summary_list]
+            if st.session_state[key] != filtered_k:
+                st.session_state[key] = filtered_k
+
+        if show_header and header:
+            st.markdown(f"##### {tr_text(header)}")
+
+        counts = (
+            self.timeline_lens_counts or {}
+            if key == "LFP_additional_info"
+            else {}
+        )
+        chip_meta = {
+            "Adaptive Stimulation Threshold Zone Residency": (
+                ":material/speed:",
+                "Threshold Residency & Output",
+            ),
+            "Peri-Event LFP Response": (
+                ":material/bolt:",
+                "Peri-Event LFP Response",
+            ),
+            "Circadian Actigraphy Heatmap": (
+                ":material/bedtime:",
+                "Circadian Actigraphy Heatmap",
+            ),
+            "2D Circadian Actigraphy Heatmap": (
+                ":material/bedtime:",
+                "Circadian Actigraphy Heatmap",
+            ),
+            "Patient Event Frequency Snapshot Spectrum (PSD)": (
+                ":material/show_chart:",
+                "Patient Event Frequency Snapshot Spectrum",
+            ),
+            "Patient Event Frequency Snapshot Spectrum": (
+                ":material/show_chart:",
+                "Patient Event Frequency Snapshot Spectrum",
+            ),
+            "Monopolar Review (MCR) & Lead Map": (
+                ":material/tune:",
+                "Monopolar Review & Lead Map",
+            ),
+            "Spectrogram": (
+                ":material/gradient:",
+                "Spectrogram",
+            ),
+            "Scalogram": (
+                ":material/waves:",
+                "Scalogram",
+            ),
+            "Beta Burst & FOOOF Peak Trends": (
+                ":material/ssid_chart:",
+                "Aperiodic (1/f) Peak Fit & Oscillatory Burst Quantification",
+            ),
+            "Target Band Burst & FOOOF Peak Trends": (
+                ":material/ssid_chart:",
+                "Aperiodic (1/f) Peak Fit & Oscillatory Burst Quantification",
+            ),
+            "Cross-Frequency Coupling": (
+                ":material/hub:",
+                "Cross-Frequency Coupling",
+            ),
+        }
+        chip_labels: dict[str, str] = {}
+        for opt in summary_list:
+            meta = chip_meta.get(opt)
+            if meta is not None:
+                icon_tok, short_lbl = meta
+                cnt_v = int(counts.get(opt, 0) or 0)
+                cnt_sfx = f" ({cnt_v})" if cnt_v > 0 else ""
+                chip_labels[opt] = f"{icon_tok} {tr_text(short_lbl)}{cnt_sfx}"
+            else:
+                chip_labels[opt] = tr_text(display_labels.get(opt, str(opt)))
+
+        valid_default = (
+            [x for x in default if x in summary_list]
+            if isinstance(default, list) and key not in st.session_state
+            else None
+        )
+        pill_kwargs = (
+            {"default": valid_default} if valid_default is not None else {}
+        )
+        hdr_lbl = tr_text(header or "View Additional Information")
+        if hasattr(st, "pills"):
+            picked = st.pills(
+                hdr_lbl,
+                options=summary_list,
+                selection_mode="multi",
+                key=key,
+                format_func=chip_labels.__getitem__,
+                label_visibility="collapsed",
+                **pill_kwargs,
+            )
+            return (
+                [x for x in picked if x in summary_list]
+                if isinstance(picked, list)
+                else []
+            )
+        return st.multiselect(
+            hdr_lbl,
+            summary_list,
+            key=key,
+            format_func=chip_labels.__getitem__,
+            label_visibility="collapsed",
+            **pill_kwargs,
+        )
+
     def display_data_selection(
         self,
         header: str,
@@ -2122,6 +2348,9 @@ class DataView(
             "Beta Burst & FOOOF Peak Trends": (
                 "Aperiodic (1/f) Peak Fit & Oscillatory Burst Quantification"
             ),
+            "Target Band Burst & FOOOF Peak Trends": (
+                "Aperiodic (1/f) Peak Fit & Oscillatory Burst Quantification"
+            ),
             "Monopolar Review (MCR) & Lead Map": (
                 "Monopolar Review & Lead Map"
             ),
@@ -2134,6 +2363,17 @@ class DataView(
                 header=header,
                 summary_list=summary_list,
                 show_header=show_header,
+                display_labels=display_labels,
+            )
+        if key == "LFP_additional_info" or key.endswith(
+            "brainsense_additional_info"
+        ):
+            return self._render_additional_info_pills(
+                header=header,
+                summary_list=summary_list,
+                key=key,
+                show_header=show_header,
+                default=default,
                 display_labels=display_labels,
             )
         if key in st.session_state and isinstance(st.session_state[key], list):
@@ -2198,6 +2438,11 @@ class DataView(
         prev_lang = st.session_state.get(prev_lang_key)
         st.session_state[prev_lang_key] = ui_lang
 
+        tz_off_min = self._get_active_display_tz_offset_min()
+        prev_tz_key = f"_aggrid_prev_tz_{key}"
+        prev_tz = st.session_state.get(prev_tz_key)
+        st.session_state[prev_tz_key] = tz_off_min
+
         pre_selected_rows = None
         matched_int_indices = []
         snap_preselect_map = st.session_state.get(
@@ -2205,7 +2450,8 @@ class DataView(
         )
         slot_changed = prev_slot is not None and int(prev_slot) != cur_slot
         lang_changed = prev_lang is not None and str(prev_lang) != ui_lang
-        if slot_changed or lang_changed:
+        tz_changed = prev_tz is not None and int(prev_tz) != tz_off_min
+        if slot_changed or lang_changed or tz_changed:
             active_sel = (
                 st.session_state.get("_active_aggrid_selections", {}) or {}
             ).get(key)
@@ -2359,6 +2605,8 @@ class DataView(
         aggrid_widget_key = (
             base_ag_key if ui_lang == "en" else f"{base_ag_key}_{ui_lang}"
         )
+        if tz_off_min != 0:
+            aggrid_widget_key = f"{aggrid_widget_key}_tz{tz_off_min}"
         ag_slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", aggrid_widget_key).strip("_")[
             :44
         ]
@@ -2440,7 +2688,10 @@ class DataView(
     def _localize_aggrid_options(df, options):
         """Format visible text & ISO timestamps without mutating grid data."""
         ui_lang = get_ui_lang()
+        tz_off_min = DataView._get_active_display_tz_offset_min()
+        tz_badge = format_utc_badge(tz_off_min)
         dev_clk_lbl = tr_text("Device Clock")
+        clk_tip = f"{tz_badge}" if tz_off_min != 0 else f"{dev_clk_lbl} · UTC"
         for column in options.get("columnDefs", []):
             field = column.get("field")
             if field not in df.columns:
@@ -2450,10 +2701,12 @@ class DataView(
             for value in df[field]:
                 if not isinstance(value, str):
                     continue
-                iso_disp = DataView._format_iso_timestamp_display(value)
+                iso_disp = DataView._format_iso_timestamp_display(
+                    value, utc_offset_minutes=tz_off_min
+                )
                 if iso_disp != value:
                     labels[value] = iso_disp
-                    tooltip_labels[value] = f"{iso_disp} ({dev_clk_lbl})"
+                    tooltip_labels[value] = f"{iso_disp} ({clk_tip})"
                 elif ui_lang != "en":
                     loc_val = tr_text(value)
                     if loc_val != value:
@@ -2563,26 +2816,39 @@ class DataView(
             if mod_slug and mod_slug not in str(key).lower()
             else ""
         )
+        tz_off_min = DataView._get_active_display_tz_offset_min()
         df_key = (
             f"df_ro_{key}{mod_sfx}_{data_sig}"
             if ui_lang == "en"
             else f"df_ro_{key}{mod_sfx}_{data_sig}_{ui_lang}"
         )
+        if tz_off_min != 0:
+            df_key = f"{df_key}_tz{tz_off_min}"
         disp_df = df
-        if ui_lang != "en":
+        if ui_lang != "en" or tz_off_min != 0:
             disp_df = df.copy()
             for col_name in disp_df.columns:
                 col_ser = disp_df[col_name]
                 if pd.api.types.is_string_dtype(col_ser.dtype) or (
                     col_ser.dtype == object
                 ):
-                    disp_df[col_name] = col_ser.map(
-                        lambda v: (
-                            tr_text(v, ui_lang)
-                            if isinstance(v, str) and v
-                            else v
-                        )
-                    )
+
+                    def _fmt_ro_cell(
+                        v: Any,
+                        lang_code: str = ui_lang,
+                        off_min: int = tz_off_min,
+                    ) -> Any:
+                        if not isinstance(v, str) or not v:
+                            return v
+                        if off_min != 0 and "T" in v:
+                            iso_d = shift_iso_timestamp_str(
+                                v, offset_minutes=off_min
+                            )
+                            if iso_d != v:
+                                return iso_d
+                        return tr_text(v, lang_code) if lang_code != "en" else v
+
+                    disp_df[col_name] = col_ser.map(_fmt_ro_cell)
         df_kw: dict = {
             "hide_index": True,
             "width": "stretch",
@@ -3078,11 +3344,18 @@ class DataView(
         clinician_notes: str = "",
         model=None,
         ui_state: dict = None,
+        lang: str = None,
+        captured_figures: list = None,
     ) -> bytes:
         """
         Generate a standalone, interactive, read-only HTML clinical report.
         Delegates to ClinicalReportExporter.
         """
+        figs = (
+            captured_figures
+            if captured_figures is not None
+            else getattr(self, "_captured_report_figures", [])
+        )
         return ClinicalReportExporter.generate_readonly_html_report(
             patient_info=patient_info,
             dev_info=dev_info,
@@ -3090,10 +3363,11 @@ class DataView(
             lead_config_info=lead_config_info,
             export_context=export_context,
             clinician_notes=clinician_notes,
-            captured_figures=getattr(self, "_captured_report_figures", []),
+            captured_figures=figs,
             logo_file=self._resolve_asset_path("logo.jpg"),
             model=model,
             ui_state=ui_state,
+            lang=lang,
         )
 
     def display_bottom_export_report_section(self, model, export_context: dict):
@@ -3116,19 +3390,19 @@ class DataView(
         with st.container(border=True):
             exp_hdr = tr(
                 "export.section_header",
-                default="Export Report & Clinical Snapshot",
+                default="Export Summary Report & Session Snapshot",
             )
             st.markdown(f"#### :material/ios_share: {exp_hdr}")
             st.caption(
                 tr(
                     "export.section_caption",
                     default=(
-                        "Save the current configuration, intermediate "
-                        "parameter weights, and active plot data as a "
-                        "**reloadable single-file Snapshot (`.json`)** "
-                        "(deselected dates/records/channels are excluded) or "
-                        "a **Read-Only Interactive HTML Clinical Report "
-                        "(`.html`)**."
+                        "Export either a **reloadable `.json` Session "
+                        "Snapshot** (resumes your exact active selections, "
+                        "Monopolar Contact Review (MCR) weights, and pruned "
+                        "data in CommonSense) or a **standalone interactive "
+                        "`.html` Summary Report** for archiving and offline "
+                        "sharing."
                     ),
                 )
             )
@@ -3150,45 +3424,71 @@ class DataView(
                     )
 
             pat_info = getattr(model, "patient_info", None) or {}
+            prev_owner_id = st.session_state.get("_clinician_notes_owner_id")
+            state_matches_model = is_ui_state_owner_matching_model(
+                st.session_state, model
+            )
+            model_fp = getattr(model, "dataset_fingerprint", None)
+            if model_fp is None:
+                model_fp = getattr(model, "_dataset_fingerprint", None)
             notes_owner_id = (
-                st.session_state.get(KEY_ACTIVE_DATASET_FP),
+                model_fp
+                if model_fp is not None
+                else (
+                    st.session_state.get(KEY_ACTIVE_DATASET_FP)
+                    if state_matches_model
+                    else None
+                ),
                 str(pat_info.get("First Name", "")),
                 str(pat_info.get("Last Name", "")),
                 str(pat_info.get("Patient ID", "")),
             )
-            prev_owner_id = st.session_state.get("_clinician_notes_owner_id")
             if (
-                prev_owner_id is not None
-                and prev_owner_id != notes_owner_id
-                and not st.session_state.get(
-                    "_snapshot_hydration_first_pass", False
-                )
-            ):
+                prev_owner_id is not None and prev_owner_id != notes_owner_id
+            ) or not state_matches_model:
                 st.session_state["export_report_clinician_notes"] = (
                     default_notes or ""
                 )
+                st.session_state.pop("_active_aggrid_selections", None)
+                for k_stale in [
+                    k
+                    for k in list(st.session_state.keys())
+                    if isinstance(k, str) and is_patient_scoped_ui_state_key(k)
+                ]:
+                    st.session_state.pop(k_stale, None)
+                if model_fp is not None:
+                    st.session_state[KEY_ACTIVE_DATASET_FP] = model_fp
+                else:
+                    st.session_state.pop(KEY_ACTIVE_DATASET_FP, None)
             st.session_state["_clinician_notes_owner_id"] = notes_owner_id
 
-            clinician_notes = st.text_input(
-                tr(
-                    "export.notes_label",
-                    default=(
-                        "Optional Clinician Snapshot Note (embedded in "
-                        "Snapshot JSON & HTML Report):"
+            if "export_report_clinician_notes" not in st.session_state:
+                st.session_state["export_report_clinician_notes"] = (
+                    default_notes or ""
+                )
+
+            clinician_notes = str(
+                st.text_area(
+                    tr(
+                        "export.notes_label",
+                        default=(
+                            ":material/edit_note: Optional Session & Follow-Up "
+                            "Notes (embedded in Session Snapshot & Summary "
+                            "Report):"
+                        ),
                     ),
-                ),
-                value=st.session_state.get(
-                    "export_report_clinician_notes", default_notes
-                ),
-                key="export_report_clinician_notes",
-                placeholder=tr(
-                    "export.notes_placeholder",
-                    default=(
-                        "e.g., Left STN 18 Hz beta peak suppressed during "
-                        "adaptive stimulation at 2.4 mA; clean segment "
-                        "12–48 s selected."
+                    key="export_report_clinician_notes",
+                    height=92,
+                    placeholder=tr(
+                        "export.notes_placeholder",
+                        default=(
+                            "e.g., Left STN 18 Hz beta peak suppressed during "
+                            "adaptive stimulation at 2.4 mA; clean segment "
+                            "12–48 s selected."
+                        ),
                     ),
-                ),
+                )
+                or ""
             )
 
             pat_last = (
@@ -3208,39 +3508,46 @@ class DataView(
                 )
             )
 
+            def _capture_packet(cur_model, cur_ctx) -> dict:
+                return ClinicalReportExporter.capture_detached_export_packet(
+                    model=cur_model,
+                    export_context=cur_ctx,
+                    session_state_mapping=st.session_state,
+                    clinician_notes=clinician_notes,
+                    captured_figures=getattr(
+                        self, "_captured_report_figures", None
+                    ),
+                )
+
+            packet_box = {"packet": _capture_packet(model, export_context)}
+
+            def _refresh_packet(cur_model, cur_ctx) -> None:
+                packet_box["packet"] = _capture_packet(cur_model, cur_ctx)
+
+            self._active_export_refresh_fn = _refresh_packet
+
             def _deferred_snapshot_json() -> bytes:
-                ui_state = self._collect_exportable_ui_state()
-                aggrid_rows = st.session_state.get(
-                    "_active_aggrid_selections", {}
-                )
-                live_notes = str(
-                    st.session_state.get(
-                        "export_report_clinician_notes", clinician_notes
-                    )
-                    or ""
-                )
-                return model.build_snapshot_export_bytes(
-                    export_context,
-                    ui_state=ui_state,
-                    aggrid_selected_rows=aggrid_rows,
-                    clinician_notes=live_notes,
+                pkt = packet_box["packet"]
+                return pkt["model"].build_snapshot_export_bytes(
+                    pkt["export_context"],
+                    ui_state=pkt["ui_state"],
+                    aggrid_selected_rows=pkt["aggrid_selected_rows"],
+                    clinician_notes=pkt["clinician_notes"],
                 )
 
             def _deferred_html_report() -> bytes:
-                live_notes = str(
-                    st.session_state.get(
-                        "export_report_clinician_notes", clinician_notes
-                    )
-                    or ""
-                )
+                pkt = packet_box["packet"]
                 return self.generate_readonly_html_report(
-                    model.patient_info,
-                    model.dev_info,
-                    model.akku_info,
-                    model.lead_config_info,
-                    export_context,
-                    clinician_notes=live_notes,
-                    model=model,
+                    pkt["patient_info"],
+                    pkt["dev_info"],
+                    pkt["akku_info"],
+                    pkt["lead_config_info"],
+                    pkt["export_context"],
+                    clinician_notes=pkt["clinician_notes"],
+                    model=pkt["model"],
+                    ui_state=pkt["ui_state"],
+                    lang=pkt["ui_lang"],
+                    captured_figures=pkt["captured_figures"],
                 )
 
             col_dl1, col_dl2 = st.columns(2)
@@ -3249,7 +3556,7 @@ class DataView(
                     label=tr(
                         "export.btn_snapshot_json",
                         default=(
-                            ":material/download: Export Report Snapshot "
+                            ":material/download: Export Session Snapshot "
                             "(.json — Reloadable in App)"
                         ),
                     ),
@@ -3263,10 +3570,10 @@ class DataView(
                     help=tr(
                         "export.btn_snapshot_help",
                         default=(
-                            "Downloads a single-file JSON snapshot containing "
-                            "your current selections, weights, and active plot "
-                            "data. Upload this file back into the app anytime "
-                            "to resume."
+                            "Downloads a single-file JSON session snapshot "
+                            "containing your current selections, weights, and "
+                            "active plot data. Upload this file back into the "
+                            "app anytime to resume."
                         ),
                     ),
                 )
@@ -3275,7 +3582,7 @@ class DataView(
                     label=tr(
                         "export.btn_html_report",
                         default=(
-                            ":material/description: Export Read-Only Clinical "
+                            ":material/description: Export Read-Only Summary "
                             "Report (.html)"
                         ),
                     ),
@@ -3288,9 +3595,9 @@ class DataView(
                     help=tr(
                         "export.btn_html_help",
                         default=(
-                            "Downloads a standalone interactive HTML report "
-                            "showing the exact visualizations and locked "
-                            "configuration badges."
+                            "Downloads a standalone interactive HTML summary "
+                            "report showing the exact visualizations and "
+                            "locked configuration badges."
                         ),
                     ),
                 )
@@ -3316,18 +3623,34 @@ class DataView(
                 tr(
                     "export.emr_expander",
                     default=(
-                        ":material/content_paste: Copy Parameter Summary "
-                        "(EN / DE / 中文)"
+                        ":material/content_paste: Data Summary (EN / DE / 中文)"
                     ),
                 ),
                 expanded=False,
             ):
-                emr_lang_choice = st.radio(
-                    tr("export.emr_lang_label", default="Summary Language:"),
-                    options=emr_opts,
-                    horizontal=True,
-                    key="export_report_emr_lang",
-                )
+                lang_col, edit_col = st.columns([8, 4])
+                with lang_col:
+                    emr_lang_choice = st.radio(
+                        tr(
+                            "export.emr_lang_label",
+                            default="Summary Language:",
+                        ),
+                        options=emr_opts,
+                        horizontal=True,
+                        key="export_report_emr_lang",
+                    )
+                with edit_col:
+                    draft_enabled = bool(
+                        st.toggle(
+                            tr_text("Edit Summary Draft"),
+                            key=KEY_DATA_SUMMARY_DRAFT_ENABLED,
+                            help=tr_text(
+                                "Unlock an editable wrapped draft of the Data "
+                                "Summary before copying or exporting; disable "
+                                "or click Reset to return to live sync."
+                            ),
+                        )
+                    )
                 choice_str = str(emr_lang_choice or "")
                 if choice_str.startswith("DE"):
                     emr_lang_code = "DE"
@@ -3335,7 +3658,7 @@ class DataView(
                     emr_lang_code = "ZH"
                 else:
                     emr_lang_code = "EN"
-                ui_state_now = self._collect_exportable_ui_state()
+                ui_state_now = packet_box["packet"]["ui_state"]
                 if emr_lang_code in ("DE", "ZH") and hasattr(
                     model, "generate_emr_clinical_note"
                 ):
@@ -3355,18 +3678,93 @@ class DataView(
                         )
                     )
                     emr_txt = emr_bundle.get("emr_plain_text", "")
-                st.caption(
-                    tr(
-                        "export.emr_copy_caption",
-                        default=(
-                            "Click the copy icon in the top-right corner of "
-                            "the box below to copy active stimulation, "
-                            "sensing, and impedance parameters into your "
-                            "clinical notes."
-                        ),
+                live_hash = compute_text_digest(emr_txt)
+                if not draft_enabled:
+                    draft_cleared = False
+                    for dk in (
+                        KEY_DATA_SUMMARY_DRAFT_TEXT,
+                        KEY_DATA_SUMMARY_DRAFT_BASE_HASH,
+                        KEY_DATA_SUMMARY_DRAFT_LANG,
+                    ):
+                        if st.session_state.pop(dk, None) is not None:
+                            draft_cleared = True
+                    st.caption(
+                        tr(
+                            "export.emr_copy_caption",
+                            default=(
+                                "Live-synced across all modalities. Click the "
+                                "copy icon in the top-right corner below to "
+                                "paste into clinical notes."
+                            ),
+                        )
                     )
-                )
-                st.code(emr_txt, language="text")
+                    st.code(emr_txt, language="text", wrap_lines=True)
+                    if draft_cleared:
+                        _refresh_packet(model, export_context)
+                else:
+                    draft_seeded = False
+                    if not str(
+                        st.session_state.get(KEY_DATA_SUMMARY_DRAFT_TEXT) or ""
+                    ).strip():
+                        st.session_state[KEY_DATA_SUMMARY_DRAFT_TEXT] = emr_txt
+                        st.session_state[KEY_DATA_SUMMARY_DRAFT_BASE_HASH] = (
+                            live_hash
+                        )
+                        st.session_state[KEY_DATA_SUMMARY_DRAFT_LANG] = (
+                            emr_lang_code
+                        )
+                        draft_seeded = True
+
+                    def _reset_summary_draft() -> None:
+                        st.session_state[KEY_DATA_SUMMARY_DRAFT_TEXT] = ""
+                        st.session_state.pop(
+                            KEY_DATA_SUMMARY_DRAFT_BASE_HASH, None
+                        )
+                        st.session_state.pop(KEY_DATA_SUMMARY_DRAFT_LANG, None)
+
+                    dr_c1, dr_c2 = st.columns([8.5, 3.5])
+                    draft_stale = (
+                        st.session_state.get(KEY_DATA_SUMMARY_DRAFT_BASE_HASH)
+                        != live_hash
+                        or str(
+                            st.session_state.get(KEY_DATA_SUMMARY_DRAFT_LANG)
+                            or emr_lang_code
+                        )
+                        != emr_lang_code
+                    )
+                    with dr_c1:
+                        if draft_stale:
+                            st.caption(
+                                tr_text(
+                                    ":material/sync_problem: Underlying data "
+                                    "or notes changed since this draft was "
+                                    "opened — click Reset to Live Sync to "
+                                    "refresh."
+                                )
+                            )
+                        else:
+                            st.caption(
+                                tr_text(
+                                    ":material/edit_note: Manual Draft active "
+                                    "(text wraps automatically and embeds in "
+                                    "HTML export)."
+                                )
+                            )
+                    with dr_c2:
+                        st.button(
+                            tr_text(":material/sync: Reset to Live Sync"),
+                            key="_data_summary_draft_reset_btn",
+                            on_click=_reset_summary_draft,
+                            width="stretch",
+                        )
+                    st.text_area(
+                        tr_text("Editable Data Summary Draft"),
+                        key=KEY_DATA_SUMMARY_DRAFT_TEXT,
+                        height=320,
+                        label_visibility="collapsed",
+                    )
+                    if draft_seeded:
+                        _refresh_packet(model, export_context)
 
 
 def _bind_view_mixins_to_facade() -> None:

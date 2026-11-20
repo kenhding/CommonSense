@@ -13,7 +13,7 @@ An intuitive clinical visualization, signal processing, and longitudinal analyti
     - [3-Visit Demo Dataset Tour](docs/getting-started/demo-tour.md)
     - [User Manual](docs/clinical-manual/workspace-and-upload.md) ([Chronic LFP & aDBS](docs/clinical-manual/chronic-lfp-and-adbs.md) · [250 Hz Streaming & Denoising](docs/clinical-manual/streaming-and-titration.md) · [Directional MCR & Impedance](docs/clinical-manual/directional-mcr-and-impedance.md) · [Reports & Accessibility](docs/clinical-manual/reports-and-accessibility.md))
     - [FAQ & Design Rationale](docs/faq.md)
-    - [Signal Physics, Algorithms & Benchmarks](docs/technical/methods-and-validation.md) · [Architecture & Diagnostics](docs/technical/architecture-and-ui.md) · [Core DSP Reference](docs/technical/dsp-reference.md)
+    - [Signal Physics, Algorithms & Benchmarks](docs/technical/methods-and-validation.md) · [Architecture & Diagnostics](docs/technical/architecture-and-ui.md) · [Python Toolbox & Agent SDK](docs/technical/python-toolbox-and-api.md) · [API Reference](docs/api/index.md)
 
 To build or preview the Read the Docs site locally (`MkDocs Material`):
 ```bash

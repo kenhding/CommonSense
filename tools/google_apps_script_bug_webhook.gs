@@ -10,7 +10,8 @@
  *   - `FALLBACK_EMAIL` : e.g. `Hao.ding@acm.org` (used if GitHub API is unreachable)
  */
 
-var MAX_PAYLOAD_BYTES = 32768;
+var MAX_PAYLOAD_BYTES = 262144;
+var MAX_GITHUB_BODY_CHARS = 62000;
 var MAX_REQUESTS_PER_MINUTE = 12;
 var EXPECTED_SCHEMA = "commonsense_bug_report_v1";
 
@@ -473,7 +474,10 @@ function doPost(e) {
     }
     var rawText = String(e.postData.contents);
     if (rawText.length > MAX_PAYLOAD_BYTES) {
-      return _jsonResponse({ ok: false, error: "Diagnostic payload exceeds 32 KB limit." });
+      return _jsonResponse({
+        ok: false,
+        error: "1-Click bug report was not sent because the diagnostic payload exceeds the relay size limit. Please use 'Report via Email App' or 'Download Diagnostic (.json)' and email the file instead."
+      });
     }
 
     var report = JSON.parse(rawText);
@@ -500,6 +504,9 @@ function doPost(e) {
 
     var title = _sanitizeUntrustedMarkdown("[" + safeReportId + "] " + panel + ": " + excType);
     var markdownBody = _sanitizeUntrustedMarkdown(String(report.markdown_body || rawText));
+    if (markdownBody.length > MAX_GITHUB_BODY_CHARS) {
+      markdownBody = markdownBody.substring(0, MAX_GITHUB_BODY_CHARS) + "\n\n_(Truncated to fit GitHub Issue limit)_";
+    }
 
     if (token && repo.indexOf("/") !== -1) {
       var existing = _findExistingOpenIssue(repo, token, safeReportId);

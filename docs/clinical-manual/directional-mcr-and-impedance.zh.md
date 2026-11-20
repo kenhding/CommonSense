@@ -7,8 +7,12 @@
 ## 1. 方向性单极触点审查（`MCR`）— 四标签页工作台与空间投影方法
 
 ### 在 CommonSense 中交互使用 `MCR`
-1. 在 **选择数据模态** 下打开 **`BrainSense Survey`**（或 **`Indefinite Streaming`** / **`Calibration Tests`**）——或直接点击 `临床门诊工作流预设` 栏中的 **`首次单极程控筛查`**——随后在 **展开进阶电生理分析面板** 下勾选 **`单极触点排序 (MCR) 与三维电极图`**。*（在 `BrainSense Survey` 模式下，开启 **`自动关联勾选同侧完整 3 轮 BrainSense Survey 记录`** 会自动将同侧连续 3 个 `Survey 轮次` 整合为完整的单侧半球 `15 通道` 双极导联组合。）*
-2. **顶部 `目标频段与评估范围` 弹出面板：** 选择 **目标振荡频段**（界面默认 `Beta 13–30 Hz`，或切换至与 Strelow 2022 / Busch 2023 / Behnke 2025 一致的 `扩展 Beta 13–35 Hz`、`Theta–Alpha 4–12 Hz`、`Theta 4–8 Hz`、`窄带精细 Gamma 60–90 Hz` 及 `自定义频段 Hz`）、**空间投影方法**（支持跨所有适用方向性方法的 **`方法一致性`**、**`Behnke 逆平方投影 (1/d², 2025)`**、**`Strelow 距离加权 Beta 估计 (1/d, 2022)`**、**`Busch 逐频点比值投影 (2023)`**，或面向四环电极与纯环层筛查的 **`环形触点排序（Strelow 派生端点 1/d）`**），以及 **核心触点排序指标**（默认采用基于 **非周期（`1/f`）与谱峰拟合**［`FOOOF` / `specparam`，Donoghue et al., *Nat. Neurosci.* 2020；可选配 `ms-specparam` **BIC 谱峰模型优选**，Wilson et al., *Imaging Neurosci.* 2024］提取的周期峰显著度——以高于 `1/f` 背景的临床分贝 `dB`［`1.0 dB = 0.10` `log10` 单位］度量——也可切换为 `原始频段总功率 Raw Band Power`）。
+1. 在 **选择数据模态** 下打开 **`BrainSense Survey`**（或 **`Indefinite Streaming`** / **`Calibration Tests`**）——或直接点击 `临床门诊工作流预设` 栏中的 **`单极程控筛查`**——随后在 **展开进阶电生理分析面板** 下勾选 **`单极触点排序 (MCR) 与三维电极图`**。*（在 `BrainSense Survey` 模式下，开启 **`自动关联勾选同侧完整 3 轮 BrainSense Survey 记录`** 会自动将同侧连续 3 个 `Survey 轮次` 整合为完整的单侧半球 `15 通道` 双极导联组合。）*
+2. **双栏范围优先 MCR 工具栏（`触点评估范围 Contact Scope` + `:material/tune: 生物标志物与精调 Biomarker & Tune`）：**
+    - **`触点评估范围` 分段切换器：** 在 **`6 分段 (1A–2C)`**（`3` 种已发表方向性方法 -> `/3` 一致性，挂载 `lead_1_3_3_1_directional.svg`）与 **`4 环 (0–3)`**（在 `1-3-3-1` 电极上同样挂载 `360°` 全向 `lead_4_ring_omni.svg` 示意图；关闭扩展时为 `Strelow Ring` + `Muller 2025` **`/2`** 一致性，开启 **`实验性方法扩展`** 时动态升为 **`/3 (含实验性扩展)`**）之间清晰切换。
+    - **`:material/tune: 生物标志物与精调` 弹出面板：** 配置 **目标振荡频段**（`Beta 13–30 Hz`、`扩展 Beta 13–35 Hz`、`Theta–Alpha 4–12 Hz`、`Theta 4–8 Hz`、`窄带精细 Gamma 60–90 Hz` 或 `自定义频段 Hz`）、**核心排序指标**（高于 `1/f` 背景的 `FOOOF` 周期峰显著度 `dB`［支持 `ms-specparam` **BIC 谱峰模型优选**］、`Raw Band Power` 或 `长簇发占比 %`）、**实验性方法扩展** 开关（默认关闭）及可选单一方法覆盖。*（仅勾选单轮方向性记录 `Pass 2` 时，Strelow 自动切换为 `horizontal_only_2026`。）*
+
+- **跨随访变化量（`ΔΩ`）：** *(见第 4 节)*
 3. **临床单极触点审查摘要卡片：** 一屏速览 **`排名 #1 候选触点`**、**`排名 #2 备选触点`**、**`滑窗稳定性与方法一致性`**（当已发表方向性方法达成共识时展示 `3/3 方法在 #1 上一致` 或 `2/3 方法在 #1 上一致`；当各方法出现 `1/1/1` 分歧、在 `#1` 上并列最高或未检出显著周期性 Beta 峰时明确标示 `无触点共识`、`并列第 #1` 或 `无法判定`，绝不静默切换为 `LZC` 或虚构合成平均胜出触点）、**`三维电生理质心与方向性电流分流比例（5% 程控步长）`**（沿电极杆的轴向深度 `z_CoG`［`mm`］及跨越 `0° / 120° / 240°` 的方位角 `θ_CoG`）、**`同轮次偶极子与网络同步检验`**（`180° 相位反转` 极性倒置与抗容积传导的 `同轮次 wPLI`［Vinck et al., 2011］，并独立提供探索性 `Lempel–Ziv 复杂度 [LZC]` 时域参考［Darcy et al., 2022; Lempel & Ziv, 1976］），以及 **`Medtronic Percept™ 程控平板刺激与感知配对建议`** 徽章。
 4. **四标签页交互式工作台：**
     - **标签页 1（`三维电极示意图与综合排序`）：** 交互检视 **三维 SenSight™ `1-3-3-1` 或四环 `4-Ring` 电极图** + **轴位 `120°` 横截面方位盘**（内置 **`方法一致性` / `Strelow` / `Busch` / `Behnke` / `环形触点排序`** 切换器），查阅临床触点排序表（未参与方向性评估的外端环 `0`、`3` 显式标为 `N/A`），或展开 **`床旁临床治疗窗（mA）与副作用融合评估`** 将 LFP 得分与床旁观察到的起效/副作用 `mA` 阈值融合排序。
@@ -18,7 +22,7 @@
 
 <figure class="cs-figure">
   <div class="cs-figure__canvas">
-    <img src="../../assets/figures/mcr_directional_lead.svg" alt="SenSight 1-3-3-1 方向性单极触点排序与轴位横截面方位图" style="max-width: 620px;">
+    <img src="../../../assets/figures/mcr_directional_lead.svg" alt="SenSight 1-3-3-1 方向性单极触点排序与轴位横截面方位图" style="max-width: 620px;">
   </div>
   <figcaption>
     <strong>图 1 · 三维方向性单极触点排序与轴位方位映射图（SenSight™ <code>1-3-3-1</code>）。</strong>
@@ -35,7 +39,9 @@
 | **Strelow 距离加权 Beta 估计（`1/d`，2022）** | 仅对直接包含方向性分段 \(c \in \{1A,\dots,2C\}\) 的方向性双极通道执行端点 `1/d` 加权平均 \(S_c = \sum_{b \ni c} (P_b / d_b) / \sum_{b \ni c} (1 / d_b)\)（水平弦长采用精确圆柱几何 `0.65·√3 ≈ 1.126 mm`；对应其空间触点加权投影步骤，而非完整的分层 `DETEC` 谱峰筛选流程；外端环 `0, 3` 标为 `N/A`）。 | Strelow et al., *Brain Sci.* (2022) 式 1 及 OSF MATLAB（`osf.io/94yfw/`） |
 | **Busch 逐频点比值投影（`纵向 × 侧翼环`，2023）** | 仅对 `6` 枚方向性分段（`1A–2C`，外端环 `0, 3` 不赋分标为 `N/A`）逐频点计算纵向分段对相对占比与侧翼环功率谱的乘积并在频段内取均值：\(S_{L,d} = \operatorname{mean}_{f \in \text{band}}\!\left[\frac{P_{1d\text{–}2d}(f)}{\frac{1}{3}\sum_{q \in \{A,B,C\}} P_{1q\text{–}2q}(f)} \cdot P_{\text{ring}(L)}(f)\right]\)，其中 \(\text{ring}(1) = 0\text{–}2\)、\(\text{ring}(2) = 1\text{–}3\)（严格要求具备全部 `5` 条构成通道）。 | Busch et al., *Mov. Disord.* (2023) |
 | **环形触点排序（`Strelow 派生端点 1/d`）** | 在全向环形双极对（`0:{01,02,03}`、`1:{01,12,13}`、`2:{02,12,23}`、`3:{03,13,23}`）上按具体电极中心间距（`B33005`/`3389` 为 `2.0 mm`，`B33015`/`3387` 为 `3.0 mm`，`3391` 为 `7.0 mm`）执行端点 `1/d` 加权平均 \(S_r = \sum_{b \ni r} (P_b / d_b) / \sum_{b \ni r} (1 / d_b)\)。 | Strelow et al., *Brain Sci.* (2022) 式 1 环层端点公式 |
-| **方法一致性** | 跨所有适用的已发表方向性方法（`Strelow 2022`、`Busch 2023`、`Behnke 2025`）对比排名首位的方向性触点，绝不计算人工合成平均得分：报告规范化 `agreement.status` 契约状态码（`unanimous`、`majority`、`available_unanimous`、`single_method`、`single_method_tied`、`no_consensus` 或 `unavailable`）以及独立的本地化 `presentation_label` 展示标签（`3/3 methods agree`、`2/3 methods agree`、`2/2 available methods agree`、`No contact consensus`、`Single-method estimate`、`Estimate unavailable`）。 | CommonSense 跨方法一致性审查 |
+| **Muller 模式匹配环形触点估计（`4 环，2025`）** | 基于完整 6 组环形双极对（`01, 02, 03, 12, 13, 23`），结合方法 1（`Arr3`，共享环 \(r\) 的 3 个双极通道均值）与方法 2（`Arr4`，环 `1` 的包围对 `0–2` 与环 `2` 的包围对 `1–3`）按逐元素最大值合成 \(\text{Arr\_tot} = \max(\text{Arr3}, \text{Arr4})\)，并同步提供在线优选与排除决策树。 | Muller et al., *npj Parkinson's Dis.* (2025) 图 4–5 及 OSF MATLAB（`osf.io/j9v24/`） |
+| **方法一致性** | 在当前激活触点全集内严格按 `1:1` 评估适用方法共识（`6 分段` 为 `Behnke 2025`、`Strelow 2022`、`Busch 2023` -> `/3`；`4 环` 为 `Strelow Ring`、`Muller 2025` -> `/2`），绝不跨触点集广播名次：报告规范化 `agreement.status` 状态码（`unanimous`、`majority`、`available_unanimous`、`single_method`、`single_method_tied`、`no_consensus` 或 `unavailable`）与本地化 `presentation_label` 标签。 | CommonSense 跨方法一致性审查 |
+| **Behnke 衍生归一化环形层级估计（实验性）** *（通过默认关闭的 `实验性方法扩展` 开关启用）* | 在 3 组相邻环双极对（`01, 12, 23`）上向 4 个环形层级（`0, 1, 2, 3`）执行逐行归一化双极中点距离平方反比投影 \(S_c = \sum_{i \in \{01,12,23\}} \alpha_{c,i} P_i\)（`μV²/Hz`）。关闭时不参与投票；开启时仅动态加入 **`4 环 (0–3)`** 模式（分母由 `/2` 升为 `/3 (含实验性扩展)`），绝不混入 `6 分段 (1A–2C)`。 | CommonSense 研究扩展（`commonsense_behnke_derived_ring3_normalized_v1`）；**尚未建立临床有效性证据** |
 
 ---
 
@@ -72,6 +78,22 @@
 
 - **软件阻抗复核标记：** 默认分类将 `< 250 Ω` 标为低阻抗，将 `> 3,000 Ω` 至 `4,000 Ω` 标为阻抗偏高，将 `> 4,000 Ω` 标为高阻抗；若导出文件中提供短路阈值元数据，可自动覆盖默认值。当前激活的刺激/感知触点与未启用触点分开列示。这些属于软件辅助复核分类，并非通用设备诊断限值，也不能单凭此确认短路或断路。
 - **跨随访变化量（`ΔΩ`）：** 交互式轨迹表高亮标出 `|ΔZ| >= 400 Ω` 的纵向漂移，其偏高关注标记自 `3,000 Ω` 起启用；独立的旧版纵向报告辅助函数则采用 `500 Ω` 漂移阈值。请结合 `Groups A–D` 参数历史一并复核这些标记。
+
+---
+
+## 5. `MCR` 与阻抗核心参数参考表（`dsp/monopolar_review.py` 与 `dsp/device_lead.py`）
+
+| 参数名称 | 默认值 | 单位 / 可选项 | 临床与算法作用 |
+|---|---|---|---|
+| `contact_scope` | `"auto"` | `"auto"`, `"directional_6"`, `"ring_4"` | 切换 `6 分段 (1A–2C)`（`/3`）与 `4 环 (0–3)`（`/2` 或启用扩展后 `/3`）。 |
+| `method` | `"comparison"` | `"comparison"`, `"behnke"`, `"strelow"`, `"busch"`, `"strelow_ring"`, `"muller_ring"`, `"behnke_ring_normalized"` | 多方法一致性共识（`"comparison"`）或指定单一算法覆盖。 |
+| `feature_mode` | `"fooof_periodic_13_30"` | `"fooof_periodic_13_30"`, `"fooof_periodic_13_35"`, `"raw_beta"`, `"burst_long_pct"`, `"complexity_fallback"` | 投影至单极触点的双极频谱或时域特征。 |
+| `freq_band` | `(13.0, 30.0)` | `(f_low, f_high) Hz` | 目标振荡频段（选择 `fooof_periodic_13_35` 时为 `(13.0, 35.0)`）。 |
+| `experimental_extensions_enabled` | `False` | `bool` | 启用与当前模式兼容的实验性扩展（`ring_4` 下启用 `behnke_ring_normalized`，分母 `/2 -> /3`）。 |
+| `strelow_variant` | `"endpoint_all"` | `"endpoint_all"`, `"horizontal_only_2026"` | 使用全部端点分段对或仅限同层水平分段对（单轮 `Pass 2` 自动回退）。 |
+| `window_sec` / `step_sec` | `4.0` / `1.0` | `秒` | `top1_stability_pct` 时间稳定性评估的滑动窗口长度与步长。 |
+| `min_peak_height` / `max_n_peaks` | `0.08` / `3` | `log10`（`0.8 dB`） / `int` | `FOOOF` 周期峰检出下限与每通道最大高斯峰数。 |
+| `阻抗复核阈值` | `< 250`, `3,000–4,000`, `> 4,000`, `|ΔZ| >= 400` | `Ω` | 低阻抗、偏高、高阻抗及跨随访漂移标记阈值。 |
 
 ---
 

@@ -31,10 +31,13 @@ DEMO_OUT_DIR = APP_DIR / "demo_data"
 SOURCE_RECORDING_FIDS = {
     "survey": ("cohort_a", "18534ad8db"),
     "indefinite": ("cohort_b", "d9d0d6f302"),
-    "titration": ("cohort_a", "1cef14d767"),
-    "ecg": ("cohort_a", "f8e486e8d5"),
-    "adbs": ("cohort_a", "5bd7faf71a"),
-    "alias145": ("cohort_a", "0512a7da3a"),
+    # Visit 2 streaming sources: curated 12 unilateral SenSight B33005 streams
+    # preserved from demo_visit2_titration_calibration.json when present (with
+    # v2_lr_beta + v2_clean_ecg retained for clean-room fallback regeneration):
+    # - v2_clean_ecg[1]: 167.5s 75.7 bpm QRS (-66.2% PATS, 0.06dB low-freq hump)
+    "v2_lr_beta": ("cohort_a", "653b58be01"),
+    "v2_clean_ecg": ("cohort_a", "7d7e366f61"),
+    "v2_cal_clean": ("cohort_a", "cf37b819ca"),
     # Single longitudinal bilateral STN (LEAD_B33005) recording series across
     # V1-V3 (constant 1-3 @ 19.53 Hz bilateral sensing across visits):
     "real_v1_cdbs": ("cohort_a", "9e23f194f3"),
@@ -710,7 +713,7 @@ def _build_v2_chronic_data(
     list[dict[str, Any]],
     dict[str, Any],
 ]:
-    """Build Visit 2 (Apr 01-15): 3.4d cDBS run-in -> 11.2d initial aDBS."""
+    """Build Visit 2 (Apr 01-15): 3.4d cDBS run-in -> 10.7d initial aDBS."""
     v2_roles = (
         "real_v1_cdbs",
         "real_v2_act_d1",
@@ -789,6 +792,28 @@ def _build_v2_chronic_data(
     v2_groups_post = _replace_group_a_with_cdbs(
         v2_base_groups, cdbs_group_a, "GroupIdDef.GROUP_D"
     )
+
+    def _with_right_adbs_limits(
+        groups_list: list[dict[str, Any]],
+        upper_ma: float,
+        suspend_ma: float,
+    ) -> list[dict[str, Any]]:
+        updated = copy.deepcopy(groups_list)
+        for grp in updated:
+            if grp.get("GroupId") != "GroupIdDef.GROUP_D":
+                continue
+            sc_list = (grp.get("ProgramSettings") or {}).get(
+                "SensingChannel"
+            ) or []
+            for ch in sc_list:
+                if "Right" in str(ch.get("HemisphereLocation") or ""):
+                    ch["UpperLimitInMilliAmps"] = upper_ma
+                    ch["SuspendAmplitudeInMilliAmps"] = suspend_ma
+        return updated
+
+    v2_groups_initial_adbs = _with_right_adbs_limits(
+        v2_groups_post, upper_ma=3.3, suspend_ma=2.3
+    )
     v2_groups_clean = _sanitize_real_groups(
         {"Initial": v2_groups_pre, "Final": v2_groups_post},
         force_cdbs=False,
@@ -800,8 +825,12 @@ def _build_v2_chronic_data(
                 "Groups": copy.deepcopy(v2_groups_post),
             },
             {
-                "SessionDate": "2025-04-04T16:24:00Z",
+                "SessionDate": "2025-04-05T10:00:00Z",
                 "Groups": copy.deepcopy(v2_groups_post),
+            },
+            {
+                "SessionDate": "2025-04-04T16:24:00Z",
+                "Groups": copy.deepcopy(v2_groups_initial_adbs),
             },
             {
                 "SessionDate": "2025-03-31T21:50:00Z",
@@ -990,6 +1019,15 @@ def _build_v3_chronic_data(
     v3_init_groups = _replace_group_a_with_cdbs(
         v3_raw_groups, cdbs_group_a, "GroupIdDef.GROUP_D"
     )
+    v3_groups_early_july = copy.deepcopy(v3_init_groups)
+    for grp in v3_groups_early_july:
+        if grp.get("GroupId") != "GroupIdDef.GROUP_D":
+            continue
+        sc_list = (grp.get("ProgramSettings") or {}).get("SensingChannel") or []
+        for ch in sc_list:
+            if "Right" in str(ch.get("HemisphereLocation") or ""):
+                ch["UpperLimitInMilliAmps"] = 2.8
+                ch["SuspendAmplitudeInMilliAmps"] = 2.3
     v3_groups = _sanitize_real_groups(
         {
             "Initial": copy.deepcopy(v3_init_groups),
@@ -1004,8 +1042,12 @@ def _build_v3_chronic_data(
                 "Groups": copy.deepcopy(v3_init_groups),
             },
             {
-                "SessionDate": "2025-06-30T21:50:00Z",
+                "SessionDate": "2025-07-12T00:00:00Z",
                 "Groups": copy.deepcopy(v3_init_groups),
+            },
+            {
+                "SessionDate": "2025-06-30T21:50:00Z",
+                "Groups": copy.deepcopy(v3_groups_early_july),
             },
         ],
         force_cdbs=False,
@@ -1374,108 +1416,107 @@ def build_all_demo_files(
     v2_bs_td: list[dict[str, Any]] = []
     v2_bs_lfp: list[dict[str, Any]] = []
 
-    # Stream 1a (2025-04-15T10:05:00.000Z): 7-Step Left STN Dose-Response Ramp
-    tit_td0, tit_dur0 = _slice_td_at_packet_boundary(
-        sources["titration"]["BrainSenseTimeDomain"][0],
-        max_samples=62750,
-        new_first_dt="2025-04-15T10:05:00.000Z",
-    )
-    tit_lfp0 = _slice_paired_lfp(
-        sources["titration"]["BrainSenseLfp"][0],
-        max_duration_sec=tit_dur0,
-        new_first_dt="2025-04-15T10:05:00.000Z",
-    )
-    v2_bs_td.append(tit_td0)
-    v2_bs_lfp.append(tit_lfp0)
+    def _scope_lfp_to_hemi(
+        lfp_rec: dict[str, Any], channel_name: str, hemi: str
+    ) -> dict[str, Any]:
+        out = copy.deepcopy(lfp_rec)
+        out["Channel"] = channel_name
+        other = "Right" if hemi == "Left" else "Left"
+        snap = out.get("TherapySnapshot")
+        if isinstance(snap, dict):
+            snap.pop(other, None)
+        cleaned_pts: list[dict[str, Any]] = []
+        for pt in out.get("LfpData") or []:
+            if isinstance(pt, dict) and hemi in pt:
+                pt_copy = dict(pt)
+                pt_copy.pop(other, None)
+                cleaned_pts.append(pt_copy)
+        out["LfpData"] = cleaned_pts
+        return out
 
-    # Stream 1b (2025-04-15T10:09:30.000Z): 7-Step Right STN Dose-Response Ramp
-    tit_td_r, tit_dur_r = _slice_td_at_packet_boundary(
-        sources["titration"]["BrainSenseTimeDomain"][6],
-        max_samples=78750,
-        new_first_dt="2025-04-15T10:09:30.000Z",
+    existing_v2_path = DEMO_OUT_DIR / "demo_visit2_titration_calibration.json"
+    existing_v2: dict[str, Any] = (
+        json.loads(existing_v2_path.read_text(encoding="utf-8"))
+        if existing_v2_path.exists()
+        else {}
     )
-    tit_lfp_r = _slice_paired_lfp(
-        sources["titration"]["BrainSenseLfp"][3],
-        max_duration_sec=tit_dur_r,
-        new_first_dt="2025-04-15T10:09:30.000Z",
-    )
-    v2_bs_td.append(tit_td_r)
-    v2_bs_lfp.append(tit_lfp_r)
+    existing_td = existing_v2.get("BrainSenseTimeDomain") or []
+    existing_lfp = existing_v2.get("BrainSenseLfp") or []
+    if len(existing_td) == 12 and len(existing_lfp) == 12:
+        # Preserve the 12 curated unilateral L & R SenSight B33005 titration
+        # & clean-ECG (Rec 12 · 0-2-Left) recordings shipped in Visit 2.
+        v2_bs_td = copy.deepcopy(existing_td)
+        v2_bs_lfp = copy.deepcopy(existing_lfp)
+    else:
+        # Clean-room fallback when bootstrapping Visit 2 without an existing
+        # curated 12-recording unilateral Visit 2 JSON: scope Left & Right
+        # streams as unilateral recordings alongside the clean ECG stream.
+        lr_raw_td_l = copy.deepcopy(
+            sources["v2_lr_beta"]["BrainSenseTimeDomain"][3]
+        )
+        lr_raw_td_r = copy.deepcopy(
+            sources["v2_lr_beta"]["BrainSenseTimeDomain"][4]
+        )
+        lr_raw_lfp_l = _scope_lfp_to_hemi(
+            sources["v2_lr_beta"]["BrainSenseLfp"][3],
+            channel_name=str(lr_raw_td_l.get("Channel") or "ZERO_THREE_LEFT"),
+            hemi="Left",
+        )
+        lr_raw_lfp_r = _scope_lfp_to_hemi(
+            sources["v2_lr_beta"]["BrainSenseLfp"][3],
+            channel_name=str(lr_raw_td_r.get("Channel") or "ZERO_THREE_RIGHT"),
+            hemi="Right",
+        )
+        for offset_min, lr_td_raw, lr_lfp_raw in (
+            (10, lr_raw_td_l, lr_raw_lfp_l),
+            (18, lr_raw_td_r, lr_raw_lfp_r),
+        ):
+            lr_delta = _parse_iso(
+                f"2025-04-15T10:{offset_min:02d}:00.000Z"
+            ) - _parse_iso(lr_td_raw["FirstPacketDateTime"])
+            lr_td = _shift_iso_recursive(lr_td_raw, lr_delta)
+            lr_td["TimeDomainData"] = [
+                round(float(v), 3) for v in (lr_td.get("TimeDomainData") or [])
+            ]
+            v2_bs_td.append(lr_td)
+            v2_bs_lfp.append(_shift_iso_recursive(lr_lfp_raw, lr_delta))
 
-    # Stream 2 (2025-04-15T10:12:00.000Z): Real Cardiac QRS Contamination (PATS)
-    ecg_td_l, ecg_dur = _slice_td_at_packet_boundary(
-        sources["ecg"]["BrainSenseTimeDomain"][0],
-        max_samples=15000,  # 60.0 s
-        new_first_dt="2025-04-15T10:12:00.000Z",
-        drop_packet_slice=(40, 43),
-    )
-    ecg_td_r, _ = _slice_td_at_packet_boundary(
-        sources["ecg"]["BrainSenseTimeDomain"][1],
-        max_samples=15000,  # 60.0 s (real cardiac ECG gate_passed=True)
-        new_first_dt="2025-04-15T10:12:00.000Z",
-    )
-    ecg_lfp = _slice_paired_lfp(
-        sources["ecg"]["BrainSenseLfp"][0],
-        max_duration_sec=ecg_dur,
-        new_first_dt="2025-04-15T10:12:00.000Z",
-    )
-    v2_bs_td.extend([ecg_td_l, ecg_td_r])
-    v2_bs_lfp.append(ecg_lfp)
-
-    # Stream 3 (2025-04-15T10:18:00.000Z): Real Folded Stimulation Alias (PARRM)
-    parrm_td_l, parrm_dur = _slice_td_at_packet_boundary(
-        sources["adbs"]["BrainSenseTimeDomain"][2],
-        max_samples=15000,  # 60.0 s
-        new_first_dt="2025-04-15T10:18:00.000Z",
-    )
-    parrm_td_r, _ = _slice_td_at_packet_boundary(
-        sources["adbs"]["BrainSenseTimeDomain"][3],
-        max_samples=15000,  # 60.0 s
-        new_first_dt="2025-04-15T10:18:00.000Z",
-    )
-    parrm_lfp = _slice_paired_lfp(
-        sources["adbs"]["BrainSenseLfp"][1],
-        max_duration_sec=parrm_dur,
-        new_first_dt="2025-04-15T10:18:00.000Z",
-    )
-    v2_bs_td.extend([parrm_td_l, parrm_td_r])
-    v2_bs_lfp.append(parrm_lfp)
-
-    # Stream 4 (2025-04-15T10:22:00.000Z): 145 Hz Nominal -> 107.0 Hz Alias
-    alias145_l, alias145_dur = _slice_td_at_packet_boundary(
-        sources["alias145"]["BrainSenseTimeDomain"][0],
-        max_samples=14900,  # 59.6 s
-        new_first_dt="2025-04-15T10:22:00.000Z",
-    )
-    alias145_r, _ = _slice_td_at_packet_boundary(
-        sources["alias145"]["BrainSenseTimeDomain"][1],
-        max_samples=14900,
-        new_first_dt="2025-04-15T10:22:00.000Z",
-    )
-    alias145_lfp = _slice_paired_lfp(
-        sources["alias145"]["BrainSenseLfp"][0],
-        max_duration_sec=alias145_dur,
-        new_first_dt="2025-04-15T10:22:00.000Z",
-    )
-    v2_bs_td.extend([alias145_l, alias145_r])
-    v2_bs_lfp.append(alias145_lfp)
+        ecg_raw_td = copy.deepcopy(
+            sources["v2_clean_ecg"]["BrainSenseTimeDomain"][1]
+        )
+        ecg_raw_lfp = _scope_lfp_to_hemi(
+            sources["v2_clean_ecg"]["BrainSenseLfp"][1],
+            channel_name="ZERO_TWO_LEFT",
+            hemi="Left",
+        )
+        ecg_delta = _parse_iso("2025-04-15T10:25:00.000Z") - _parse_iso(
+            ecg_raw_td["FirstPacketDateTime"]
+        )
+        ecg_td = _shift_iso_recursive(ecg_raw_td, ecg_delta)
+        ecg_td["TimeDomainData"] = [
+            round(float(v), 3) for v in (ecg_td.get("TimeDomainData") or [])
+        ]
+        ecg_lfp = _shift_iso_recursive(ecg_raw_lfp, ecg_delta)
+        v2_bs_td.append(ecg_td)
+        v2_bs_lfp.append(ecg_lfp)
 
     visit2["BrainSenseTimeDomain"] = _scrub_group_strings(v2_bs_td)
     visit2["BrainSenseLfp"] = _scrub_group_strings(v2_bs_lfp)
 
-    # CalibrationTests & SenseChannelTests shifted to Visit 2
-    cal_raw = sources["titration"].get("CalibrationTests") or []
+    # CalibrationTests & SenseChannelTests from v2_cal_clean (100% Complete)
+    cal_raw = sources["v2_cal_clean"].get("CalibrationTests") or []
     cal_t0 = _parse_iso(
         cal_raw[0].get("FirstPacketDateTime")
-        or sources["titration"]["SessionDate"]
+        or sources["v2_cal_clean"]["SessionDate"]
     )
-    cal_delta = _parse_iso("2025-04-15T10:30:00.000Z") - cal_t0
+    cal_delta = _parse_iso("2025-04-15T10:35:00.000Z") - cal_t0
     visit2["CalibrationTests"] = _scrub_group_strings(
         _shift_iso_recursive(cal_raw[:4], cal_delta)
     )
     visit2["SenseChannelTests"] = _scrub_group_strings(
         _shift_iso_recursive(
-            (sources["titration"].get("SenseChannelTests") or [])[:4], cal_delta
+            (sources["v2_cal_clean"].get("SenseChannelTests") or [])[:4],
+            cal_delta,
         )
     )
 
@@ -1599,8 +1640,9 @@ def build_all_demo_files(
                 "session_date": v2_dt,
                 "size_mb": sizes_mb["demo_visit2_titration_calibration.json"],
                 "clinical_stage": (
-                    "Visit 2 (+3 Months): 7-Step Dose-Response + PATS/PARRM + "
-                    "15-Day cDBS Run-In to Initial Dual-Threshold aDBS"
+                    "Visit 2 (+3 Months): Unilateral L & R "
+                    "Changing-mA Beta & Dose-Response + Clean Cardiac ECG "
+                    "(PATS) + Calibration & 15-Day cDBS Run-In to Initial aDBS"
                 ),
             },
             {

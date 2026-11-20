@@ -36,12 +36,12 @@ Bei subklavikulärer Aggregatlage – insbesondere in einer **linkspektoralen Ta
 
 <figure class="cs-figure">
   <div class="cs-figure__canvas">
-    <img src="../../assets/figures/streaming_denoising_and_titration.svg" alt="PATS-EKG-Artefaktbereinigungs-PSD und gestufte mA-Stimulationstitration">
+    <img src="../../../assets/figures/streaming_denoising_and_titration.svg" alt="PATS-EKG-Artefaktbereinigungs-PSD und gestufte mA-Stimulationstitration">
   </div>
   <figcaption>
     <strong>Abbildung 1 · Physikbasierte Signalprüfung &amp; Amplitudentitration (Demo-Datensatz Visite 2).</strong>
-    <strong>Teil A:</strong> Die zustandsraumbasierte <code>PATS</code>-Subtraktion eliminiert <code>84,9 %</code> der linkspektoralen QRS-Oberwellenvarianz auf dem weiten Bipol <code>0–3 Links</code> und legt die wahre neuronale Oszillation über dem aperiodischen <code>FOOOF</code>-<code>1/f^χ</code>-Hintergrund frei.
-    <strong>Teil B:</strong> Die gestufte <code>0 → 5 mA</code>-Titration supprimiert die subthalamische Beta-Leistung über den therapeutischen <code>aDBS</code>-Korridor von <code>[1,0; 3,0 mA]</code>.
+    <strong>Teil A:</strong> Die zustandsraumbasierte <code>PATS</code>-Subtraktion eliminiert <code>66,2 %</code> der linkspektoralen <code>75,7 bpm</code>-QRS-Oberwellenvarianz auf dem Bipol <code>0–2 Links</code> (<code>Rec 12</code>) und legt den echten <code>22,7 Hz</code>-Beta-Peak über dem aperiodischen <code>FOOOF</code>-<code>1/f^χ</code>-Hintergrund frei.
+    <strong>Teil B:</strong> Die gestufte <code>0 → 2,5 mA</code>-Titration auf <code>1–3 Rechts</code> (<code>Rec 2</code>) supprimiert die subthalamische Beta-Leistung um <code>93,5 %</code> über den <code>[1,0; 1,5 mA]</code>-<code>I_min / I_max</code>-<code>aDBS</code>-Korridor.
   </figcaption>
 </figure>
 
@@ -67,10 +67,11 @@ Hochfrequente Stimulationspulse (`130–180 Hz`), abgetastet mit \(f_s = 250\tex
 Beim Öffnen einer **`BrainSense Streaming`**-Aufnahme mit gekoppelten `2 Hz`-/ `20 Hz`-`BrainSenseLfp`-Stromstufen (`0 -> 5 mA`-Titrationsrampe) finden Sie unten den Bereich **`Stimulationstitration & Dosis-Wirkungs-Kurve`**:
 
 1. **Paralleler Telemetrievergleich in zwei Reitern:**
-    - **Reiter 1 (`2 Hz / 20 Hz On-Chip LFP [a.u.]`):** Wertet den schmalbandigen Hardware-Akkumulator (`1 LSB ≈ 0,01 µV²`, automatische Erkennung von `256-pt` [`0,98 Hz`] Dual-Threshold/Sensing-Only ggü. `64-pt` [`3,91 Hz`] Single-Threshold FFT-Modus; Medtronic plc, `UC202012929dEN`) über eingeschwungene `mA`-Plateaus aus (`1,5 s` Schalttransienten ausgeschlossen; Feldmann et al., *Eur. J. Neurol.* 2021; Feldmann et al., *npj Parkinson's Dis.* 2022; Binder et al., *Brain Stimul.* 2023; Swinnen et al., *Deep Brain Stimul.* 2023).
-    - **Reiter 2 (`250 Hz Sensing Time-Domain LFP [µV_rms]`):** Analysiert das bereinigte `250 Hz`-Zeitsignal (`PATS` / `PARRM`) über gleitende `1,0 s`-RMS-Fenster (`µV_rms`) in einem **3-Modus-Frequenzbandwähler** (*Aktive Hardware-FOI `±2,5 Hz`*, *Kanonisches Preset-Band* oder *Benutzerdefiniertes Hz-Band*) und rechnet `µV_rms`-Schwellen zurück in äquivalente Percept-`a.u.`-Grenzen um.
-2. **Berechnung der Kurven-Landmarken (`compute_streaming_dose_response`):**
-    - Extrahiert je `mA`-Stufe das **eingeschwungene untere Terzil-Plateau (`<= P35`)**, damit kurze Willkürbewegungen während einer Stufe die stationäre Stimulationssuppression nicht verdecken, gefolgt von stichprobengewichteter isotoner Regression (**`Weighted PAVA`**; Barlow et al., 1972) und `[0.25, 0.50, 0.25]`-Dreipunktglättung (Stanslaski et al., *npj Parkinson's Dis.* 2024).
+    - **Reiter 1 (`2 Hz / 20 Hz On-Chip LFP [a.u.]`):** Wertet den schmalbandigen Hardware-Akkumulator (`1 LSB ≈ 0,01 µV²`, automatische Erkennung von `256-pt` [`0,98 Hz`] Dual-Threshold/Sensing-Only ggü. `64-pt` [`3,91 Hz`] Single-Threshold FFT-Modus; Medtronic plc, `UC202012929dEN`) über kausale Zuordnung jedes überlappungsfreien `AveragingDurationInMilliSeconds`-Blocks (`3,0 s` = `6` Pakete bei `2 Hz` im Sensing-Only-Modus; `1,2 s` im Dual-Threshold-`aDBS`-Modus) zu seinem tatsächlichen Integrationsfenster aus (Feldmann et al., *Eur. J. Neurol.* 2021; Feldmann et al., *npj Parkinson's Dis.* 2022; Binder et al., *Brain Stimul.* 2023; Swinnen et al., *Deep Brain Stimul.* 2023).
+    - **Reiter 2 (`250 Hz Sensing Time-Domain LFP [µV_rms]`):** Analysiert das bereinigte `250 Hz`-Zeitsignal (`PATS` / `PARRM`) über gleitende `1,0 s`-RMS-Fenster (`µV_rms`) mittels **3-Modus-Zielfrequenzwähler (`FOI`)** (*`Programmed FOI` `±2,5 Hz`*, *`FOOOF Peak (Auto)`* aus dem vorgeschalteten FOOOF-Fit oder *`Custom (Hz)`*) und rechnet `µV_rms`-Schwellen zurück in äquivalente Percept-`a.u.`-Grenzen um.
+2. **Mindesthaltedauer von `6 Sekunden` (`2 × 3 s`), Rampen-Durchlauf-Wiederherstellung & Nichtdegenerierte `I_min < I_max`-Landmarken (`compute_streaming_dose_response`):**
+    - **Einheitliche `6-Sekunden`-Regel (`>= 2 × AveragingDuration`) – plus `0,25 mA`-Rampen-Bins (`◇`) & Focus+Context-Rohblock-Unterlage:** Da Percept im regulären `2 Hz`-Sensing-Only-Modus alle `3,0 s` einen überlappungsfreien LFP-Blockmittelwert berechnet, garantiert eine Haltedauer von **`>= 6 Sekunden` (`2 × 3,0 s` bzw. `>= 2,4 s` bei `1,2 s` im Adaptive-Modus)** unabhängig vom Schaltzeitpunkt mindestens einen `100 %` unvermischten Plateaublock. Erhöht die klinische Person die Amplitude hingegen kontinuierlich (`< 3 s/Stufe`), ordnet CommonSense jeden quasistatischen `3,0 s`-Block kausal seinem Fenstermittelwert `mA` zu und erzeugt ein **`0,25 mA`-Rampen-Bin (`◇`)**, sobald ein Bin **`>= 2` Blöcke (`>= 6,0 s`)** sammelt (`>= 1` Block bei reinen Durchläufen mit `< 3` Plateaus; `0,05 mA` unter `0,40 mA`) inkl. exakter `mA`-Spannweite im Hover. Im Hintergrund zeigt eine dezente Focus+Context-Ebene alle einzelnen kausalen `3,0 s`-Blöcke (`Rohblöcke (Eingeschlossen)` blassblau vs. `Übergangs- / Ausgeschlossene Blöcke` grau umrandet), sodass kein Block stillschweigend verschwindet.
+    - **Vollständiger `Mittelwert ± SEM`, 3-stufige Konfidenzmarker & Stufensprung-Auflösung (ohne Kurvenglättung):** Berechnet über alle gültigen Blöcke/Fenster den unverzerrten **`Mittelwert ± SEM`** (sowie **`Stufenmedian`** und Haltedauer im Hover) ohne Regressionsglättung oder Spitzenzensierung, sodass `< 0 %`-Anstiege und Hochamplituden-Rebounds (`has_rebound`; Stanslaski et al., *npj Parkinson's Dis.* 2024) erhalten bleiben. Eingeschwungene Plateaus (`>= 4` Blöcke / `>= 12 s`) erscheinen als **gefüllte Punkte**, kurze Haltedauern (`1–3` Blöcke / `< 12 s`) als **offene Ringe** (`>= 6` kumulative Blöcke für **`ED20`**) und schnelle Durchläufe (`< 3 s/Stufe`) als **offene Rauten**. Um ein gültiges Dual-Threshold-`aDBS`-Totband (**`I_min < I_max`** und **`Suggested Upper > Suggested Lower`**) zu sichern, rückt **I<sub>max</sub>** bei einem steilen Einzelstufen-Sprung auf den **`Post-Onset-Kniepunkt`** (`>= 50 %` der verbleibenden Reduktion) vor bzw. klammert – falls die Suppression erst auf der letzten getesteten Stufe eintritt – das vorangehende Plateau als **`Vor-Stufen-Plateau`** (`Suggested Upper = min(LFP(I_min), 0,80 × Baseline)`). Nicht konfigurierte `TherapySnapshot`-Platzhalter (`NOT_CONFIGURED`, `0/0 mA` oder Werkswert `30/20`) werden ausgeblendet.
 3. **3-stufige Auswahl unter I<sub>min</sub> / I<sub>max</sub>-Strategie:**
     - **`LFP Curve Landmarks` (`Standard`):** Setzt **I<sub>min</sub>** auf **`ED20`** (`>= 20 %` Beginn des LFP-Abfalls) und **I<sub>max</sub>** auf **`ED75`** (`>= 75 %` des maximalen Suppressionsknies).
     - **Peak Suppression Step as I<sub>max</sub>:** Verankert I<sub>max</sub> auf der Stufe maximaler empirischer Suppression und I<sub>min</sub> nahe ~50 % I<sub>max</sub>.
@@ -98,6 +99,27 @@ Beim Öffnen einer **`BrainSense Streaming`**-Aufnahme mit gekoppelten `2 Hz`-/ 
 - **`2D PAC`-Komodulogramme & zeitaufgelöste `CFC` (`dsp/pac_cfc.py`):**
     - **Interaktive Parameter:** Wählen Sie Phasenfrequenzbereich (z. B. `13–35 Hz` Beta) und Amplitudenfrequenzbereich (z. B. `60–120 Hz` FTG/HFO), aktivieren Sie die **Surrogat-`Z`-Score-Normierung** (`n = 100` Block-Zeitverschiebungen, wobei `Z >= 1,96` `p < 0,05` über Zufallsniveau anzeigt) oder prüfen Sie gleitende `PAC`- / `PPC`- / `AAC`-Verläufe.
     - **Berechnung & Literatur:** Bestimmt den `18-Bin` (`20°/Bin`) **Kullback-Leibler Modulation Index (`MI`)** (Tort et al., *J. Neurophysiol.* 2010) unter Einhaltung seitenbanderhaltender Amplitudenfilter-Bandbreiten (\(\text{BW}_A \ge 2 f_{\text{phase}}\); Berman et al., *Brain Connect.* 2012), damit reale Phasen-Amplituden-Kopplung niemals durch zu schmale Filter gedämpft wird.
+
+---
+
+## 7. BrainSense™-Sensing-`FOI` (`±2,5 Hz`) & Vollständige `250 Hz`-Parameterreferenz
+
+### Automatische `FOI`-Empfehlung & Alias-Prüfung (`recommend_brainsense_foi_and_check_aliases`)
+CommonSense prüft die `FOOOF`-separierte Peak-Prominenz (`SNR >= 1,2 dB` Mindestabstand) je `250 Hz`-Kanal, rastet die Mittenfrequenz auf zulässige Percept™-Hardware-`FOI`-Schritte (`±2,5 Hz` `5 Hz`-Überwachungsfenster) ein und warnt automatisch, falls eine gefaltete Stimulationsalias-Linie `|k · f_stim − m · 250 Hz|` in das Fenster `[FOI − 2,5, FOI + 2,5] Hz` fällt.
+
+### Vollständige `250 Hz`-Parameterreferenz
+
+| Modul | Parameter | Standard | Einheit / Optionen | Funktion |
+|---|---|---|---|---|
+| **Bandpass (`dsp/primitives.py`)** | `low_freq`, `high_freq`, `filter_order` | `1.0`, `100.0`, `3` (`4` in UI) | `Hz`, `int` | Phasenfreier `sosfiltfilt`-Butterworth-Filter je lückenfreiem Segment. |
+| **PATS-EKG (`dsp/pats.py`)** | QRS-Band, Refraktärzeit, AR-Ordnung | `5–12 Hz`, `>= 400 ms`, `AR(6)` | `Hz`, `ms`, `int` | Sub-Beta-R-Peak-Erkennung + vorwärts/rückwärts Kalman-RTS-Templat-Subtraktion. |
+| **PARRM (`dsp/stim_artifact_remover.py`)** | `win_time_sec`, `skip_time_sec`, `per_dist` | `2.0`, `0.02`, `0.02` | `s`, `s`, `Zyklen` | Periodisches Rekonstruktionsfenster, zentraler Schutzabstand und Phasendistanz. |
+| **Dosis-Wirkung (`dsp/streaming.py`)** | Mindesthaltedauer, Rampen-Bins, Landmarken | `>= 6 s` (`2 × 3 s`), `0,25 mA` `◇`, `ED20 < ED75` | `s`, `a.u. / µV_rms`, `%` | Kausale `3,0 s`-Blockzuordnung (`>= 6 s` garantiert Plateau; `< 3 s/Stufe` kausal in `0,25 mA`-Bins über Fenstermittel-`mA` gruppiert), `Mean ± SEM` (`●`/`○`/`◇`) und `I_min < I_max` (`Upper > Lower`). |
+| **FOOOF (`dsp/fooof_analyzer.py`)** | `f_range`, `aperiodic_mode`, `opt_model`, `min_peak_height`, `max_n_peaks` | `(1.0, 40.0)` / `(2.0, 45.0)`, `"fixed"`, `"default"` / `"bic"`, `0.08`, `3` | `Hz`, Modus, `log10` | Median-Welch + `1/f`-Hintergrund- & Gauß-Peak-Parametrisierung (`1,0 dB = 0,10 log10`). |
+| **Beta-Bursts (`dsp/fooof_analyzer.py`)** | `percentile_threshold`, `min_burst_ms`, `prolonged_burst_ms` | `75.0`, `100.0` (`2 Zyk.`), `400.0` (`8 Zyk.`) | `%`, `ms` (`Zyklen`) | Tinkhauser-`±2,5 Hz`-Hilbert-Hüllkurven-Segmentierung. |
+| **STFT / CWT (`dsp/time_frequency.py`)** | `nperseg` / `noverlap`; Morlet `B` / `C` | `256` (`1,024 s`) / `192` (`75 %`); `1.5` / `1.0` | `Samples`; `cmorB-C` | Lückensicheres `STFT`-Spektrogramm und segmentisoliertes Morlet-`CWT`-Skalogramm. |
+| **1D / 2D CFC (`dsp/pac_cfc.py`)** | `n_bins`, `window_sec` / `step_sec`, `n_surrogates` | `18` (`20°`), `4,0 s` / `0,5 s`, `100` (UI) / `0` (SDK) | `Bins`, `s`, `int` | Tort-KL-Modulationsindex (`PAC`/`PPC`/`AAC`) und Block-Shift-Surrogat-`Z`-Normierung. |
+| **Sensing-FOI (`dsp/monopolar_review.py`)** | `snr_floor_db`, `fs` | `1.2`, `250.0` | `dB`, `Hz` | Mindest-Prominenz für die `±2,5 Hz`-`FOI`-Empfehlung und Alias-Kollisionsprüfung. |
 
 ---
 

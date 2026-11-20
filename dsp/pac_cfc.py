@@ -231,17 +231,17 @@ class PacCfcProcessor(StreamingProcessor):
                 channel_data = ch_obj.get("TimeDomainData")
                 if channel_data is None:
                     channel_data = ch_obj.get("data")
-                sample_rate = ch_obj.get("SampleRateInHz", ch_obj.get("fs"))
+                sample_rate = cls.safe_sample_rate_hz(
+                    ch_obj.get("SampleRateInHz"), default=0.0
+                ) or cls.safe_sample_rate_hz(ch_obj.get("fs"), default=0.0)
                 stim_hz = ch_obj.get("StimHz", ch_obj.get("stim_hz"))
                 stim_ma = ch_obj.get("StimMa", ch_obj.get("stim_ma"))
-                if channel_data is None or sample_rate is None:
+                if channel_data is None or sample_rate <= 0.0:
                     continue
-                data = np.asarray(channel_data, dtype=float)
-                sample_rate = float(sample_rate)
+                data = cls.safe_float_signal_array(channel_data)
                 finite_data = data[np.isfinite(data)]
                 if (
                     finite_data.size < max(int(sample_rate * 1.0), 32)
-                    or sample_rate <= 0
                     or float(np.ptp(finite_data)) <= 1e-12
                     or float(np.std(finite_data)) <= 1e-12
                 ):
@@ -265,16 +265,42 @@ class PacCfcProcessor(StreamingProcessor):
                 step_len = max(1, int(round(float(step_sec) * sample_rate)))
 
                 concat_across_gaps = bool(
-                    ch_obj.get("ConcatenateAcrossGaps", False)
+                    ch_obj.get(
+                        "ConcatenateAcrossGaps",
+                        ch_obj.get("ConcatenateGaps", False),
+                    )
+                )
+                lead_off = (
+                    0.0
+                    if concat_across_gaps
+                    else cls._channel_reconstructed_lead_offset_s(ch_obj)
                 )
                 seg_info = cls.compute_timedomain_segments_and_gaps(ch_obj)
                 raw_segments = (
-                    seg_info.get("segments", [])
+                    [
+                        {
+                            **s_d,
+                            "wall_start_s": lead_off
+                            + float(s_d["wall_start_s"]),
+                            "wall_end_s": lead_off + float(s_d["wall_end_s"]),
+                        }
+                        for s_d in seg_info.get("segments", [])
+                    ]
                     if not concat_across_gaps
                     else []
                 )
                 raw_gaps = (
-                    seg_info.get("gaps", []) if not concat_across_gaps else []
+                    [
+                        {
+                            **g_d,
+                            "wall_start_s": lead_off
+                            + float(g_d["wall_start_s"]),
+                            "wall_end_s": lead_off + float(g_d["wall_end_s"]),
+                        }
+                        for g_d in seg_info.get("gaps", [])
+                    ]
+                    if not concat_across_gaps
+                    else []
                 )
 
                 if not raw_segments or concat_across_gaps:
@@ -282,8 +308,8 @@ class PacCfcProcessor(StreamingProcessor):
                         {
                             "sample_start": 0,
                             "sample_end": len(data),
-                            "wall_start_s": 0.0,
-                            "wall_end_s": len(data) / sample_rate,
+                            "wall_start_s": lead_off,
+                            "wall_end_s": lead_off + len(data) / sample_rate,
                             "dur_s": len(data) / sample_rate,
                         }
                     ]
@@ -848,17 +874,17 @@ class PacCfcProcessor(StreamingProcessor):
                 channel_data = ch_obj.get("TimeDomainData")
                 if channel_data is None:
                     channel_data = ch_obj.get("data")
-                sample_rate = ch_obj.get("SampleRateInHz", ch_obj.get("fs"))
+                sample_rate = cls.safe_sample_rate_hz(
+                    ch_obj.get("SampleRateInHz"), default=0.0
+                ) or cls.safe_sample_rate_hz(ch_obj.get("fs"), default=0.0)
                 stim_hz = ch_obj.get("StimHz", ch_obj.get("stim_hz"))
                 stim_ma = ch_obj.get("StimMa", ch_obj.get("stim_ma"))
-                if channel_data is None or sample_rate is None:
+                if channel_data is None or sample_rate <= 0.0:
                     continue
-                data = np.asarray(channel_data, dtype=float)
-                sample_rate = float(sample_rate)
+                data = cls.safe_float_signal_array(channel_data)
                 finite_data = data[np.isfinite(data)]
                 if (
                     len(data) < sample_rate * 2.0
-                    or sample_rate <= 0
                     or finite_data.size < int(sample_rate * 1.0)
                     or float(np.ptp(finite_data)) <= 1e-12
                     or float(np.std(finite_data)) <= 1e-12
@@ -866,7 +892,10 @@ class PacCfcProcessor(StreamingProcessor):
                     continue
 
                 concat_across_gaps = bool(
-                    ch_obj.get("ConcatenateAcrossGaps", False)
+                    ch_obj.get(
+                        "ConcatenateAcrossGaps",
+                        ch_obj.get("ConcatenateGaps", False),
+                    )
                 )
                 seg_info = cls.compute_timedomain_segments_and_gaps(ch_obj)
                 raw_segments = (

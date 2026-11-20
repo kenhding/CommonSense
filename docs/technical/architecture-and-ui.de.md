@@ -25,6 +25,7 @@ flowchart TD
 | **Schicht 2 — Domänenmodell & Kern** | `model.py`, `core/config.py`, `core/session_store.py`, `core/report_exporter.py` | Verantwortlich für chronologischen Multi-JSON-Merge, Elektrodengeometrie-Kataloge, kompakte `float64`-Signalpuffer, `.json`-Snapshot-Serialisierung sowie eigenständigen `.html`- und Parameter-Export. |
 | **Schicht 3 — Klinische Ansichten** | `view.py`, `views/*.py`, `assets/*` | Rendert interaktive Plotly-Grafiken, AgGrid-Tabellen sowie ausgelagerte CSS-/JS-/SVG-Vorlagen (`core/asset_loader.py`). |
 | **Schicht 4 — Controller & Einstieg** | `controller.py`, `main.py`, `entrypoint.py` | Koordiniert Fokus-/Stapel-Navigation, Cache-Invalidierung per Datensatz-Fingerprint und modulscharfe Zero-PHI-Fehlergrenzen. |
+| **Headless-Python-Toolbox & Agenten-SDK** | `commonsense_dbs/__init__.py`, `engine.py`, `tools_api.py` | **Keinerlei UI-Importe (`streamlit`, `plotly`, `st_aggrid` nicht geladen).** Kapselt alle 10 Percept-Modalitäten und DSP-Engines über `PerceptSession` (`32` öffentliche API-Elemente: `27` Instanzmethoden, `3` Loader, `2` Properties) und `ENGINE_TOOL_SCHEMAS` (`22` JSON-Schema-Tools). Siehe [Python-Toolbox & Agenten-SDK](python-toolbox-and-api.md). |
 
 ### Einzeldatei-Deployment-Compiler (`tools/build_deployment.py`)
 Für das Hosting auf Streamlit Community Cloud (`deployment/dbs-json/main.py`) fügt `tools/build_deployment.py` den modularen Quellbaum topologisch mit AST-Verifikation zusammen und synchronisiert statische `assets/`- sowie `demo_data/`-Verzeichnisse:

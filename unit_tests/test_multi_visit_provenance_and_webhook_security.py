@@ -1087,21 +1087,13 @@ class TestMultiVisitProvenanceAndAdaptiveResidency(unittest.TestCase):
         self.assertEqual(
             res_explicit["contemporaneous_24h"]["pct_between"], 100.0
         )
-        self.assertNotIn("open-loop", res_explicit["clinical_guidance"].lower())
-        self.assertNotIn(
-            "uncontrolled bins", res_explicit["clinical_guidance"].lower()
-        )
-        self.assertIn("closed-loop aDBS", res_explicit["clinical_guidance"])
+        self.assertEqual(res_explicit["clinical_guidance"], "")
 
-        # Verify DE & ZH translations exist for new source & guidance strings
+        # Verify DE & ZH translations exist for threshold source string
         for lang in ("de", "zh"):
             self.assertNotEqual(
                 tr_text(res_explicit["threshold_source"], lang=lang),
                 res_explicit["threshold_source"],
-            )
-            self.assertNotEqual(
-                tr_text(res_explicit["clinical_guidance"], lang=lang),
-                res_explicit["clinical_guidance"],
             )
 
     def test_same_date_key_afternoon_epochs_preserved_and_pruned_session_ids_namespaced(
@@ -2050,13 +2042,201 @@ class TestMultiVisitProvenanceAndAdaptiveResidency(unittest.TestCase):
         self.assertTrue(wh_iso.ok)
         self.assertEqual(len(posted_bodies), 2)
         for pb in posted_bodies:
+            self.assertLessEqual(len(pb), 28672)
             sent_json = json.loads(pb.decode("utf-8"))
             self.assertEqual(sent_json["structured_context"], [t0])
+            self.assertNotIn("repro_skeleton", sent_json)
+            self.assertNotIn("flight_recorder", sent_json)
             self.assertNotIn(
                 "王小明", json.dumps(sent_json, ensure_ascii=False)
             )
 
-        # Live AppTest error card with structured context multiselect + download
+        # Also verify Pass-1 compact_json=True (20-stream multi-visit report
+        # >28 KB pretty-printed, <28 KB after zero-loss compact JSON) AND
+        # Pass-2 stream/packet_rle trimming on 25-stream report.
+        streams_20_rep = dict(big_rep)
+        streams_20_rep["flight_recorder"] = {
+            "total_reruns": 4,
+            "breadcrumbs": [
+                {
+                    "seq": idx,
+                    "rerun": 2,
+                    "t_rel_s": 1.0,
+                    "category": "pipeline.step",
+                    "action": "LFP Timeline.extract",
+                }
+                for idx in range(19)
+            ],
+            "step_data_trail": [],
+        }
+        streams_20_rep["repro_skeleton"] = {
+            "schema_version": 1,
+            "available": True,
+            "streams": [
+                {
+                    "section": "IndefiniteStreaming",
+                    "idx": s_idx,
+                    "channel": "ZERO_THREE_LEFT",
+                    "fs_hz": 250.0,
+                    "n_samples": 15000,
+                    "n_nans": 0,
+                    "packet_rle": [[38, 1], [25, 1]] * 100,
+                    "packet_diff": 0,
+                }
+                for s_idx in range(22)
+            ],
+        }
+        posted_bodies.clear()
+        with patch("http.client.HTTPSConnection", _FakeConn):
+            r_pass1 = diag.send_bug_report_webhook(
+                streams_20_rep,
+                webhook_url="https://script.google.com/macros/s/demo/exec",
+            )
+            huge_skel_rep = dict(streams_20_rep)
+            huge_skel_rep["flight_recorder"] = {
+                "total_reruns": 9,
+                "breadcrumbs": [
+                    (
+                        {
+                            "seq": idx,
+                            "rerun": 3,
+                            "t_rel_s": 2.0,
+                            "category": "ui",
+                            "action": "A" * 200,
+                        }
+                        if idx % 2 == 0
+                        else {
+                            "seq": idx,
+                            "rerun": 3,
+                            "t_rel_s": 2.0,
+                            "category": "ui",
+                        }
+                    )
+                    for idx in range(20)
+                ]
+                + ["non_mapping_crumb"],
+                "step_data_trail": [{"seq": i} for i in range(12)],
+            }
+            huge_skel_rep["repro_skeleton"] = {
+                "schema_version": 1,
+                "available": True,
+                "streams": ["non_mapping_stream"]
+                + [
+                    {
+                        "section": "BrainSenseTimeDomain",
+                        "idx": s_idx,
+                        "channel": "ONE_THREE_LEFT_" + ("X" * 80),
+                        "fs_hz": 250.0,
+                        "n_samples": 62750,
+                        "packet_rle": (
+                            [[63, 1], [62, 1]] * 400
+                            if s_idx % 2 == 0
+                            else "not_a_list"
+                        ),
+                    }
+                    for s_idx in range(25)
+                ],
+            }
+            r_pass2 = diag.send_bug_report_webhook(
+                huge_skel_rep,
+                webhook_url="https://script.google.com/macros/s/demo/exec",
+            )
+            non_map_skel_rep = dict(big_rep)
+            non_map_skel_rep["repro_skeleton"] = "none"
+            r_non_map = diag.send_bug_report_webhook(
+                non_map_skel_rep,
+                webhook_url="https://script.google.com/macros/s/demo/exec",
+            )
+        self.assertTrue(r_pass1.ok)
+        self.assertTrue(r_pass2.ok)
+        self.assertTrue(r_non_map.ok)
+        for pb in posted_bodies:
+            self.assertLessEqual(len(pb), 28672)
+
+        # Over-limit (> 256 KB client cap, relay JSON size error, and HTTP 413)
+        # must prompt the user that 1-Click failed due to content size and
+        # suggest Email App / Download Diagnostic (.json).
+        with patch.object(diag, "_DIAG_MAX_PAYLOAD_BYTES", 512):
+            r_over_client = diag.send_bug_report_webhook(
+                big_rep,
+                webhook_url="https://script.google.com/macros/s/demo/exec",
+            )
+        self.assertFalse(r_over_client.ok)
+        self.assertEqual(r_over_client.status_code, 413)
+        self.assertIn("exceeds the 256 KB limit", r_over_client.message)
+        self.assertIn("Report via Email App", r_over_client.message)
+
+        class _FakeOverLimitResp:
+            def __init__(self, status: int, body: bytes) -> None:
+                self.status = status
+                self._body = body
+
+            def getheader(self, _h: str) -> None:
+                return None
+
+            def read(self, _n: int = 0) -> bytes:
+                return self._body
+
+        class _FakeOverLimitConn:
+            mode = "json_legacy"
+
+            def __init__(self, *_a, **_kw) -> None:
+                pass
+
+            def request(
+                self,
+                _m: str,
+                _p: str,
+                body: bytes | None = None,
+                headers: dict[str, str] | None = None,
+            ) -> None:
+                del body, headers
+
+            def getresponse(self) -> _FakeOverLimitResp:
+                if self.mode == "http_413":
+                    return _FakeOverLimitResp(413, b"Payload Too Large")
+                err_txt = (
+                    "Diagnostic payload exceeds 32 KB limit."
+                    if self.mode == "json_legacy"
+                    else (
+                        "1-Click bug report was not sent because payload "
+                        "exceeds limit. Please use 'Report via Email App'."
+                    )
+                )
+                return _FakeOverLimitResp(
+                    200,
+                    json.dumps({"ok": False, "error": err_txt}).encode("utf-8"),
+                )
+
+            def close(self) -> None:
+                pass
+
+        with patch("http.client.HTTPSConnection", _FakeOverLimitConn):
+            _FakeOverLimitConn.mode = "json_legacy"
+            r_rel_legacy = diag.send_bug_report_webhook(
+                big_rep,
+                webhook_url="https://script.google.com/macros/s/demo/exec",
+            )
+            _FakeOverLimitConn.mode = "json_already_guided"
+            r_rel_guided = diag.send_bug_report_webhook(
+                big_rep,
+                webhook_url="https://script.google.com/macros/s/demo/exec",
+            )
+            _FakeOverLimitConn.mode = "http_413"
+            r_http_413 = diag.send_bug_report_webhook(
+                big_rep,
+                webhook_url="https://script.google.com/macros/s/demo/exec",
+            )
+        self.assertFalse(r_rel_legacy.ok)
+        self.assertIn("Report via Email App", r_rel_legacy.message)
+        self.assertFalse(r_rel_guided.ok)
+        self.assertIn("Report via Email App", r_rel_guided.message)
+        self.assertFalse(r_http_413.ok)
+        self.assertEqual(r_http_413.status_code, 413)
+        self.assertIn("Report via Email App", r_http_413.message)
+
+        # Live AppTest simplified error card (zero upfront multiselect,
+        # optional note tucked inside expander, structured_context preserved)
         def _err_card_app() -> None:
             import json as _json
             import streamlit as _st
@@ -2078,13 +2258,15 @@ class TestMultiVisitProvenanceAndAdaptiveResidency(unittest.TestCase):
                     ).encode("utf-8"),
                     file_name="visit.json",
                 )
-                _st.session_state["card_rep"] = (
-                    _diag.build_zero_phi_crash_report(
-                        ValueError("Spectrogram failure"),
-                        panel="Spectrogram",
-                        model=m_loc,
-                    )
+                rep_built = _diag.build_zero_phi_crash_report(
+                    ValueError("Spectrogram failure"),
+                    panel="Spectrogram",
+                    model=m_loc,
                 )
+                rep_built["structured_context"] = [
+                    _diag.SAFE_ERROR_CONTEXT_TAGS[0]
+                ]
+                _st.session_state["card_rep"] = rep_built
             _DV().display_clinical_error_boundary_card(
                 _st.session_state["card_rep"], key_suffix="ctx_check"
             )
@@ -2092,7 +2274,7 @@ class TestMultiVisitProvenanceAndAdaptiveResidency(unittest.TestCase):
         at_card = AppTest.from_function(_err_card_app, default_timeout=60)
         at_card.run()
         self.assertEqual(len(at_card.exception), 0)
-        at_card.multiselect[0].set_value([t0]).run()
+        self.assertEqual(len(at_card.multiselect), 0)
         for note_case in ("王小明", "患者王小明 clicked Spectrogram tab"):
             at_card.text_input[0].set_value(note_case).run()
             self.assertEqual(len(at_card.exception), 0)

@@ -1258,7 +1258,8 @@ class TestProducerConsumerContracts(unittest.TestCase):
         self.assertIn("_svg_mount", html_seg_only)
         self.assertNotIn("base64,", html_seg_only)
         self.assertIn("\\u003csvg", html_seg_only)
-        self.assertIn("Passive Ring", html_seg_only)
+        self.assertIn("Omni Ring", html_seg_only)
+        self.assertIn("Omnidirectional ring", html_seg_only)
         self.assertNotIn("((1-3-3-1", html_seg_only)
         seg_script_m = _re_2.search(
             r"<script>([\s\S]*?)</script>", html_seg_only

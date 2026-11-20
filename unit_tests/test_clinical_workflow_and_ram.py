@@ -724,10 +724,10 @@ class TestClinicalWorkflowUpgrades(unittest.TestCase):
 
         self.assertEqual(
             len(captured_figs),
-            2,
+            3,
             (
-                "Expected both 2D Circadian Heatmap and 24-Hour "
-                "Daily Profile figures"
+                "Expected 2D Circadian Heatmap, 24-Hour Daily Profile, "
+                "and Distribution Shifts figures"
             ),
         )
         fig_diurnal = captured_figs[1]

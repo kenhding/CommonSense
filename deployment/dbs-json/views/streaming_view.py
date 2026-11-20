@@ -14,13 +14,20 @@ import plotly.graph_objects as go
 import streamlit as st
 from core.asset_loader import load_html_fragments, render_html_template
 from core.config import (
+    BEDSIDE_SIDE_EFFECT_TYPES,
     PLOTLY_CONFIG,
+    STREAMING_MED_STATE_OPTIONS,
     ViewMixinHost,
+    compute_text_digest,
     resolve_biomarker_band_spec,
 )
 from core.i18n import tr_text
 from core.plot_style import OKABE_ITO_PALETTE, get_active_plot_style
-from core.session_store import SessionStateStore
+from core.session_store import (
+    KEY_STREAMING_CLINICAL_FINDINGS,
+    KEY_STREAMING_TITRATION_CACHE,
+    SessionStateStore,
+)
 from plotly.subplots import make_subplots
 from processor import DataProcessor
 
@@ -437,19 +444,19 @@ class StreamingViewMixin(ViewMixinHost):
 
         for idx, record in enumerate(plot_data):
             key = record["key"]
-            sample_rate = record.get("SampleRateInHz")
+            sample_rate = DataProcessor.safe_sample_rate_hz(
+                record.get("SampleRateInHz"), default=2.0
+            )
             n_points = (
                 len(record["Left_LFP"])
                 if record.get("Left_LFP")
-                else len(record["Right_LFP"])
+                else len(record.get("Right_LFP") or [])
             )
             raw_ticks = record.get("TicksInSec")
             if isinstance(raw_ticks, list) and len(raw_ticks) == n_points:
                 ticks = raw_ticks
-            elif sample_rate and n_points:
-                ticks = [i / sample_rate for i in range(n_points)]
             else:
-                ticks = list(range(n_points))
+                ticks = [i / sample_rate for i in range(n_points)]
 
             left_color = left_palette[idx % len(left_palette)]
             right_color = right_palette[idx % len(right_palette)]
@@ -640,7 +647,9 @@ class StreamingViewMixin(ViewMixinHost):
         # standalone BrainSenseLfp records
         for idx, record in enumerate(plot_data):
             r_key = str(record.get("key", f"Rec_{idx + 1}"))
-            sr = float(record.get("SampleRateInHz") or 2.0)
+            sr = DataProcessor.safe_sample_rate_hz(
+                record.get("SampleRateInHz"), default=2.0
+            )
             for h_name, l_col, m_col in (
                 ("Left", "Left_LFP", "Left_mA"),
                 ("Right", "Right_LFP", "Right_mA"),
@@ -665,13 +674,241 @@ class StreamingViewMixin(ViewMixinHost):
                             hemi_label=r_lbl,
                             key_prefix=f"bs_lfp_dr_{idx}_{h_name}",
                         )
+        lfp_ch_labels = [
+            f"{h_n} Hemisphere"
+            for r_obj in (plot_data or [])
+            if isinstance(r_obj, dict)
+            for h_n, l_c in (("Left", "Left_LFP"), ("Right", "Right_LFP"))
+            if l_c in r_obj and r_obj[l_c]
+        ]
+        if lfp_ch_labels:
+            self._render_streaming_clinical_findings_panel(
+                channel_labels=list(dict.fromkeys(lfp_ch_labels)),
+                key_prefix="bs_lfp_ctx",
+            )
         return fig
+
+    @staticmethod
+    def _render_streaming_clinical_findings_panel(
+        channel_labels: list[str],
+        key_prefix: str = "bs_stream_ctx",
+    ) -> None:
+        """Render ON-state bedside therapeutic range & side-effect log."""
+        clean_labels = [
+            str(c).strip() for c in channel_labels if str(c).strip()
+        ]
+        if not clean_labels:
+            return
+        raw_store = st.session_state.get(KEY_STREAMING_CLINICAL_FINDINGS)
+        findings_map: dict[str, dict[str, Any]] = (
+            dict(raw_store) if isinstance(raw_store, dict) else {}
+        )
+        has_any_saved = bool(findings_map)
+        with st.expander(
+            tr_text(
+                ":material/tune: ON-State Therapeutic Range & Side-Effect Log"
+            ),
+            expanded=has_any_saved,
+        ):
+            st.caption(
+                tr_text(
+                    "Log bedside clinical effect onset, limiting side-effect "
+                    "threshold, and therapeutic window (`TW = SE − Effect`) "
+                    "during ON-state streaming; saved entries sync directly "
+                    "into the Data Summary."
+                )
+            )
+            ch_sel_k = f"{key_prefix}_stream_ctx_ch"
+            sel_ch = (
+                clean_labels[0]
+                if len(clean_labels) == 1
+                else str(
+                    st.selectbox(
+                        tr_text("Hemisphere / Channel"),
+                        options=clean_labels,
+                        key=ch_sel_k,
+                    )
+                )
+            )
+            raw_prev = findings_map.get(sel_ch)
+            prev_entry: dict[str, Any] = (
+                raw_prev if isinstance(raw_prev, dict) else {}
+            )
+            raw_slug = "".join(
+                c if c.isalnum() else "_" for c in sel_ch.lower()
+            )[:20]
+            ch_slug = f"{raw_slug}_{compute_text_digest(sel_ch)[:8]}"
+            med_k = f"{key_prefix}_stream_ctx_med_{ch_slug}"
+            eff_k = f"{key_prefix}_stream_ctx_eff_{ch_slug}"
+            se_k = f"{key_prefix}_stream_ctx_se_{ch_slug}"
+            setype_k = f"{key_prefix}_stream_ctx_setype_{ch_slug}"
+            note_k = f"{key_prefix}_stream_ctx_note_{ch_slug}"
+            flash_k = f"{key_prefix}_stream_ctx_flash_{ch_slug}"
+
+            def _safe_ma_val(raw_v: Any) -> float | None:
+                if not isinstance(raw_v, (int, float)) or isinstance(
+                    raw_v, bool
+                ):
+                    return None
+                f_v = float(raw_v)
+                if not np.isfinite(f_v):
+                    return None
+                return min(10.0, max(0.0, f_v))
+
+            med_opts = list(STREAMING_MED_STATE_OPTIONS)
+            prev_med = str(prev_entry.get("med_state") or med_opts[0])
+            med_idx = med_opts.index(prev_med) if prev_med in med_opts else 0
+            se_opts = list(BEDSIDE_SIDE_EFFECT_TYPES)
+            prev_se_t = str(prev_entry.get("se_type") or "")
+            se_idx = se_opts.index(prev_se_t) if prev_se_t in se_opts else 0
+
+            def _clear_stream_flash() -> None:
+                st.session_state.pop(flash_k, None)
+
+            r1c1, r1c2, r1c3 = st.columns(3)
+            with r1c1:
+                med_val = str(
+                    st.selectbox(
+                        tr_text("Medication State"),
+                        options=med_opts,
+                        index=med_idx,
+                        format_func=tr_text,
+                        key=med_k,
+                        on_change=_clear_stream_flash,
+                    )
+                )
+            with r1c2:
+                eff_val = st.number_input(
+                    tr_text("Effect Onset (mA)"),
+                    min_value=0.0,
+                    max_value=10.0,
+                    step=0.1,
+                    value=_safe_ma_val(prev_entry.get("effect_ma")),
+                    format="%.1f",
+                    key=eff_k,
+                    on_change=_clear_stream_flash,
+                )
+            with r1c3:
+                se_val = st.number_input(
+                    tr_text("Side-Effect Thr (mA)"),
+                    min_value=0.0,
+                    max_value=10.0,
+                    step=0.1,
+                    value=_safe_ma_val(prev_entry.get("se_ma")),
+                    format="%.1f",
+                    key=se_k,
+                    on_change=_clear_stream_flash,
+                )
+
+            r2c1, r2c2 = st.columns([5, 7])
+            with r2c1:
+                se_type_val = str(
+                    st.selectbox(
+                        tr_text("Limiting Side-Effect Type"),
+                        options=se_opts,
+                        index=se_idx,
+                        format_func=lambda s: tr_text(s) if s else "—",
+                        key=setype_k,
+                        on_change=_clear_stream_flash,
+                    )
+                )
+            with r2c2:
+                note_val = str(
+                    st.text_input(
+                        tr_text("Clinical Observation (Optional)"),
+                        value=str(prev_entry.get("note") or ""),
+                        key=note_k,
+                        on_change=_clear_stream_flash,
+                        placeholder=tr_text(
+                            "e.g., Rigidity improved at 1.6 mA; mild "
+                            "dysarthria at 3.2 mA"
+                        ),
+                    )
+                ).strip()
+
+            eff_f = _safe_ma_val(eff_val)
+            se_f = _safe_ma_val(se_val)
+            if eff_f is not None and se_f is not None:
+                tw_val = se_f - eff_f
+                st.caption(
+                    tr_text(
+                        ":material/fact_check: **Therapeutic Window "
+                        "(`TW = SE − Effect`):** `{0} mA`"
+                    ).format(f"{tw_val:.1f}")
+                )
+
+            bc1, bc2, bc3 = st.columns([4.5, 2.5, 5])
+            with bc1:
+                save_clicked = st.button(
+                    tr_text(":material/playlist_add: Update Data Summary"),
+                    key=f"{key_prefix}_stream_ctx_save_{ch_slug}",
+                    width="stretch",
+                )
+            with bc2:
+                clear_clicked = (
+                    st.button(
+                        tr_text(":material/delete_outline: Clear"),
+                        key=f"{key_prefix}_stream_ctx_clear_{ch_slug}",
+                        width="stretch",
+                    )
+                    if sel_ch in findings_map
+                    else False
+                )
+            with bc3:
+                bc3_ph = st.empty()
+
+            if save_clicked:
+                if (
+                    eff_f is None
+                    and se_f is None
+                    and not se_type_val
+                    and not note_val
+                ):
+                    st.session_state[flash_k] = "empty"
+                else:
+                    entry_obj: dict[str, Any] = {
+                        "channel": sel_ch,
+                        "med_state": med_val,
+                        "effect_ma": eff_f,
+                        "se_ma": se_f,
+                        "se_type": se_type_val,
+                        "note": note_val,
+                    }
+                    findings_map[sel_ch] = entry_obj
+                    st.session_state[KEY_STREAMING_CLINICAL_FINDINGS] = (
+                        findings_map
+                    )
+                    st.session_state[flash_k] = "saved"
+                    st.rerun()
+            elif clear_clicked:
+                findings_map.pop(sel_ch, None)
+                st.session_state[KEY_STREAMING_CLINICAL_FINDINGS] = findings_map
+                for w_k in (med_k, eff_k, se_k, setype_k, note_k, flash_k):
+                    st.session_state.pop(w_k, None)
+                st.rerun()
+
+            fl = str(st.session_state.get(flash_k) or "")
+            if fl == "saved":
+                bc3_ph.caption(
+                    tr_text(
+                        ":material/check_circle: Saved & synced to Data "
+                        "Summary."
+                    )
+                )
+            elif fl == "empty":
+                bc3_ph.caption(
+                    tr_text(
+                        ":material/info: Enter Effect/Side-Effect mA or a "
+                        "note first."
+                    )
+                )
 
     def _render_streaming_dose_response_card(
         self,
         dose_res: dict,
         hemi_label: str = "Channel",
         key_prefix: str = "stream_dr",
+        td_recompute_fn=None,
     ):
         """
 
@@ -697,14 +934,11 @@ class StreamingViewMixin(ViewMixinHost):
           and ED75 (>=75% of peak suppression) markers are signal-processing
           curve landmarks estimating
           onset and plateau knee.
-        - For 250 Hz Time-Domain sensing (`td_250hz`), steady-state step
-          responses are computed over
-          1.0 s sliding RMS windows at the configured FOI +/- 2.5 Hz (after
-          trimming 1.5 s post-switch
-          transients) using the Settled Lower-Tertile Window Floor (<= P35) +
-          Weighted PAVA Isotonic
-          Regression + 3-Point Monotonic Gaussian Kernel Smoothing ([0.25, 0.50,
-          0.25]).
+        - For both On-Chip LFP (`2 Hz` / `20 Hz`) and `250 Hz` Time-Domain
+          sensing (`td_250hz`), causal hardware averaging-block attribution
+          (`>= 6 s` [`2 × 3 s`] hold guarantees a tick) and all-sample plateau
+          `Mean ± SEM` (with `Step Median` and dwell-confidence markers)
+          preserve non-monotonic `< 0%` enhancement and supra-peak rebounds.
 
         """
         if not isinstance(dose_res, dict) or not dose_res.get("has_titration"):
@@ -763,8 +997,21 @@ class StreamingViewMixin(ViewMixinHost):
             peak_ma = dose_res.get("peak_suppression_ma", max_tested_ma)
             step_by_ma = {round(float(s["ma_level"]), 2): s for s in steps}
             step_ma_list = [round(float(s["ma_level"]), 2) for s in steps]
-            imin_badge_lbl = "≥20% Drop"
-            imax_badge_lbl = "≥75% Max Effect"
+            cliff_mode = dose_res.get("cliff_mode")
+            imin_badge_lbl = (
+                "Pre-Cliff Step"
+                if cliff_mode == "terminal_cliff_bracket"
+                else "≥20% Drop"
+            )
+            imax_badge_lbl = (
+                "Post-Onset Knee"
+                if cliff_mode == "post_onset_knee"
+                else (
+                    "Peak Step"
+                    if cliff_mode == "terminal_cliff_bracket"
+                    else "≥75% Max Effect"
+                )
+            )
             with dr_tune_col:
                 with self._popover_or_expander(
                     ":material/tune: $I_{\\text{min}}$ / "
@@ -841,9 +1088,14 @@ class StreamingViewMixin(ViewMixinHost):
                                     f"{m:.2f}"
                                     " mA (LFP: "
                                     f"{step_by_ma[m]['mean_lfp']:.1f}"
-                                    " a.u., -"
+                                    " a.u., "
                                     f"""{
-                                        step_by_ma[m]["suppression_pct"]:.1f}"""
+                                        (
+                                            -float(
+                                                step_by_ma[m]["suppression_pct"]
+                                            )
+                                            + 0.0
+                                        ):+.1f}"""
                                     "%)"
                                 ),
                                 key=f"{key_prefix}_manual_imin",
@@ -858,9 +1110,14 @@ class StreamingViewMixin(ViewMixinHost):
                                     f"{m:.2f}"
                                     " mA (LFP: "
                                     f"{step_by_ma[m]['mean_lfp']:.1f}"
-                                    " a.u., -"
+                                    " a.u., "
                                     f"""{
-                                        step_by_ma[m]["suppression_pct"]:.1f}"""
+                                        (
+                                            -float(
+                                                step_by_ma[m]["suppression_pct"]
+                                            )
+                                            + 0.0
+                                        ):+.1f}"""
                                     "%)"
                                 ),
                                 key=f"{key_prefix}_manual_imax",
@@ -868,14 +1125,39 @@ class StreamingViewMixin(ViewMixinHost):
                         )
                         imin_badge_lbl = "Clinician I<sub>min</sub>"
                         imax_badge_lbl = "Clinician I<sub>max</sub>"
-                    if imin is not None and round(float(imin), 2) in step_by_ma:
-                        s_min = step_by_ma[round(float(imin), 2)]
+                    is_override_strat = "Peak Suppression Step" in str(
+                        dr_strategy
+                    ) or "Manual Clinician Step" in str(dr_strategy)
+                    if is_override_strat:
+                        s_min = step_by_ma[round(float(imin or 0.0), 2)]
                         sug_up = float(s_min["mean_lfp"])
                         imin_supp = float(s_min["suppression_pct"])
-                    if imax is not None and round(float(imax), 2) in step_by_ma:
-                        s_max = step_by_ma[round(float(imax), 2)]
+                        s_max = step_by_ma[round(float(imax or 0.0), 2)]
                         sug_lo = float(s_max["mean_lfp"])
                         imax_supp = float(s_max["suppression_pct"])
+            raw_tit_cache = st.session_state.get(KEY_STREAMING_TITRATION_CACHE)
+            tit_cache: dict[str, dict[str, Any]] = (
+                dict(raw_tit_cache) if isinstance(raw_tit_cache, dict) else {}
+            )
+            tit_cache[str(hemi_label)] = {
+                "channel_label": str(hemi_label),
+                "foi_hz": float(f_hz)
+                if isinstance(f_hz, (int, float))
+                else None,
+                "baseline_ma": float(b_ma),
+                "max_tested_ma": float(max_tested_ma),
+                "peak_supp_pct": float(max_supp),
+                "peak_ma": float(peak_ma),
+                "i_min_ma": (
+                    float(imin) if isinstance(imin, (int, float)) else None
+                ),
+                "i_max_ma": (
+                    float(imax) if isinstance(imax, (int, float)) else None
+                ),
+                "upper_lfp": float(sug_up),
+                "lower_lfp": float(sug_lo),
+            }
+            st.session_state[KEY_STREAMING_TITRATION_CACHE] = tit_cache
             with dr_hdr_col:
                 st.markdown(
                     (
@@ -906,9 +1188,10 @@ class StreamingViewMixin(ViewMixinHost):
                 val_fmt: str = ".1f",
                 y_axis_title: str = "Mean LFP Power (a.u.)",
                 trace_name: str = "Steady-State LFP ± SEM (a.u.)",
-                sub_hover_label: str = "De-Jumped Step Floor",
+                sub_hover_label: str = "Step Median",
                 mapped_au_pair: tuple = None,
                 plot_key_suffix: str = "2hz",
+                cur_context_blocks: list | None = None,
             ):
                 imin_s = (
                     f"{cur_imin:.2f} mA"
@@ -921,12 +1204,12 @@ class StreamingViewMixin(ViewMixinHost):
                     else "Not Reached"
                 )
                 imin_pct_s = (
-                    f" (-{cur_imin_supp:.1f}%)"
+                    f" ({(-float(cur_imin_supp) + 0.0):+.1f}%)"
                     if cur_imin_supp is not None
                     else ""
                 )
                 imax_pct_s = (
-                    f" (-{cur_imax_supp:.1f}%)"
+                    f" ({(-float(cur_imax_supp) + 0.0):+.1f}%)"
                     if cur_imax_supp is not None
                     else ""
                 )
@@ -1045,10 +1328,11 @@ class StreamingViewMixin(ViewMixinHost):
 
                 ma_x = [float(s["ma_level"]) for s in cur_steps]
                 lfp_y = [float(s["mean_lfp"]) for s in cur_steps]
-                settled_y = [
+                median_y = [
                     float(
                         s.get(
-                            "settled_lfp", s.get("raw_mean_uv", s["mean_lfp"])
+                            "median_lfp",
+                            s.get("raw_median_uv", s["mean_lfp"]),
                         )
                     )
                     for s in cur_steps
@@ -1062,7 +1346,55 @@ class StreamingViewMixin(ViewMixinHost):
                 ]
                 supp_y = [float(s["suppression_pct"]) for s in cur_steps]
                 approx_uv2_y = [0.01 * y for y in lfp_y]
-                lfp_custom = list(zip(settled_y, sem_y, approx_uv2_y))
+                ramp_flags = [
+                    bool(s.get("is_ramp_bin", False)) for s in cur_steps
+                ]
+                brief_flags = [
+                    bool(s.get("is_brief_hold", False)) and not rf
+                    for s, rf in zip(cur_steps, ramp_flags)
+                ]
+                mk_colors = [
+                    "#FFFFFF" if (bf or rf) else "#2563EB"
+                    for bf, rf in zip(brief_flags, ramp_flags)
+                ]
+                mk_symbols = [
+                    "diamond" if rf else "circle" for rf in ramp_flags
+                ]
+                mk_sizes = [
+                    8.5 if rf else (8.0 if bf else 8.5)
+                    for bf, rf in zip(brief_flags, ramp_flags)
+                ]
+                hold_info = [
+                    (
+                        f"{float(s.get('duration_sec', 0.0)):.1f} s ("
+                        f"{int(s.get('n_blocks', s.get('n_windows', 1)))} "
+                        f"{'blocks' if 'n_blocks' in s else 'windows'} · "
+                        + (
+                            (
+                                "Ramp Sweep "
+                                + format(
+                                    float(s.get("ramp_ma_min", s["ma_level"])),
+                                    ".2f",
+                                )
+                                + "–"
+                                + format(
+                                    float(s.get("ramp_ma_max", s["ma_level"])),
+                                    ".2f",
+                                )
+                                + " mA"
+                            )
+                            if s.get("is_ramp_bin", False)
+                            else (
+                                "Brief Hold"
+                                if s.get("is_brief_hold", False)
+                                else "Settled"
+                            )
+                        )
+                        + ")"
+                    )
+                    for s in cur_steps
+                ]
+                lfp_custom = list(zip(median_y, sem_y, approx_uv2_y, hold_info))
                 uv2_hover_suffix = (
                     " (≈ %{customdata[2]:.2f} µV²)"
                     if unit_str == "a.u."
@@ -1070,6 +1402,45 @@ class StreamingViewMixin(ViewMixinHost):
                 )
 
                 fig_dr = make_subplots(specs=[[{"secondary_y": True}]])
+                ctx_list = cur_context_blocks or []
+                ctx_inc = [b for b in ctx_list if b.get("included", True)]
+                ctx_exc = [b for b in ctx_list if not b.get("included", True)]
+                if ctx_inc:
+                    fig_dr.add_trace(
+                        go.Scatter(
+                            x=[float(b["ma"]) for b in ctx_inc],
+                            y=[float(b["lfp"]) for b in ctx_inc],
+                            mode="markers",
+                            name="Raw Blocks (Included)",
+                            marker=dict(
+                                size=4.5,
+                                color="rgba(37, 99, 235, 0.22)",
+                                line=dict(width=0),
+                            ),
+                            hoverinfo="skip",
+                        ),
+                        secondary_y=False,
+                    )
+                if ctx_exc:
+                    fig_dr.add_trace(
+                        go.Scatter(
+                            x=[float(b["ma"]) for b in ctx_exc],
+                            y=[float(b["lfp"]) for b in ctx_exc],
+                            mode="markers",
+                            name="Transition / Excluded Blocks",
+                            marker=dict(
+                                size=4.8,
+                                symbol="circle-open",
+                                color="rgba(100, 116, 139, 0.50)",
+                                line=dict(
+                                    color="rgba(100, 116, 139, 0.50)",
+                                    width=1.4,
+                                ),
+                            ),
+                            hoverinfo="skip",
+                        ),
+                        secondary_y=False,
+                    )
                 fig_dr.add_trace(
                     go.Scatter(
                         x=ma_x,
@@ -1086,10 +1457,14 @@ class StreamingViewMixin(ViewMixinHost):
                         line=dict(
                             color="#2563EB",
                             width=2.5,
-                            shape="spline",
-                            smoothing=0.55,
+                            shape="linear",
                         ),
-                        marker=dict(size=8, color="#2563EB"),
+                        marker=dict(
+                            size=mk_sizes,
+                            symbol=mk_symbols,
+                            color=mk_colors,
+                            line=dict(color="#2563EB", width=2.2),
+                        ),
                         hovertemplate=(
                             "<b>"
                             f"{trace_name.split(' ±')[0]}"
@@ -1106,11 +1481,45 @@ class StreamingViewMixin(ViewMixinHost):
                             f"{val_fmt}"
                             "} "
                             f"{unit_str}"
+                            "<br>Step Hold: %{customdata[3]}"
                             "<extra></extra>"
                         ),
                     ),
                     secondary_y=False,
                 )
+                if any(brief_flags):
+                    fig_dr.add_trace(
+                        go.Scatter(
+                            x=[None],
+                            y=[None],
+                            mode="markers",
+                            name="Brief Hold (< 4 Blocks)",
+                            marker=dict(
+                                size=8,
+                                color="#FFFFFF",
+                                line=dict(color="#2563EB", width=2.2),
+                            ),
+                            hoverinfo="skip",
+                        ),
+                        secondary_y=False,
+                    )
+                if any(ramp_flags):
+                    fig_dr.add_trace(
+                        go.Scatter(
+                            x=[None],
+                            y=[None],
+                            mode="markers",
+                            name="Ramp Sweep (< 3 s/step)",
+                            marker=dict(
+                                size=8.5,
+                                symbol="diamond",
+                                color="#FFFFFF",
+                                line=dict(color="#2563EB", width=2.2),
+                            ),
+                            hoverinfo="skip",
+                        ),
+                        secondary_y=False,
+                    )
                 fig_dr.add_trace(
                     go.Scatter(
                         x=ma_x,
@@ -1121,8 +1530,7 @@ class StreamingViewMixin(ViewMixinHost):
                             color="#0D9488",
                             width=2.1,
                             dash="dot",
-                            shape="spline",
-                            smoothing=0.55,
+                            shape="linear",
                         ),
                         marker=dict(size=7, symbol="diamond", color="#0D9488"),
                         hovertemplate=(
@@ -1180,6 +1588,18 @@ class StreamingViewMixin(ViewMixinHost):
                         secondary_y=False,
                     )
                 else:
+                    if (
+                        imin_f is not None
+                        and imax_f is not None
+                        and imax_f > imin_f
+                    ):
+                        fig_dr.add_vrect(
+                            x0=imin_f,
+                            x1=imax_f,
+                            fillcolor="rgba(16, 185, 129, 0.07)",
+                            line_width=0,
+                            layer="below",
+                        )
                     if imin_f is not None:
                         fig_dr.add_vline(
                             x=imin_f,
@@ -1293,6 +1713,9 @@ class StreamingViewMixin(ViewMixinHost):
                         supp_min - supp_span * 0.12,
                         supp_max + supp_span * 0.18,
                     ],
+                    zeroline=True,
+                    zerolinecolor="rgba(148,163,184,0.45)",
+                    zerolinewidth=1.0,
                     fixedrange=False,
                     secondary_y=True,
                 )
@@ -1305,22 +1728,23 @@ class StreamingViewMixin(ViewMixinHost):
 
             td_250 = dose_res.get("td_250hz")
             if isinstance(td_250, dict) and len(td_250.get("steps", [])) >= 2:
+                tab0_lbl = (
+                    ":material/memory: "
+                    f"{fs_lfp_lbl}"
+                    " Spectral Power (a.u. · "
+                    f"{fft_sz}"
+                    "-Point Window)"
+                )
+                tab1_lbl = (
+                    ":material/graphic_eq: 250 Hz Sensing Time-Domain "
+                    "Signal (µV_rms · "
+                    f"{td_250.get('band_label', 'Target Band')}"
+                    ")"
+                )
+                pin_key = f"{key_prefix}_td_tab_pinned"
                 dr_tabs = st.tabs(
-                    [
-                        (
-                            ":material/memory: "
-                            f"{fs_lfp_lbl}"
-                            " Spectral Power (a.u. · "
-                            f"{fft_sz}"
-                            "-Point Window)"
-                        ),
-                        (
-                            ":material/graphic_eq: 250 Hz Sensing Time-Domain "
-                            "Signal (µV_rms · "
-                            f"{td_250.get('band_label', 'Target Band')}"
-                            ")"
-                        ),
-                    ]
+                    [tab0_lbl, tab1_lbl],
+                    default=tab1_lbl if st.session_state.get(pin_key) else None,
                 )
                 with dr_tabs[0]:
                     _render_dr_body(
@@ -1342,12 +1766,117 @@ class StreamingViewMixin(ViewMixinHost):
                         val_fmt=".1f",
                         y_axis_title="Mean LFP Power (a.u.)",
                         trace_name="Steady-State LFP ± SEM (a.u.)",
-                        sub_hover_label="De-Jumped Step Floor",
+                        sub_hover_label="Step Median",
                         mapped_au_pair=None,
                         plot_key_suffix="2hz",
+                        cur_context_blocks=dose_res.get("context_blocks"),
                     )
                 with dr_tabs[1]:
+                    foi_opts = [
+                        "Programmed FOI",
+                        "FOOOF Peak (Auto)",
+                        "Custom (Hz)",
+                    ]
+                    foi_c1, foi_c2 = st.columns(
+                        [7.5, 4.5], vertical_alignment="bottom"
+                    )
+                    with foi_c1:
+                        foi_sel = st.segmented_control(
+                            "250 Hz Target Frequency (FOI)",
+                            options=foi_opts,
+                            default=foi_opts[0],
+                            key=f"{key_prefix}_td_foi_mode",
+                            on_change=st.session_state.__setitem__,
+                            args=(pin_key, True),
+                            help=(
+                                "Default uses the recording's programmed "
+                                "TherapySnapshot FOI (±2.5 Hz). Switch to "
+                                "'FOOOF Peak (Auto)' to lock onto the periodic "
+                                "peak fitted by FOOOF on the upstream "
+                                "processed 250 Hz stream, or enter a custom "
+                                "center frequency in Hz."
+                            ),
+                        )
+                    if not foi_sel:
+                        foi_sel = foi_opts[0]
+                    sel_mode = (
+                        "fooof_peak"
+                        if "FOOOF" in str(foi_sel)
+                        else (
+                            "custom"
+                            if "Custom" in str(foi_sel)
+                            else "programmed"
+                        )
+                    )
+                    prog_foi = td_250.get("programmed_foi_hz", f_hz)
+                    fooof_foi = td_250.get("fooof_peak_hz")
+                    fooof_pw_db = td_250.get("fooof_peak_pw_db")
+                    def_cust_hz = float(
+                        fooof_foi
+                        if fooof_foi is not None
+                        else (prog_foi if prog_foi is not None else 20.0)
+                    )
+                    cust_hz_val = None
+                    with foi_c2:
+                        if sel_mode == "custom":
+                            cust_hz_val = float(
+                                st.number_input(
+                                    "Custom FOI (Hz)",
+                                    min_value=2.0,
+                                    max_value=112.5,
+                                    value=round(
+                                        min(max(2.0, def_cust_hz), 112.5), 2
+                                    ),
+                                    step=0.5,
+                                    format="%.2f",
+                                    key=f"{key_prefix}_td_custom_foi_hz",
+                                    on_change=st.session_state.__setitem__,
+                                    args=(pin_key, True),
+                                    help=(
+                                        "Center frequency in Hz (±2.5 Hz "
+                                        "window) for the 250 Hz time-domain "
+                                        "dose-response curve."
+                                    ),
+                                )
+                            )
+                        else:
+                            ref_bits = []
+                            if prog_foi is not None:
+                                ref_bits.append(
+                                    f"{tr_text('Programmed:')} "
+                                    f"`{float(prog_foi):.2f} Hz`"
+                                )
+                            if fooof_foi is not None:
+                                pw_s = (
+                                    f" (+{float(fooof_pw_db):.1f} dB)"
+                                    if isinstance(fooof_pw_db, (int, float))
+                                    and float(fooof_pw_db) > 0.0
+                                    else ""
+                                )
+                                ref_bits.append(
+                                    f"{tr_text('Upstream FOOOF:')} "
+                                    f"`{float(fooof_foi):.2f} Hz`{pw_s}"
+                                )
+                            if ref_bits:
+                                st.caption(" · ".join(ref_bits))
+
                     active_td_band = td_250
+                    cur_src_mode = str(
+                        td_250.get("foi_source_mode", "programmed")
+                    )
+                    cur_center = float(td_250.get("center_hz") or 0.0)
+                    needs_recomp = sel_mode != cur_src_mode or (
+                        sel_mode == "custom"
+                        and cust_hz_val is not None
+                        and abs(cust_hz_val - cur_center) > 1e-3
+                    )
+                    if callable(td_recompute_fn) and needs_recomp:
+                        recomp_td = td_recompute_fn(sel_mode, cust_hz_val)
+                        if (
+                            isinstance(recomp_td, dict)
+                            and len(recomp_td.get("steps", [])) >= 2
+                        ):
+                            active_td_band = recomp_td
                     td_steps = active_td_band["steps"]
                     td_step_by_ma = {
                         round(float(s["ma_level"]), 2): s for s in td_steps
@@ -1384,8 +1913,21 @@ class StreamingViewMixin(ViewMixinHost):
                     td_sug_lo_au = float(
                         active_td_band.get("suggested_lower_au", sug_lo)
                     )
-                    td_imin_badge = "≥20% Drop"
-                    td_imax_badge = "≥75% Max Effect"
+                    td_cliff = active_td_band.get("cliff_mode")
+                    td_imin_badge = (
+                        "Pre-Cliff Step"
+                        if td_cliff == "terminal_cliff_bracket"
+                        else "≥20% Drop"
+                    )
+                    td_imax_badge = (
+                        "Post-Onset Knee"
+                        if td_cliff == "post_onset_knee"
+                        else (
+                            "Peak Step"
+                            if td_cliff == "terminal_cliff_bracket"
+                            else "≥75% Max Effect"
+                        )
+                    )
                     if "Peak Suppression Step" in str(dr_strategy):
                         td_imax = float(td_peak_ma)
                         t_imin = 0.5 * float(td_peak_ma)
@@ -1402,34 +1944,34 @@ class StreamingViewMixin(ViewMixinHost):
                         td_imax = imax
                         td_imin_badge = "Clinician I<sub>min</sub>"
                         td_imax_badge = "Clinician I<sub>max</sub>"
-                    if (
-                        td_imin is not None
-                        and round(float(td_imin), 2) in td_step_by_ma
-                    ):
-                        s_min_td = td_step_by_ma[round(float(td_imin), 2)]
-                        td_sug_up_uv = float(s_min_td["mean_lfp"])
-                        td_sug_up_au = float(
-                            s_min_td.get("mapped_au_lfp", sug_up)
-                        )
-                        td_imin_supp = float(s_min_td["suppression_pct"])
-                    if (
-                        td_imax is not None
-                        and round(float(td_imax), 2) in td_step_by_ma
-                    ):
-                        s_max_td = td_step_by_ma[round(float(td_imax), 2)]
-                        td_sug_lo_uv = float(s_max_td["mean_lfp"])
-                        td_sug_lo_au = float(
-                            s_max_td.get("mapped_au_lfp", sug_lo)
-                        )
-                        td_imax_supp = float(s_max_td["suppression_pct"])
+                    if is_override_strat:
+                        if (
+                            td_imin is not None
+                            and round(float(td_imin), 2) in td_step_by_ma
+                        ):
+                            s_min_td = td_step_by_ma[round(float(td_imin), 2)]
+                            td_sug_up_uv = float(s_min_td["mean_lfp"])
+                            td_sug_up_au = float(
+                                s_min_td.get("mapped_au_lfp", sug_up)
+                            )
+                            td_imin_supp = float(s_min_td["suppression_pct"])
+                        if (
+                            td_imax is not None
+                            and round(float(td_imax), 2) in td_step_by_ma
+                        ):
+                            s_max_td = td_step_by_ma[round(float(td_imax), 2)]
+                            td_sug_lo_uv = float(s_max_td["mean_lfp"])
+                            td_sug_lo_au = float(
+                                s_max_td.get("mapped_au_lfp", sug_lo)
+                            )
+                            td_imax_supp = float(s_max_td["suppression_pct"])
                     st.caption(
                         (
                             ":material/info: **Preprocessed 250 Hz Sensing "
                             "Dose-Response (`"
                             f"{active_td_band.get('band_label', 'Bandpass')}"
-                            "`, `µV_rms`):** Steady-state step response (`1.0 "
-                            "s` sliding RMS windows, `1.5 s` post-switch "
-                            "transients trimmed)."
+                            "`, `µV_rms`):** All-sample plateau step response "
+                            "(`1.0 s` sliding RMS windows, `Mean ± SEM`)."
                         )
                     )
                     _render_dr_body(
@@ -1456,10 +1998,11 @@ class StreamingViewMixin(ViewMixinHost):
                             f"{active_td_band.get('f_hi', 30.0):.1f}"
                             " Hz, µV_rms)"
                         ),
-                        trace_name="Smoothed 250 Hz LFP ± SEM (µV_rms)",
-                        sub_hover_label="Unsmoothed Step Floor",
+                        trace_name="250 Hz Step LFP ± SEM (µV_rms)",
+                        sub_hover_label="Step Median",
                         mapped_au_pair=(td_sug_up_au, td_sug_lo_au),
                         plot_key_suffix="250hz",
+                        cur_context_blocks=active_td_band.get("context_blocks"),
                     )
             else:
                 _render_dr_body(
@@ -1481,9 +2024,10 @@ class StreamingViewMixin(ViewMixinHost):
                     val_fmt=".1f",
                     y_axis_title="Mean LFP Power (a.u.)",
                     trace_name="Steady-State LFP ± SEM (a.u.)",
-                    sub_hover_label="De-Jumped Step Floor",
+                    sub_hover_label="Step Median",
                     mapped_au_pair=None,
                     plot_key_suffix="2hz",
+                    cur_context_blocks=dose_res.get("context_blocks"),
                 )
             flat_warn = (
                 (
@@ -1495,6 +2039,45 @@ class StreamingViewMixin(ViewMixinHost):
                 if max_supp < 15.0 and dose_res.get("clinical_summary")
                 else ""
             )
+            reb_ma = dose_res.get("rebound_from_ma")
+            rebound_warn = (
+                (
+                    "  \n:material/info: **"
+                    + tr_text(
+                        "Non-monotonic LFP rebound observed at higher "
+                        "amplitudes"
+                    )
+                    + f" (≥ {float(reb_ma):.2f} mA); "
+                    + tr_text(
+                        "automatic Imax is anchored at or below peak "
+                        "suppression."
+                    )
+                    + "**"
+                )
+                if dose_res.get("has_rebound") and reb_ma is not None
+                else ""
+            )
+            cliff_warn = (
+                (
+                    "  \n:material/info: **"
+                    + tr_text(
+                        "Steep single-step transition between {0} mA and "
+                        "{1} mA; test finer 0.1–0.2 mA steps to refine Imin."
+                    ).format(f"{float(imin):.2f}", f"{float(imax):.2f}")
+                    + "**"
+                )
+                if cliff_mode == "terminal_cliff_bracket"
+                and imin is not None
+                and imax is not None
+                else ""
+            )
+            min_hold_s = float(dose_res.get("min_guaranteed_hold_sec") or 6.0)
+            blk_s = float(dose_res.get("avg_block_sec") or 3.0)
+            hold_rule_note = " " + tr_text(
+                "Hold each step ≥ {0} s (2 × {1} s blocks) to establish "
+                "a guaranteed tick; open rings mark brief holds (< 4 "
+                "blocks) and open diamonds mark rapid ramp sweeps."
+            ).format(f"{min_hold_s:g}", f"{blk_s:g}")
             st.caption(
                 (
                     ":material/menu_book: **Note:** Default "
@@ -1504,7 +2087,7 @@ class StreamingViewMixin(ViewMixinHost):
                     "**:material/tune: $I_{\\text{min}}$ / $I_{\\text{max}}$ "
                     "Strategy** above to set bedside motor/side-effect "
                     "thresholds."
-                    f"{flat_warn}"
+                    f"{hold_rule_note}{flat_warn}{rebound_warn}{cliff_warn}"
                 )
             )
 
@@ -1722,7 +2305,9 @@ class StreamingViewMixin(ViewMixinHost):
                 for channel in record:
                     if channel == "key":
                         continue
-                    sample_rate = record[channel].get("SampleRateInHz")
+                    sample_rate = DataProcessor.safe_sample_rate_hz(
+                        record[channel].get("SampleRateInHz"), default=0.0
+                    )
                     mode_keys = [
                         k for k in record[channel] if k.startswith("Mode-")
                     ]
@@ -1731,7 +2316,7 @@ class StreamingViewMixin(ViewMixinHost):
                         n_points = len(mode_data) if mode_data else 0
                         ticks = (
                             [i / sample_rate for i in range(n_points)]
-                            if (sample_rate and n_points)
+                            if (sample_rate > 0.0 and n_points)
                             else list(range(n_points))
                         )
                         color = palette[trace_idx % len(palette)]
@@ -1994,13 +2579,20 @@ class StreamingViewMixin(ViewMixinHost):
             # Check if any active channel has packet drops, stimulation-switch
             # gaps, or stitched recording gaps
             any_packet_gaps = any(
-                isinstance(ch_d.get("Integrity"), dict)
-                and (
-                    ch_d["Integrity"].get("missing_packets", 0) > 0
-                    or len(ch_d["Integrity"].get("stim_switch_gaps", [])) > 0
-                    or len(ch_d["Integrity"].get("recording_stitch_gaps", []))
-                    > 0
+                (
+                    isinstance(ch_d.get("Integrity"), dict)
+                    and (
+                        ch_d["Integrity"].get("missing_packets", 0) > 0
+                        or len(ch_d["Integrity"].get("stim_switch_gaps", []))
+                        > 0
+                        or len(
+                            ch_d["Integrity"].get("recording_stitch_gaps", [])
+                        )
+                        > 0
+                    )
                 )
+                or DataProcessor.channel_reconstructed_lead_offset_s(ch_d)
+                > 1e-9
                 for _, _, ch_d in channel_entries
             )
             stitched_counts = [
@@ -2116,10 +2708,12 @@ class StreamingViewMixin(ViewMixinHost):
             ):
                 with ch_tab:
                     ch_id = f"{key}|{channel}"
-                    proc_sig = np.asarray(
-                        ch_dict.get("TimeDomainData", []), dtype=float
+                    proc_sig = DataProcessor.safe_float_signal_array(
+                        ch_dict.get("TimeDomainData")
                     )
-                    fs = float(ch_dict.get("SampleRateInHz", 250.0) or 250.0)
+                    fs = DataProcessor.safe_sample_rate_hz(
+                        ch_dict.get("SampleRateInHz"), default=250.0
+                    )
                     nyquist = fs / 2.0
 
                     # Layer 3: Per-channel inline packet integrity & hardware
@@ -2324,34 +2918,29 @@ class StreamingViewMixin(ViewMixinHost):
                         isinstance(raw_entry, dict)
                         and raw_entry.get("TimeDomainData") is not None
                     ):
-                        raw_sig = np.asarray(
-                            raw_entry.get("TimeDomainData", proc_sig),
-                            dtype=float,
+                        raw_sig = DataProcessor.safe_float_signal_array(
+                            raw_entry.get("TimeDomainData", proc_sig)
                         )
                     elif isinstance(ch_diag, dict):
-                        raw_sig = np.asarray(
-                            ch_diag.get("raw_signal", proc_sig), dtype=float
+                        raw_sig = DataProcessor.safe_float_signal_array(
+                            ch_diag.get("raw_signal", proc_sig)
                         )
                     elif isinstance(ch_stim_diag, dict):
-                        raw_sig = np.asarray(
-                            ch_stim_diag.get("raw_signal", proc_sig),
-                            dtype=float,
+                        raw_sig = DataProcessor.safe_float_signal_array(
+                            ch_stim_diag.get("raw_signal", proc_sig)
                         )
                     else:
                         raw_sig = proc_sig
 
                     if isinstance(ch_diag, dict):
-                        ecg_input_sig = np.asarray(
-                            ch_diag.get("raw_signal", raw_sig), dtype=float
+                        ecg_input_sig = DataProcessor.safe_float_signal_array(
+                            ch_diag.get("raw_signal", raw_sig)
                         )
-                        ecg_clean_sig = np.asarray(
-                            ch_diag.get("clean_signal", proc_sig), dtype=float
+                        ecg_clean_sig = DataProcessor.safe_float_signal_array(
+                            ch_diag.get("clean_signal", proc_sig)
                         )
-                        ecg_art = np.asarray(
-                            ch_diag.get(
-                                "ecg_artifact", np.zeros_like(proc_sig)
-                            ),
-                            dtype=float,
+                        ecg_art = DataProcessor.safe_float_signal_array(
+                            ch_diag.get("ecg_artifact", np.zeros_like(proc_sig))
                         )
                         r_pks = np.asarray(
                             ch_diag.get("r_peaks", []), dtype=int
@@ -2363,18 +2952,16 @@ class StreamingViewMixin(ViewMixinHost):
                         r_pks = np.array([], dtype=int)
 
                     if isinstance(ch_stim_diag, dict):
-                        stim_input_sig = np.asarray(
-                            ch_stim_diag.get("raw_signal", raw_sig), dtype=float
+                        stim_input_sig = DataProcessor.safe_float_signal_array(
+                            ch_stim_diag.get("raw_signal", raw_sig)
                         )
-                        stim_clean_sig = np.asarray(
-                            ch_stim_diag.get("clean_signal", proc_sig),
-                            dtype=float,
+                        stim_clean_sig = DataProcessor.safe_float_signal_array(
+                            ch_stim_diag.get("clean_signal", proc_sig)
                         )
-                        stim_art_sig = np.asarray(
+                        stim_art_sig = DataProcessor.safe_float_signal_array(
                             ch_stim_diag.get(
                                 "artifact_signal", np.zeros_like(proc_sig)
-                            ),
-                            dtype=float,
+                            )
                         )
                     else:
                         stim_input_sig = raw_sig
@@ -2572,7 +3159,15 @@ class StreamingViewMixin(ViewMixinHost):
                             globals().get("DataProcessor")
                             or __import__("processor").DataProcessor
                         )
-                        has_ch_gaps = bool(stim_gaps or pkt_gaps or stitch_gaps)
+                        has_ch_gaps = bool(
+                            stim_gaps
+                            or pkt_gaps
+                            or stitch_gaps
+                            or dp_cls.channel_reconstructed_lead_offset_s(
+                                ch_dict
+                            )
+                            > 1e-9
+                        )
                         use_reconstructed_axis = (
                             has_ch_gaps
                             and gap_axis_mode != "Raw Concatenated Samples"
@@ -3614,16 +4209,41 @@ class StreamingViewMixin(ViewMixinHost):
                                     ecg_clean_sig if ch_ecg_applied else raw_sig
                                 )
                             )
-                            dr_stream = (
-                                DataProcessor.compute_streaming_dose_response(
-                                    paired_lfp=paired_lfp,
-                                    lfp_vec=lfp_val_vis,
-                                    ma_vec=ma_val_vis,
-                                    t_sec=t_lfp_vis,
-                                    td_signal=td_for_dr,
-                                    fs_td=fs,
-                                    sidx_vec=sidx_val_vis,
+                            dr_key_prefix = f"{key_prefix}_{ch_id}_{idx}_dr"
+                            foi_ui_raw = str(
+                                st.session_state.get(
+                                    f"{dr_key_prefix}_td_foi_mode",
+                                    "Programmed FOI",
                                 )
+                            )
+                            if "FOOOF" in foi_ui_raw:
+                                req_foi_mode = "fooof_peak"
+                            elif "Custom" in foi_ui_raw:
+                                req_foi_mode = "custom"
+                            else:
+                                req_foi_mode = "programmed"
+                            raw_cust_hz = st.session_state.get(
+                                f"{dr_key_prefix}_td_custom_foi_hz"
+                            )
+                            req_cust_hz = (
+                                float(raw_cust_hz)
+                                if isinstance(raw_cust_hz, (int, float))
+                                else None
+                            )
+                            dr_calc = (
+                                DataProcessor.compute_streaming_dose_response
+                            )
+                            dr_stream = dr_calc(
+                                paired_lfp=paired_lfp,
+                                lfp_vec=lfp_val_vis,
+                                ma_vec=ma_val_vis,
+                                t_sec=t_lfp_vis,
+                                td_signal=td_for_dr,
+                                fs_td=fs,
+                                sidx_vec=sidx_val_vis,
+                                target_band=active_band,
+                                td_foi_mode=req_foi_mode,
+                                td_custom_foi_hz=req_cust_hz,
                             )
                             dr_ch_lbl = self._format_channel_tab_label(
                                 key,
@@ -3638,7 +4258,7 @@ class StreamingViewMixin(ViewMixinHost):
                                 self._render_streaming_dose_response_card(
                                     dr_stream,
                                     hemi_label=dr_ch_lbl,
-                                    key_prefix=f"{key_prefix}_{ch_id}_{idx}_dr",
+                                    key_prefix=dr_key_prefix,
                                 )
                             else:
                                 st_steps = dr_stream.get("steps", [])
@@ -4545,6 +5165,12 @@ class StreamingViewMixin(ViewMixinHost):
                                     )
                                 )
 
+            if key_prefix == "BrainSense Streaming" and ch_tab_labels:
+                self._render_streaming_clinical_findings_panel(
+                    channel_labels=list(dict.fromkeys(ch_tab_labels)),
+                    key_prefix=f"{key_prefix}_on_state",
+                )
+
         return last_fig
 
     def display_bandpass_filter(
@@ -4725,12 +5351,18 @@ class StreamingViewMixin(ViewMixinHost):
             def _sort_k(it):
                 obj = it[1]
                 ticks = obj.get("TicksInMses")
-                if isinstance(ticks, (list, tuple)) and len(ticks) > 0:
+                if (
+                    isinstance(ticks, (list, tuple))
+                    and len(ticks) > 0
+                    and not isinstance(ticks[0], (bool, np.bool_))
+                ):
                     try:
-                        return float(ticks[0])
-                    except (TypeError, ValueError, IndexError):
+                        t_val = float(ticks[0])
+                        if np.isfinite(t_val):
+                            return (0, t_val, "")
+                    except (TypeError, ValueError, IndexError, OverflowError):
                         pass
-                return str(obj.get("FirstPacketDateTime", ""))
+                return (1, 0.0, str(obj.get("FirstPacketDateTime", "")))
 
             sorted_items = sorted(items, key=_sort_k)
             labels = [
@@ -4743,7 +5375,9 @@ class StreamingViewMixin(ViewMixinHost):
                 prev_ticks = prev_obj.get("TicksInMses")
                 curr_ticks = curr_obj.get("TicksInMses")
                 prev_p = prev_obj.get("GlobalPacketSizes")
-                fs_val = float(prev_obj.get("SampleRateInHz", 250.0) or 250.0)
+                fs_val = DataProcessor.safe_sample_rate_hz(
+                    prev_obj.get("SampleRateInHz"), default=250.0
+                )
                 gap_s = None
                 if (
                     isinstance(prev_ticks, (list, tuple))
@@ -4752,16 +5386,23 @@ class StreamingViewMixin(ViewMixinHost):
                     and len(prev_ticks) > 0
                     and len(curr_ticks) > 0
                     and len(prev_p) > 0
+                    and not any(
+                        isinstance(v, (bool, np.bool_))
+                        for v in (prev_ticks[-1], prev_p[-1], curr_ticks[0])
+                    )
                 ):
                     try:
                         end_ms = (
                             float(prev_ticks[-1])
                             + (float(prev_p[-1]) / fs_val) * 1000.0
                         )
-                        gap_s = max(
-                            0.0, (float(curr_ticks[0]) - end_ms) / 1000.0
+                        diff_s = (float(curr_ticks[0]) - end_ms) / 1000.0
+                        gap_s = (
+                            max(0.0, diff_s)
+                            if (np.isfinite(end_ms) and np.isfinite(diff_s))
+                            else None
                         )
-                    except (TypeError, ValueError, IndexError):
+                    except (TypeError, ValueError, IndexError, OverflowError):
                         gap_s = None
                 if gap_s is not None:
                     inter_gaps_s.append(f"+{gap_s:.1f}s")
@@ -5687,14 +6328,14 @@ class StreamingViewMixin(ViewMixinHost):
         """
 
         Render the Clinical Decision folder at the end (below the Signal &
-        Spectrum Inspector),
-        allowing per-channel selection of PATS ECG subtraction vs. retaining the
-        original raw signal.
+        Spectrum Inspector), allowing per-channel selection of PATS ECG
+        subtraction vs. retaining the original raw signal via a compact
+        scrollable triage table.
 
         """
         del diagnostics
         options = ["Apply PATS ECG Subtraction", "Retain Original Raw Signal"]
-        channel_decisions = {}
+        channel_decisions: dict[str, bool] = {}
         any_ecg_detected = False
         if gate_summaries:
             for gate in gate_summaries.values():
@@ -5715,37 +6356,45 @@ class StreamingViewMixin(ViewMixinHost):
                 else self._format_channel_tab_label("", k)
             )
 
-        preview_bits = []
-        for k in gate_keys:
-            d_k = f"{field_name}_ch_decision_{k}"
-            default_opt = (
+        dec_keys = {k: f"{field_name}_ch_decision_{k}" for k in gate_keys}
+        gate_default = {
+            k: (
                 options[0]
                 if bool(gate_summaries[k].get("gate_passed", False))
                 else options[1]
             )
-            cur_opt = st.session_state.get(d_k, default_opt)
-            preview_bits.append(
-                (
-                    f"{_lbl(k)}"
-                    ": "
-                    f"{'Subtract' if cur_opt == options[0] else 'Retain Raw'}"
-                )
+            for k in gate_keys
+        }
+        prev_bool = {
+            k: (
+                st.session_state.get(dec_keys[k], gate_default[k]) == options[0]
             )
-        hdr_summary = (
-            " · ".join(preview_bits)
-            if preview_bits
-            else ("Subtract" if any_ecg_detected else "Retain Raw")
+            for k in gate_keys
+        }
+        n_total = len(gate_keys)
+        n_flagged = sum(
+            1
+            for k in gate_keys
+            if bool(gate_summaries[k].get("gate_passed", False))
         )
+        n_sub_hdr = sum(1 for v in prev_bool.values() if v)
+        n_raw_hdr = n_total - n_sub_hdr
+        if n_total > 0:
+            exp_title = (
+                ":material/fact_check: **Artifact Removal Decision — "
+                "Per-Channel ECG Subtraction** — "
+                f"{n_sub_hdr} Subtract · {n_raw_hdr} Retain "
+                f"Raw ({n_flagged}/{n_total} ECG Suspected)"
+            )
+        else:
+            fallback_hdr = "Subtract" if any_ecg_detected else "Retain Raw"
+            exp_title = (
+                ":material/check_circle: **Artifact Removal Decision — "
+                "Per-Channel ECG Subtraction** — "
+                f"Active: `{fallback_hdr}`"
+            )
 
-        with st.expander(
-            (
-                ":material/check_circle: **Clinical Decision — Per-Channel "
-                "ECG Subtraction** — Active: `"
-                f"{hdr_summary}"
-                "`"
-            ),
-            expanded=False,
-        ):
+        with st.expander(exp_title, expanded=False):
             st.caption(
                 (
                     "After inspecting the LFP signal trace, full-Nyquist "
@@ -5755,20 +6404,18 @@ class StreamingViewMixin(ViewMixinHost):
                     "signal or retain the original raw LFP."
                 )
             )
-            if len(gate_keys) > 1:
-                dec_keys = {
-                    k: f"{field_name}_ch_decision_{k}" for k in gate_keys
-                }
-                gate_default = {
-                    k: (
-                        options[0]
-                        if bool(gate_summaries[k].get("gate_passed", False))
-                        else options[1]
+            if n_total > 0:
+                tb_f, b1, b2, b3 = st.columns(
+                    [3.6, 2.8, 2.8, 2.8], vertical_alignment="center"
+                )
+                with tb_f:
+                    filt_choice = st.segmented_control(
+                        "ECG Triage View",
+                        options=["All Channels", "Flagged Only"],
+                        default="All Channels",
+                        key=f"{field_name}_ecg_dec_filter",
+                        label_visibility="collapsed",
                     )
-                    for k in gate_keys
-                }
-
-                b1, b2, b3, _ = st.columns([3, 3, 3, 3])
                 bulk_target = None
                 with b1:
                     if st.button(
@@ -5794,109 +6441,151 @@ class StreamingViewMixin(ViewMixinHost):
                 if bulk_target is not None:
                     for k, v in bulk_target.items():
                         st.session_state[dec_keys[k]] = v
+                    st.session_state[f"{field_name}_ecg_tbl_ver"] = (
+                        int(
+                            st.session_state.get(f"{field_name}_ecg_tbl_ver", 0)
+                        )
+                        + 1
+                    )
                     st.rerun()
 
-                status_bits = []
-                for k in gate_keys:
-                    cur = st.session_state.get(dec_keys[k], gate_default[k])
-                    status_bits.append(
+                is_flagged_only = "Flagged" in str(filt_choice or "")
+                visible_keys = (
+                    [
+                        k
+                        for k in gate_keys
+                        if bool(gate_summaries[k].get("gate_passed", False))
+                    ]
+                    if is_flagged_only
+                    else list(gate_keys)
+                )
+                channel_decisions = dict(prev_bool)
+                if not visible_keys:
+                    st.session_state[f"{field_name}_ecg_table_row_keys"] = []
+                    st.caption(
                         (
-                            f"{_lbl(k)}"
-                            ": **"
-                            f"{'Subtract' if cur == options[0] else 'Raw'}"
-                            "**"
+                            ":material/check_circle: No channels triggered the "
+                            "automated ECG quality gate. Switch to 'All "
+                            "Channels' to inspect or override individual "
+                            "channels."
                         )
                     )
-                st.caption(":material/list_alt: " + " · ".join(status_bits))
-                dec_tabs = self._open_channel_tabs([_lbl(k) for k in gate_keys])
-
-                for ch_tab, ch_key in zip(dec_tabs, gate_keys):
-                    gate = gate_summaries[ch_key]
-                    passed = bool(gate.get("gate_passed", False))
-                    ch_label = _lbl(ch_key)
-                    with ch_tab:
-                        if passed:
-                            st.markdown(
-                                (
-                                    "**"
-                                    f"{ch_label}"
-                                    "** &nbsp; :orange-badge[:material/"
-                                    "warning: ECG Suspected]"
-                                )
-                            )
-                        else:
-                            st.markdown(
-                                (
-                                    "**"
-                                    f"{ch_label}"
-                                    "** &nbsp; :green-badge[:material/"
-                                    "check_circle: Clean / Low Artifact]"
-                                )
-                            )
-                        st.caption(
-                            (
-                                "Quality Gate: HR `"
-                                f"{float(gate.get('heart_rate_bpm', 0.0)):.1f}"
-                                " bpm` · Autocorr `"
-                                f"{float(gate.get('autocorr_max', 0.0)):.2f}"
-                                "` · Kurtosis `"
-                                f"{float(gate.get('kurtosis', 0.0)):.1f}"
-                                "` · R-peaks `"
-                                f"{int(gate.get('num_peaks', 0))}"
-                                "`"
-                            )
+                else:
+                    rows = []
+                    for ch_k in visible_keys:
+                        gate = gate_summaries[ch_k]
+                        passed = bool(gate.get("gate_passed", False))
+                        hr_v = float(gate.get("heart_rate_bpm", 0.0))
+                        ac_v = float(gate.get("autocorr_max", 0.0))
+                        ku_v = float(gate.get("kurtosis", 0.0))
+                        npk_v = int(
+                            gate.get("num_peaks", gate.get("r_count", 0))
                         )
-                        radio_kwargs = (
-                            {}
-                            if dec_keys[ch_key] in st.session_state
-                            else {"index": options.index(gate_default[ch_key])}
+                        rows.append(
+                            {
+                                "Apply PATS": bool(prev_bool[ch_k]),
+                                "Recording · Channel": _lbl(ch_k),
+                                "Quality Gate": (
+                                    tr_text("ECG Suspected")
+                                    if passed
+                                    else tr_text("Clean / Low Artifact")
+                                ),
+                                "Cardiac Metrics": (
+                                    f"HR {hr_v:.1f} bpm · r={ac_v:.2f} · "
+                                    f"Kurt {ku_v:.1f} · {npk_v} "
+                                    f"{tr_text('beats')}"
+                                ),
+                                "Active Pipeline": (
+                                    tr_text("Subtract")
+                                    if prev_bool[ch_k]
+                                    else tr_text("Retain Raw")
+                                ),
+                            }
                         )
-                        ch_choice = st.radio(
-                            f"Downstream signal for {ch_label}:",
-                            options=options,
-                            key=dec_keys[ch_key],
-                            horizontal=True,
-                            help=(
-                                "Pre-selected based on automated ECG screening "
-                                "findings for "
-                                f"{ch_label}"
-                                "."
+                    tbl_ver = int(
+                        st.session_state.get(f"{field_name}_ecg_tbl_ver", 0)
+                    )
+                    filt_slug = "flagged" if is_flagged_only else "all"
+                    editor_key = (
+                        f"{field_name}_ecg_dec_table_{filt_slug}_v{tbl_ver}"
+                    )
+                    st.session_state[f"{field_name}_ecg_table_active_key"] = (
+                        editor_key
+                    )
+                    st.session_state[f"{field_name}_ecg_table_row_keys"] = list(
+                        visible_keys
+                    )
+                    tbl_h = min(380, max(115, 42 + 36 * len(rows)))
+                    edited_df = st.data_editor(
+                        pd.DataFrame(rows),
+                        column_config={
+                            "Apply PATS": st.column_config.CheckboxColumn(
+                                "Apply PATS",
+                                help=(
+                                    "Check to carry forward the PATS "
+                                    "ECG-subtracted signal; uncheck to retain "
+                                    "the original raw LFP."
+                                ),
+                                default=False,
                             ),
-                            **radio_kwargs,
-                        )
-                        channel_decisions[ch_key] = (
-                            ch_choice == "Apply PATS ECG Subtraction"
-                        )
+                            "Recording · Channel": st.column_config.TextColumn(
+                                "Recording · Channel", disabled=True
+                            ),
+                            "Quality Gate": st.column_config.TextColumn(
+                                "Quality Gate", disabled=True
+                            ),
+                            "Cardiac Metrics": st.column_config.TextColumn(
+                                "Cardiac Metrics", disabled=True
+                            ),
+                            "Active Pipeline": st.column_config.TextColumn(
+                                "Active Pipeline", disabled=True
+                            ),
+                        },
+                        disabled=[
+                            "Recording · Channel",
+                            "Quality Gate",
+                            "Cardiac Metrics",
+                            "Active Pipeline",
+                        ],
+                        hide_index=True,
+                        height=tbl_h,
+                        width="stretch",
+                        key=editor_key,
+                    )
+                    if isinstance(edited_df, pd.DataFrame) and (
+                        "Apply PATS" in edited_df.columns
+                    ):
+                        col_vals = edited_df["Apply PATS"].tolist()
+                        for idx_r, ch_k in enumerate(visible_keys):
+                            if idx_r < len(col_vals):
+                                channel_decisions[ch_k] = bool(col_vals[idx_r])
 
-                applied_lbls = [
-                    _lbl(k) for k, v in channel_decisions.items() if v
-                ]
-                retained_lbls = [
-                    _lbl(k) for k, v in channel_decisions.items() if not v
-                ]
-                apply_sub = any(channel_decisions.values())
-                if applied_lbls and retained_lbls:
+                for k, is_on in channel_decisions.items():
+                    st.session_state[dec_keys[k]] = (
+                        options[0] if is_on else options[1]
+                    )
+                if channel_decisions != prev_bool:
+                    st.rerun()
+
+                n_app = sum(1 for v in channel_decisions.values() if v)
+                n_ret = n_total - n_app
+                apply_sub = n_app > 0
+                if n_app > 0 and n_ret > 0:
                     st.caption(
                         (
                             ":material/check_circle: **Active Per-Channel "
-                            "Pipeline:** PATS ECG subtraction applied to **"
-                            f"{len(applied_lbls)}"
-                            "** channel(s) ("
-                            f"{', '.join(applied_lbls)}"
-                            "); original raw signal retained on **"
-                            f"{len(retained_lbls)}"
-                            "** channel(s) ("
-                            f"{', '.join(retained_lbls)}"
-                            ")."
+                            f"Pipeline:** PATS ECG subtraction applied to "
+                            f"**{n_app}/{n_total}** channel(s); original raw "
+                            f"signal retained on **{n_ret}/{n_total}** "
+                            "channel(s)."
                         )
                     )
-                elif applied_lbls:
+                elif n_app > 0:
                     st.caption(
                         (
                             ":material/check_circle: **Active Pipeline:** PATS "
                             "ECG-subtracted signal carried forward for all "
-                            f"{len(applied_lbls)}"
-                            " channels."
+                            f"{n_app} channels."
                         )
                     )
                 else:
@@ -5923,11 +6612,6 @@ class StreamingViewMixin(ViewMixinHost):
                     ),
                 )
                 apply_sub = chosen_decision == "Apply PATS ECG Subtraction"
-                if gate_keys:
-                    channel_decisions[gate_keys[0]] = apply_sub
-                    st.session_state[
-                        f"{field_name}_ch_decision_{gate_keys[0]}"
-                    ] = chosen_decision
                 if apply_sub:
                     st.caption(
                         (
@@ -5979,33 +6663,51 @@ class StreamingViewMixin(ViewMixinHost):
                 n_susp += 1
             max_db = max(max_db, float(d_ch.get("peak_atten_db", 0.0)))
 
-        if n_total > 0:
-            if n_susp > 0:
-                stim_hdr_str = (
-                    "Observed narrowband/subharmonic peak on "
-                    f"{n_susp}"
-                    "/"
-                    f"{n_total}"
-                    " channel(s) (Max -"
-                    f"{max_db:.1f}"
-                    " dB)"
-                )
-            else:
-                stim_hdr_str = (
-                    "0/"
-                    f"{n_total}"
-                    " channels with 0–125 Hz stim/subharmonic peak (Clean — "
-                    "Raw Retained)"
-                )
-        else:
-            stim_hdr_str = "Observed-Peak & Subharmonic Scanner (0–125 Hz)"
+        def _parrm_lbl(k):
+            return (
+                self._format_channel_tab_label(k.split("|")[0], k.split("|")[1])
+                if "|" in k
+                else self._format_channel_tab_label("", k)
+            )
 
-        channel_decisions = {}
-        selected_peaks_by_channel = {}
         parrm_options = [
             "Apply PARRM Subtraction",
             "Retain Original Raw Signal",
         ]
+        dec_keys = {k: f"{field_name}_parrm_ch_dec_{k}" for k in diag_keys}
+        gate_default = {
+            k: (
+                parrm_options[0]
+                if bool(diagnostics[k].get("artifact_suspected", False))
+                else parrm_options[1]
+            )
+            for k in diag_keys
+        }
+        prev_bool = {
+            k: (
+                st.session_state.get(dec_keys[k], gate_default[k])
+                == parrm_options[0]
+            )
+            for k in diag_keys
+        }
+        n_sub_hdr = sum(1 for v in prev_bool.values() if v)
+        n_raw_hdr = n_total - n_sub_hdr
+        if n_total > 0:
+            if n_susp > 0:
+                stim_hdr_str = (
+                    f"{n_sub_hdr} Subtract · {n_raw_hdr} Retain Raw "
+                    f"({n_susp}/{n_total} Peak Observed, Max -{max_db:.1f} dB)"
+                )
+            else:
+                stim_hdr_str = (
+                    f"{n_sub_hdr} Subtract · {n_raw_hdr} Retain Raw "
+                    f"(0/{n_total} Peak Observed)"
+                )
+        else:
+            stim_hdr_str = "Observed-Peak & Subharmonic Scanner (0–125 Hz)"
+
+        channel_decisions: dict[str, bool] = {}
+        selected_peaks_by_channel: dict[str, list[float]] = {}
 
         with st.expander(
             (
@@ -6027,18 +6729,96 @@ class StreamingViewMixin(ViewMixinHost):
             )
 
             if diag_keys:
-                tab_labels = [
-                    self._format_channel_tab_label(
-                        k.split("|")[0], k.split("|")[1]
+                tb_f, b1, b2, b3 = st.columns(
+                    [3.6, 2.8, 2.8, 2.8], vertical_alignment="center"
+                )
+                with tb_f:
+                    filt_choice = st.segmented_control(
+                        "PARRM Triage View",
+                        options=["All Channels", "Flagged Only"],
+                        default="All Channels",
+                        key=f"{field_name}_parrm_dec_filter",
+                        label_visibility="collapsed",
                     )
-                    if "|" in k
-                    else self._format_channel_tab_label("", k)
-                    for k in diag_keys
-                ]
-                ch_tabs = self._open_channel_tabs(tab_labels)
-                for c_tab, ch_key in zip(ch_tabs, diag_keys):
-                    with c_tab:
-                        d_ch = diagnostics[ch_key]
+                bulk_target = None
+                with b1:
+                    if st.button(
+                        ":material/auto_fix_high: Follow Observed Gate",
+                        key=f"{field_name}_parrm_bulk_gate",
+                        width="stretch",
+                    ):
+                        bulk_target = dict(gate_default)
+                with b2:
+                    if st.button(
+                        ":material/done_all: Subtract on all channels",
+                        key=f"{field_name}_parrm_bulk_all",
+                        width="stretch",
+                    ):
+                        bulk_target = {k: parrm_options[0] for k in diag_keys}
+                with b3:
+                    if st.button(
+                        ":material/undo: Retain raw on all channels",
+                        key=f"{field_name}_parrm_bulk_none",
+                        width="stretch",
+                    ):
+                        bulk_target = {k: parrm_options[1] for k in diag_keys}
+                if bulk_target is not None:
+                    for k, v in bulk_target.items():
+                        st.session_state[dec_keys[k]] = v
+                    st.session_state[f"{field_name}_parrm_tbl_ver"] = (
+                        int(
+                            st.session_state.get(
+                                f"{field_name}_parrm_tbl_ver", 0
+                            )
+                        )
+                        + 1
+                    )
+                    st.rerun()
+
+                peaks_channels: list[str] = []
+                for ch_k in diag_keys:
+                    det_pks = list(
+                        diagnostics[ch_k].get("detected_peaks") or []
+                    )
+                    if det_pks:
+                        peaks_channels.append(ch_k)
+                        pk_map = {
+                            p["label"]: float(p["freq_hz"]) for p in det_pks
+                        }
+                        pk_ms_k = f"{field_name}_parrm_peaks_{ch_k}"
+                        stored_lbls = st.session_state.get(
+                            pk_ms_k, list(pk_map.keys())[:2]
+                        )
+                        selected_peaks_by_channel[ch_k] = [
+                            pk_map[lb] for lb in stored_lbls if lb in pk_map
+                        ]
+
+                is_flagged_only = "Flagged" in str(filt_choice or "")
+                visible_keys = (
+                    [
+                        k
+                        for k in diag_keys
+                        if bool(diagnostics[k].get("artifact_suspected", False))
+                    ]
+                    if is_flagged_only
+                    else list(diag_keys)
+                )
+                channel_decisions = dict(prev_bool)
+                if not visible_keys:
+                    st.session_state[f"{field_name}_parrm_table_row_keys"] = []
+                    st.caption(
+                        (
+                            ":material/check_circle: No narrowband or "
+                            "subharmonic stimulation peaks (`4–125 Hz`) "
+                            "triggered the automated gate. Switch to 'All "
+                            "Channels' to inspect or override individual "
+                            "channels."
+                        )
+                    )
+                else:
+                    rows = []
+                    for ch_k in visible_keys:
+                        d_ch = diagnostics[ch_k]
                         suspected = bool(d_ch.get("artifact_suspected", False))
                         applied_ch = bool(d_ch.get("applied", suspected))
                         prom_ratio = float(d_ch.get("prominence_ratio", 1.0))
@@ -6055,36 +6835,6 @@ class StreamingViewMixin(ViewMixinHost):
                             0.0,
                             float(d_ch.get("candidate_peak_atten_db", peak_db)),
                         )
-                        detected_peaks = list(d_ch.get("detected_peaks") or [])
-
-                        if suspected:
-                            st.markdown(
-                                (
-                                    "**"
-                                    f"{ch_key}"
-                                    "** &nbsp; :orange-badge[:material/"
-                                    "warning: Narrowband / subharmonic peak "
-                                    "observed ("
-                                    f"{prom_ratio:.0f}"
-                                    "× at "
-                                    f"{alias_pk:.2f}"
-                                    " Hz)]"
-                                )
-                            )
-                        else:
-                            st.markdown(
-                                (
-                                    "**"
-                                    f"{ch_key}"
-                                    "** &nbsp; :green-badge[:material/"
-                                    "check_circle: No narrowband or "
-                                    "subharmonic peak in 0–125 Hz ("
-                                    f"{prom_ratio:.1f}"
-                                    "× max) — Raw retained]"
-                                )
-                            )
-
-                        m1, m2, m3, m4 = st.columns(4)
                         eff_hz = float(
                             d_ch.get(
                                 "effective_freq_hz",
@@ -6094,104 +6844,141 @@ class StreamingViewMixin(ViewMixinHost):
                         ref_p = float(d_ch.get("refined_period", 0.0))
                         n_taps = int(d_ch.get("active_tap_count", 0))
                         cycle_ms = 1000.0 / max(eff_hz, 1e-6)
-                        with m1:
-                            st.metric("Refined target rate", f"{eff_hz:.2f} Hz")
-                        with m2:
-                            st.metric(
-                                "Artifact cycle period",
-                                f"{cycle_ms:.1f} ms",
-                                delta=f"{ref_p:.2f} samples/cycle",
-                                delta_color="off",
-                                help=(
-                                    "Repetition interval of one stimulation "
-                                    "or subharmonic artifact cycle "
-                                    f"(T = fs / f = {ref_p:.2f} sample "
-                                    "intervals at 250 Hz)."
-                                ),
+                        if applied_ch and peak_db >= 0.05:
+                            db_s = f"-{peak_db:.1f} dB"
+                        elif not applied_ch and cand_db >= 0.5:
+                            db_s = (
+                                f"0.0 dB ({tr_text('Preview')} "
+                                f"-{cand_db:.1f} dB)"
                             )
-                        with m3:
-                            st.metric("Template kernel taps", f"{n_taps} taps")
-                        with m4:
-                            if applied_ch and peak_db >= 0.05:
-                                db_metric_str = f"-{peak_db:.1f} dB"
-                            elif not applied_ch and cand_db >= 0.5:
-                                db_metric_str = (
-                                    f"0.0 dB (Preview -{cand_db:.1f} dB)"
+                        else:
+                            db_s = (
+                                f"0.0 dB ({tr_text('Skipped')})"
+                                if not applied_ch
+                                else "0.0 dB"
+                            )
+                        gate_txt = (
+                            (
+                                f"{tr_text('Peak Observed')} "
+                                f"({prom_ratio:.0f}× @ {alias_pk:.2f} Hz)"
+                            )
+                            if suspected
+                            else (f"{tr_text('Clean')} ({prom_ratio:.1f}× max)")
+                        )
+                        rows.append(
+                            {
+                                "Apply PARRM": bool(prev_bool[ch_k]),
+                                "Recording · Channel": _parrm_lbl(ch_k),
+                                "Screening Gate": gate_txt,
+                                "Refined Rate / Period": (
+                                    f"{eff_hz:.2f} Hz · {cycle_ms:.1f} ms "
+                                    f"({ref_p:.2f} {tr_text('samp')})"
+                                ),
+                                "Kernel / Attenuation": (
+                                    f"{n_taps} {tr_text('taps')} · {db_s}"
+                                ),
+                            }
+                        )
+                    tbl_ver = int(
+                        st.session_state.get(f"{field_name}_parrm_tbl_ver", 0)
+                    )
+                    filt_slug = "flagged" if is_flagged_only else "all"
+                    editor_key = (
+                        f"{field_name}_parrm_dec_table_{filt_slug}_v{tbl_ver}"
+                    )
+                    st.session_state[f"{field_name}_parrm_table_active_key"] = (
+                        editor_key
+                    )
+                    st.session_state[f"{field_name}_parrm_table_row_keys"] = (
+                        list(visible_keys)
+                    )
+                    tbl_h = min(380, max(115, 42 + 36 * len(rows)))
+                    edited_df = st.data_editor(
+                        pd.DataFrame(rows),
+                        column_config={
+                            "Apply PARRM": st.column_config.CheckboxColumn(
+                                "Apply PARRM",
+                                help=(
+                                    "Check to apply PARRM stimulation "
+                                    "artifact subtraction; uncheck to retain "
+                                    "the original raw signal."
+                                ),
+                                default=False,
+                            ),
+                            "Recording · Channel": st.column_config.TextColumn(
+                                "Recording · Channel", disabled=True
+                            ),
+                            "Screening Gate": st.column_config.TextColumn(
+                                "Screening Gate", disabled=True
+                            ),
+                            "Refined Rate / Period": (
+                                st.column_config.TextColumn(
+                                    "Refined Rate / Period", disabled=True
                                 )
-                            else:
-                                db_metric_str = (
-                                    "0.0 dB (Skipped)"
-                                    if not applied_ch
-                                    else "0.0 dB"
-                                )
-                            st.metric("Peak attenuation", db_metric_str)
+                            ),
+                            "Kernel / Attenuation": st.column_config.TextColumn(
+                                "Kernel / Attenuation", disabled=True
+                            ),
+                        },
+                        disabled=[
+                            "Recording · Channel",
+                            "Screening Gate",
+                            "Refined Rate / Period",
+                            "Kernel / Attenuation",
+                        ],
+                        hide_index=True,
+                        height=tbl_h,
+                        width="stretch",
+                        key=editor_key,
+                    )
+                    if isinstance(edited_df, pd.DataFrame) and (
+                        "Apply PARRM" in edited_df.columns
+                    ):
+                        col_vals = edited_df["Apply PARRM"].tolist()
+                        for idx_r, ch_k in enumerate(visible_keys):
+                            if idx_r < len(col_vals):
+                                channel_decisions[ch_k] = bool(col_vals[idx_r])
 
-                        # Interactive Subharmonic / Narrowband Peak Selector +
-                        # Per-Channel Action
-                        c_pk_sel, c_act_sel = st.columns([2.2, 1.4])
-                        with c_pk_sel:
-                            if detected_peaks:
-                                pk_label_to_hz = {
-                                    p["label"]: float(p["freq_hz"])
-                                    for p in detected_peaks
-                                }
-                                pk_labels = list(pk_label_to_hz.keys())
-                                pk_ms_key = f"{field_name}_parrm_peaks_{ch_key}"
-                                default_pk_labels = pk_labels[:2]
-                                sel_labels = st.multiselect(
-                                    (
-                                        "Observed narrowband / subharmonic "
-                                        "peaks to remove ("
-                                        f"{ch_key.split('|')[-1]}"
-                                        "):"
-                                    ),
-                                    options=pk_labels,
-                                    default=default_pk_labels,
-                                    key=pk_ms_key,
-                                    help=(
-                                        "Select one or more observed "
-                                        "narrowband stimulation (≤125 Hz), "
-                                        "folded alias, or subharmonic peaks to "
-                                        "remove sequentially via PARRM."
-                                    ),
-                                )
-                                selected_peaks_by_channel[ch_key] = [
-                                    pk_label_to_hz[lbl]
-                                    for lbl in sel_labels
-                                    if lbl in pk_label_to_hz
-                                ]
-                            else:
-                                st.caption(
-                                    (
-                                        ":material/info: No narrowband "
-                                        "stimulation (`≤ 125 Hz`), folded "
-                                        "alias, or subharmonic peak detected "
-                                        "above background on this channel."
-                                    )
-                                )
-                        with c_act_sel:
-                            dec_key = f"{field_name}_parrm_ch_dec_{ch_key}"
-                            def_idx = 0 if suspected else 1
-                            r_kw = (
-                                {}
-                                if dec_key in st.session_state
-                                else {"index": def_idx}
-                            )
-                            ch_act = st.radio(
-                                f"Downstream action ({ch_key.split('|')[-1]}):",
-                                options=parrm_options,
-                                key=dec_key,
-                                horizontal=True,
-                                help=(
-                                    "Defaults to 'Apply PARRM Subtraction' "
-                                    "only when a narrowband or subharmonic "
-                                    "peak is empirically observed in 0–125 Hz."
-                                ),
-                                **r_kw,
-                            )
-                            channel_decisions[ch_key] = (
-                                ch_act == parrm_options[0]
-                            )
+                for k, is_on in channel_decisions.items():
+                    st.session_state[dec_keys[k]] = (
+                        parrm_options[0] if is_on else parrm_options[1]
+                    )
+
+                if peaks_channels:
+                    pk_c1, pk_c2 = st.columns([1.4, 2.2])
+                    with pk_c1:
+                        insp_ch = st.selectbox(
+                            "Channel subharmonic peak selection",
+                            options=peaks_channels,
+                            format_func=_parrm_lbl,
+                            key=f"{field_name}_parrm_peak_ch_sel",
+                        )
+                    det_sel = list(
+                        diagnostics[insp_ch].get("detected_peaks") or []
+                    )
+                    pk_label_to_hz = {
+                        p["label"]: float(p["freq_hz"]) for p in det_sel
+                    }
+                    pk_labels = list(pk_label_to_hz.keys())
+                    pk_ms_key = f"{field_name}_parrm_peaks_{insp_ch}"
+                    with pk_c2:
+                        sel_labels = st.multiselect(
+                            "Observed narrowband / subharmonic peaks to remove",
+                            options=pk_labels,
+                            default=pk_labels[:2],
+                            key=pk_ms_key,
+                            help=(
+                                "Select one or more observed narrowband "
+                                "stimulation (≤125 Hz), folded alias, or "
+                                "subharmonic peaks to remove sequentially via "
+                                "PARRM."
+                            ),
+                        )
+                    selected_peaks_by_channel[insp_ch] = [
+                        pk_label_to_hz[lbl]
+                        for lbl in sel_labels
+                        if lbl in pk_label_to_hz
+                    ]
             else:
                 st.caption(
                     (

@@ -4,12 +4,14 @@ Zero UI dependencies (no streamlit, plotly, or st_aggrid imports).
 """
 
 from collections import OrderedDict
+from collections.abc import Mapping
 from datetime import datetime
 from functools import lru_cache
 import hashlib
 import importlib
 import sys
 import threading
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -358,6 +360,8 @@ class SignalPrimitivesMixin:
             channel_map.items(), key=lambda kv: len(kv[0]), reverse=True
         )
         # Split by comma for multiple channels
+        if not isinstance(channel_str, str):
+            return ""
         channels = channel_str.split(",")
         transformed = []
         for ch in channels:
@@ -460,16 +464,53 @@ class SignalPrimitivesMixin:
         return out
 
     @staticmethod
+    def safe_sample_rate_hz(raw_fs: Any, default: float = 250.0) -> float:
+        """Parse positive finite sample rate in Hz, falling back to default."""
+        if raw_fs is None or isinstance(raw_fs, (bool, np.bool_)):
+            return default
+        try:
+            fs_val = float(raw_fs)
+        except (TypeError, ValueError, OverflowError):
+            return default
+        return (
+            fs_val
+            if (np.isfinite(fs_val) and 0.01 <= fs_val <= 1_000_000.0)
+            else default
+        )
+
+    _safe_sample_rate_hz = safe_sample_rate_hz
+
+    @staticmethod
+    def safe_float_signal_array(raw_sig: Any) -> np.ndarray:
+        """Convert 1-D raw signal to float64 array, or empty on bad input."""
+        if raw_sig is None:
+            return np.empty(0, dtype=np.float64)
+        try:
+            arr = np.asarray(raw_sig, dtype=np.float64)
+        except (TypeError, ValueError, OverflowError):
+            return np.empty(0, dtype=np.float64)
+        return arr if arr.ndim == 1 else np.empty(0, dtype=np.float64)
+
+    @staticmethod
     def remove_outliers(data, threshold, interpolate=False):
         """Replace outliers in numerical data with None/NaN via the IQR method.
 
         Optionally interpolate outlier values using linear interpolation.
         """
-        if data is None or len(data) == 0:
+        if (
+            not isinstance(data, (list, tuple, np.ndarray))
+            or getattr(data, "ndim", 1) != 1
+            or len(data) == 0
+        ):
             return data
 
         was_ndarray = isinstance(data, np.ndarray)
-        arr = np.array(data, dtype=np.float64)
+        try:
+            arr = np.array(data, dtype=np.float64)
+        except (TypeError, ValueError, OverflowError):
+            return data
+        if arr.ndim != 1:
+            return data
         valid_vals = arr[~np.isnan(arr)]
         if len(valid_vals) == 0:
             if interpolate and was_ndarray:
@@ -569,7 +610,7 @@ class SignalPrimitivesMixin:
                 "__dbs_type__": "tuple",
                 "items": [cls.encode_for_snapshot(x) for x in obj],
             }
-        if isinstance(obj, dict):
+        if isinstance(obj, Mapping):
             return {str(k): cls.encode_for_snapshot(v) for k, v in obj.items()}
         if isinstance(obj, (list, pd.Index)):
             return [cls.encode_for_snapshot(x) for x in obj]

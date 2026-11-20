@@ -1942,6 +1942,30 @@ class TestSessionStorePlotStyleConfigAndAssetLoader(unittest.TestCase):
         self.assertEqual(
             store.read_stim_artifact_widget_config("bs").direction, "future"
         )
+        # Cover st.data_editor checkbox overlay branches on SessionStateStore
+        state["bs_ecg_table_active_key"] = "bs_ecg_tbl_v0"
+        state["bs_ecg_table_row_keys"] = ["0-2", "1-3"]
+        state["bs_ecg_tbl_v0"] = "not_a_dict"
+        self.assertIsNotNone(store.read_pats_widget_config("bs"))
+        state["bs_ecg_tbl_v0"] = {
+            "edited_rows": {
+                "0": {"Apply PATS": False},
+                "1": {"Apply PATS": True},
+                "2": {"Apply PATS": True},
+                "3": "bad_patch",
+                "4": {"OtherCol": 1},
+            }
+        }
+        pats_ov = store.read_pats_widget_config("bs")
+        self.assertFalse(pats_ov.channel_decisions["0-2"])
+        self.assertTrue(pats_ov.channel_decisions["1-3"])
+        state["bs_parrm_table_active_key"] = "bs_parrm_tbl_v0"
+        state["bs_parrm_table_row_keys"] = ["0-2"]
+        state["bs_parrm_tbl_v0"] = {
+            "edited_rows": {"0": {"Apply PARRM": False}}
+        }
+        stim_ov = store.read_stim_artifact_widget_config("bs")
+        self.assertFalse(stim_ov.channel_decisions["0-2"])
 
         store.set_default_band_code("theta_4_8")
         self.assertEqual(store.get_default_band_code(), "theta_4_8")
@@ -3202,6 +3226,56 @@ class TestSessionStorePlotStyleConfigAndAssetLoader(unittest.TestCase):
                     build_deployment.build_deployment_bundle(check_only=True),
                     out_main,
                 )
+
+                # 4. Regression for ERR-D16EB1: bundled _get_report_exporter(),
+                # standalone companion root modules (`processor.py`/`model.py`),
+                # and collect_exportable_ui_state non-deepcopyable safety.
+                import model as model_mod
+                from core.report_exporter import ClinicalReportExporter
+
+                sentinel_cls = object()
+                with patch.dict(
+                    model_mod.__dict__, {"ClinicalReportExporter": sentinel_cls}
+                ):
+                    self.assertIs(
+                        model_mod._get_report_exporter(), sentinel_cls
+                    )
+                self.assertIs(
+                    model_mod._get_report_exporter(), ClinicalReportExporter
+                )
+
+                class _UnDeepcopyable:
+                    def __deepcopy__(self, memo):
+                        raise TypeError("cannot deepcopy runtime handle")
+
+                safe_ui = ClinicalReportExporter.collect_exportable_ui_state(
+                    {
+                        "percept_json_file_uploader_2": b"raw_bytes",
+                        "bad_runtime_obj": _UnDeepcopyable(),
+                        "data_summary": ["LFP Timeline"],
+                    }
+                )
+                self.assertEqual(safe_ui, {"data_summary": ["LFP Timeline"]})
+
+                # Subprocess check in isolated tmp_dir (no parent APP_DIR on
+                # sys.path) verifying zero `No module named 'processor'` error!
+                app_dir_abs = os.path.abspath(str(APP_DIR))
+                probe_code = (
+                    "import os, sys; "
+                    f"sys.path[:] = [{tmp_dir!r}] + [p for p in sys.path if os.path.abspath(p or '.') != {app_dir_abs!r}]; "
+                    "from core.report_exporter import ClinicalReportExporter; "
+                    "from model import DataModel; "
+                    "dm = DataModel(); "
+                    "pkt = ClinicalReportExporter.capture_detached_export_packet(dm, {}, {}); "
+                    "assert 'model' in pkt"
+                )
+                proc_chk = subprocess.run(
+                    [sys.executable, "-c", probe_code],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(proc_chk.returncode, 0)
 
 
 if __name__ == "__main__":

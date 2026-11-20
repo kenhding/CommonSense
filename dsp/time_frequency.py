@@ -73,13 +73,14 @@ class TimeFrequencyProcessor(FooofBurstsProcessor):
                 if ch_pre == "key" or not isinstance(obj_pre, dict):
                     continue
                 cd_pre = obj_pre.get("TimeDomainData")
-                sr_pre = obj_pre.get("SampleRateInHz")
-                if cd_pre is None or sr_pre is None:
+                fs_pre = cls.safe_sample_rate_hz(
+                    obj_pre.get("SampleRateInHz"), default=0.0
+                )
+                if cd_pre is None or fs_pre <= 0.0:
                     continue
-                arr_pre = np.asarray(cd_pre, dtype=float)
+                arr_pre = cls.safe_float_signal_array(cd_pre)
                 if not arr_pre.any() or not np.all(np.isfinite(arr_pre)):
                     continue
-                fs_pre = float(sr_pre)
                 sl_pre = min(
                     len(arr_pre), int(nperseg if nperseg is not None else 256)
                 )
@@ -145,13 +146,15 @@ class TimeFrequencyProcessor(FooofBurstsProcessor):
                 if not isinstance(ch_obj, dict):
                     continue
                 channel_data = ch_obj.get("TimeDomainData")
-                sample_rate = ch_obj.get("SampleRateInHz")
-                if channel_data is None or sample_rate is None:
+                fs = cls.safe_sample_rate_hz(
+                    ch_obj.get("SampleRateInHz"), default=0.0
+                )
+                if channel_data is None or fs <= 0.0:
                     continue
-                data = np.asarray(channel_data, dtype=float)
+                sample_rate = fs
+                data = cls.safe_float_signal_array(channel_data)
                 if not data.any():
                     continue
-                fs = float(sample_rate)
 
                 # Defensive window and overlap sizing
                 seg_len = min(
@@ -174,13 +177,19 @@ class TimeFrequencyProcessor(FooofBurstsProcessor):
 
                 seg_info = cls.compute_timedomain_segments_and_gaps(ch_obj)
                 gaps = seg_info.get("gaps", [])
+                concat_gaps = bool(ch_obj.get("ConcatenateGaps", False))
+                lead_off = (
+                    0.0
+                    if concat_gaps
+                    else cls._channel_reconstructed_lead_offset_s(ch_obj)
+                )
                 concat_seams = (
                     ch_obj.get("ConcatenatedSeamsSec", [])
                     if isinstance(ch_obj.get("ConcatenatedSeamsSec"), list)
                     else []
                 )
 
-                if gaps and not ch_obj.get("ConcatenateGaps"):
+                if gaps and not concat_gaps:
                     # Segment-wise STFT on wall-clock timeline with NaN blanking
                     step_samples = max(1, seg_len - olap)
                     dt_stft = step_samples / fs
@@ -232,17 +241,19 @@ class TimeFrequencyProcessor(FooofBurstsProcessor):
                                 )
                             else:
                                 sxx_s_sm = sxx_s
-                            t_parts.append(float(seg["wall_start_s"]) + t_s)
+                            t_parts.append(
+                                lead_off + float(seg["wall_start_s"]) + t_s
+                            )
                             sxx_raw_parts.append(sxx_s)
                             sxx_sm_parts.append(sxx_s_sm)
                             if len(s_data) < seg_len:
                                 short_segments.append(
                                     {
                                         "seg_idx": int(seg["seg_idx"]),
-                                        "wall_start_s": float(
-                                            seg["wall_start_s"]
-                                        ),
-                                        "wall_end_s": float(seg["wall_end_s"]),
+                                        "wall_start_s": lead_off
+                                        + float(seg["wall_start_s"]),
+                                        "wall_end_s": lead_off
+                                        + float(seg["wall_end_s"]),
                                         "dur_s": float(seg["dur_s"]),
                                         "n_samples": len(s_data),
                                         "nominal_nperseg": int(seg_len),
@@ -258,6 +269,8 @@ class TimeFrequencyProcessor(FooofBurstsProcessor):
 
                         if idx_s < len(gaps) and f_ref is not None:
                             g = gaps[idx_s]
+                            g_ws = lead_off + float(g["wall_start_s"])
+                            g_we = lead_off + float(g["wall_end_s"])
                             if float(g.get("missing_s", 0.0)) > 0.0:
                                 n_g_cols = max(
                                     2,
@@ -268,8 +281,8 @@ class TimeFrequencyProcessor(FooofBurstsProcessor):
                                     ),
                                 )
                                 t_g = np.linspace(
-                                    g["wall_start_s"] + 1e-4,
-                                    g["wall_end_s"] - 1e-4,
+                                    g_ws + 1e-4,
+                                    g_we - 1e-4,
                                     n_g_cols,
                                 )
                                 nan_cols = np.full(
@@ -307,10 +320,10 @@ class TimeFrequencyProcessor(FooofBurstsProcessor):
                                 )
                             gap_windows.append(
                                 {
-                                    "t_start": g["wall_start_s"],
-                                    "t_end": g["wall_end_s"],
-                                    "wall_start_s": g["wall_start_s"],
-                                    "wall_end_s": g["wall_end_s"],
+                                    "t_start": g_ws,
+                                    "t_end": g_we,
+                                    "wall_start_s": g_ws,
+                                    "wall_end_s": g_we,
                                     "missing_s": g["missing_s"],
                                     "inter_gap_s": inter_g_s,
                                     "missing_packets": int(
@@ -352,9 +365,9 @@ class TimeFrequencyProcessor(FooofBurstsProcessor):
                         cls._RAW_SPECTROGRAM_CACHE, raw_key
                     )
                     if cached_spec is not None:
-                        f, t, sxx_raw = cached_spec
+                        f, t_rel, sxx_raw = cached_spec
                     else:
-                        f, t, sxx_raw = spectrogram(
+                        f, t_rel, sxx_raw = spectrogram(
                             data,
                             fs=sample_rate,
                             window="hann",
@@ -367,8 +380,9 @@ class TimeFrequencyProcessor(FooofBurstsProcessor):
                         cls._cache_put(
                             cls._RAW_SPECTROGRAM_CACHE,
                             raw_key,
-                            (f, t, sxx_raw),
+                            (f, t_rel, sxx_raw),
                         )
+                    t = t_rel + lead_off
 
                     # Smooth spectrogram if requested (cached separately)
                     if interval and int(interval) > 1:
@@ -713,13 +727,14 @@ class TimeFrequencyProcessor(FooofBurstsProcessor):
                 if ch_pre == "key" or not isinstance(obj_pre, dict):
                     continue
                 cd_pre = obj_pre.get("TimeDomainData")
-                sr_pre = obj_pre.get("SampleRateInHz")
-                if cd_pre is None or sr_pre is None:
+                fs_pre = cls.safe_sample_rate_hz(
+                    obj_pre.get("SampleRateInHz"), default=0.0
+                )
+                if cd_pre is None or fs_pre <= 0.0:
                     continue
-                arr_pre = np.asarray(cd_pre, dtype=float)
+                arr_pre = cls.safe_float_signal_array(cd_pre)
                 if not arr_pre.any() or not np.all(np.isfinite(arr_pre)):
                     continue
-                fs_pre = float(sr_pre)
                 seg_pre = cls.compute_timedomain_segments_and_gaps(obj_pre)
                 if seg_pre.get("gaps") and not obj_pre.get("ConcatenateGaps"):
                     continue
@@ -769,13 +784,15 @@ class TimeFrequencyProcessor(FooofBurstsProcessor):
                 if not isinstance(ch_obj, dict):
                     continue
                 channel_data = ch_obj.get("TimeDomainData")
-                sample_rate = ch_obj.get("SampleRateInHz")
-                if channel_data is None or sample_rate is None:
+                fs = cls.safe_sample_rate_hz(
+                    ch_obj.get("SampleRateInHz"), default=0.0
+                )
+                if channel_data is None or fs <= 0.0:
                     continue
-                data = np.asarray(channel_data, dtype=float)
+                sample_rate = fs
+                data = cls.safe_float_signal_array(channel_data)
                 if not data.any():
                     continue
-                fs = float(sample_rate)
 
                 nyquist = fs / 2.0
                 desired_freqs = np.linspace(1.0, min(100.0, nyquist), 200)
@@ -783,26 +800,36 @@ class TimeFrequencyProcessor(FooofBurstsProcessor):
 
                 seg_info = cls.compute_timedomain_segments_and_gaps(ch_obj)
                 gaps = seg_info.get("gaps", [])
+                concat_gaps = bool(ch_obj.get("ConcatenateGaps", False))
+                lead_off = (
+                    0.0
+                    if concat_gaps
+                    else cls._channel_reconstructed_lead_offset_s(ch_obj)
+                )
                 concat_seams = (
                     ch_obj.get("ConcatenatedSeamsSec", [])
                     if isinstance(ch_obj.get("ConcatenatedSeamsSec"), list)
                     else []
                 )
 
-                if gaps and not ch_obj.get("ConcatenateGaps"):
+                if gaps and not concat_gaps:
                     sig_fp = cls._signal_cache_fingerprint(data, fs)
                     seg_spec = tuple(
                         (
                             int(s["sample_start"]),
                             int(s["sample_end"]),
-                            round(float(s["wall_start_s"]), 6),
+                            round(lead_off + float(s["wall_start_s"]), 6),
                         )
                         for s in seg_info.get("segments", [])
                     )
                     gap_spec = tuple(
                         (
-                            round(float(g.get("wall_start_s", 0.0)), 6),
-                            round(float(g.get("wall_end_s", 0.0)), 6),
+                            round(
+                                lead_off + float(g.get("wall_start_s", 0.0)), 6
+                            ),
+                            round(
+                                lead_off + float(g.get("wall_end_s", 0.0)), 6
+                            ),
                             round(float(g.get("missing_s", 0.0)), 6),
                             round(
                                 float(
@@ -869,7 +896,8 @@ class TimeFrequencyProcessor(FooofBurstsProcessor):
                                     continue
                                 freqs_filtered = f_seg
                                 t_seg = (
-                                    float(seg["wall_start_s"])
+                                    lead_off
+                                    + float(seg["wall_start_s"])
                                     + np.arange(len(s_data), dtype=float) / fs
                                 )
                                 t_parts.append(t_seg)
@@ -881,13 +909,15 @@ class TimeFrequencyProcessor(FooofBurstsProcessor):
 
                             if idx_s < len(gaps) and freqs_filtered is not None:
                                 g = gaps[idx_s]
+                                g_ws = lead_off + float(g["wall_start_s"])
+                                g_we = lead_off + float(g["wall_end_s"])
                                 if float(g.get("missing_s", 0.0)) > 0.0:
                                     n_gap = max(
                                         2, int(round(g["missing_s"] * fs))
                                     )
                                     t_g = np.linspace(
-                                        g["wall_start_s"],
-                                        g["wall_end_s"],
+                                        g_ws,
+                                        g_we,
                                         n_gap,
                                         endpoint=False,
                                     )
@@ -930,10 +960,10 @@ class TimeFrequencyProcessor(FooofBurstsProcessor):
                                     )
                                 gap_windows.append(
                                     {
-                                        "t_start": g["wall_start_s"],
-                                        "t_end": g["wall_end_s"],
-                                        "wall_start_s": g["wall_start_s"],
-                                        "wall_end_s": g["wall_end_s"],
+                                        "t_start": g_ws,
+                                        "t_end": g_we,
+                                        "wall_start_s": g_ws,
+                                        "wall_end_s": g_we,
                                         "missing_s": g["missing_s"],
                                         "inter_gap_s": inter_g_s,
                                         "missing_packets": int(
@@ -1012,7 +1042,9 @@ class TimeFrequencyProcessor(FooofBurstsProcessor):
                         cls._RAW_SCALOGRAM_CACHE, raw_key
                     )
                     if cached_scal is not None:
-                        freqs_filtered, t, sxx_raw, mean_pow_col = cached_scal
+                        freqs_filtered, t_rel, sxx_raw, mean_pow_col = (
+                            cached_scal
+                        )
                     else:
                         try:
                             freqs_filtered, sxx_raw = (
@@ -1027,7 +1059,7 @@ class TimeFrequencyProcessor(FooofBurstsProcessor):
                         except (ValueError, TypeError, RuntimeError):
                             continue
 
-                        t = np.arange(len(data)) / sample_rate
+                        t_rel = np.arange(len(data)) / sample_rate
                         sxx_f64 = np.asarray(sxx_raw, dtype=np.float64)
                         mean_pow_col = np.nanmean(
                             sxx_f64 * sxx_f64, axis=1, keepdims=True
@@ -1035,8 +1067,9 @@ class TimeFrequencyProcessor(FooofBurstsProcessor):
                         cls._cache_put(
                             cls._RAW_SCALOGRAM_CACHE,
                             raw_key,
-                            (freqs_filtered, t, sxx_raw, mean_pow_col),
+                            (freqs_filtered, t_rel, sxx_raw, mean_pow_col),
                         )
+                    t = t_rel + lead_off
 
                     if interval and int(interval) > 1:
                         sm_key = (raw_key, int(interval))

@@ -659,7 +659,7 @@ def _compute_peak_attenuation_db(
     clean = np.asarray(clean_sig, dtype=np.float64).ravel()
     if len(raw) < 64 or not target_freqs_hz:
         return 0.0, 0.0
-    nperseg = min(len(raw), int(round(fs * 4.0)))
+    nperseg = max(2, min(len(raw), int(round(fs * 4.0))))
     nfft = max(nperseg, 2048)
     f_w, p_raw = scipy.signal.welch(raw, fs=fs, nperseg=nperseg, nfft=nfft)
     _, p_clean = scipy.signal.welch(clean, fs=fs, nperseg=nperseg, nfft=nfft)
@@ -736,7 +736,7 @@ def scan_narrowband_artifact_peaks(
     if precomputed_welch is not None:
         f_w, p_w = precomputed_welch
     else:
-        nperseg = min(len(raw), int(round(fs_val * 8.0)))
+        nperseg = max(2, min(len(raw), int(round(fs_val * 8.0))))
         nfft = max(nperseg, 4096)
         f_w, p_w = scipy.signal.welch(
             raw, fs=fs_val, nperseg=nperseg, nfft=nfft
@@ -893,7 +893,7 @@ def auto_detect_stim_frequency(
             "detected_peaks": [],
         }
 
-    nperseg = min(len(raw), int(round(fs_val * 8.0)))
+    nperseg = max(2, min(len(raw), int(round(fs_val * 8.0))))
     nfft = max(nperseg, 4096)
     f_w, p_w = scipy.signal.welch(raw, fs=fs_val, nperseg=nperseg, nfft=nfft)
 

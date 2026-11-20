@@ -87,14 +87,21 @@ pixi install
 pixi run app
 ```
 
-Alternativ direkt über eine klassische `pip`-Umgebung (`Python 3.10` oder `3.11`):
+Alternativ als zweistufiges Python-Paket (`Python 3.11`) in einer virtuellen Umgebung installieren:
 
 ```bash
 python3.11 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+
+# Option A: Nur UI-freie Python-Toolbox & Agenten-SDK (ohne Streamlit/Plotly)
+pip install -e .
+
+# Option B: Vollständiger klinischer Web-Arbeitsplatz (inkl. Streamlit, Plotly & AgGrid)
+pip install -e ".[ui]"
 streamlit run main.py
 ```
+
+Beispiele für Kohorten-Pipelines und LLM-/MCP-Agenten finden Sie unter [**Python-Toolbox & Agenten-SDK (`commonsense_dbs`)**](../technical/python-toolbox-and-api.md).
 
 ### Dokumentation lokal erstellen
 

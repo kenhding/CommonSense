@@ -18,7 +18,7 @@ flowchart LR
 
 <figure class="cs-figure">
   <div class="cs-figure__canvas">
-    <img src="../../assets/figures/chronic_adbs_timeline.svg" alt="Longitudinaler 3-Visiten-Verlauf von cDBS zu Dual-Threshold-aDBS">
+    <img src="../../../assets/figures/chronic_adbs_timeline.svg" alt="Longitudinaler 3-Visiten-Verlauf von cDBS zu Dual-Threshold-aDBS">
   </div>
   <figcaption>
     <strong>Abbildung 1 · Zusammengeführter longitudinaler 3-Visiten-Verlauf (<code>DEMO_SUBJECT, STN_01</code>, STN links <code>1–3</code>).</strong>
@@ -34,13 +34,13 @@ flowchart LR
 2. Belassen Sie **Demo-Visitenauswahl** auf **`Alle 3 Visiten — Vollständiger STN-Längsschnitt (Standard)`** (oder wählen Sie gezielt **`Visite 1 — Post-OP 30-Kanal-Survey & Indefinite Streaming`**, **`Visite 2 — mA-Dosis-Wirkung, PATS-EKG & PARRM-Artefaktbereinigung`** bzw. **`Visite 3 — Chronische Closed-Loop-aDBS, Zirkadianik & Medikation`**, um einen einzelnen Ambulanztermin isoliert zu betrachten).
 3. Klicken Sie auf **`Demo-Datensatz laden`**.
 
-CommonSense führt `demo_visit1_mapping.json`, `demo_visit2_titration_calibration.json` und `demo_visit3_chronic_adbs.json` chronologisch zusammen, führt die Vorab-Prüfung der Datenintegrität aus (**Flag für unterbrochene Sitzung** [`AbnormalEnd` / `FullyReadForSession` / `ReadAllStatus`], **Erwartete Paketanzahl** [`GlobalPacketSizes` / `GlobalSequences`] und **Hardware-Paket-Zeitstempel** [`TicksInMses` / `TicksInSec`]), befüllt die Seitenleiste **Patient & Implantat** (`Aktueller IPG`) und schaltet die 1-Klick-Leiste **`Klinisches Ambulanz-Workflow-Profil`** (**`Initiale Monopolare Kontaktprüfung`**, **`Ambulanz-Verlaufskontrolle`**, **`aDBS-Kalibrierung & Audit`**) frei.
+CommonSense führt `demo_visit1_mapping.json`, `demo_visit2_titration_calibration.json` und `demo_visit3_chronic_adbs.json` chronologisch zusammen, führt die Vorab-Prüfung der Datenintegrität aus (**Flag für unterbrochene Sitzung** [`AbnormalEnd` / `FullyReadForSession` / `ReadAllStatus`], **Erwartete Paketanzahl** [`GlobalPacketSizes` / `GlobalSequences`] und **Hardware-Paket-Zeitstempel** [`TicksInMses` / `TicksInSec`]), befüllt die Seitenleiste **Patient & Implantat** (`Aktueller IPG`) und schaltet die 1-Klick-Leiste **`Klinisches Ambulanz-Workflow-Profil`** (**`Monopolare Kontaktprüfung`**, **`Ambulanz-Verlaufskontrolle`**, **`aDBS-Kalibrierung & Audit`**) frei.
 
 ---
 
 ## Schritt 1 — Visite 1: Direktionale Kontaktkartierung (`MCR`) & `cDBS`-Baseline
 
-*(Tipp: Klicken Sie in der Leiste `Klinisches Ambulanz-Workflow-Profil` auf **`Initiale Monopolare Kontaktprüfung`**, um die Schritte 1A–1B automatisch zu öffnen.)*
+*(Tipp: Klicken Sie in der Leiste `Klinisches Ambulanz-Workflow-Profil` auf **`Monopolare Kontaktprüfung`**, um die Schritte 1A–1B automatisch zu öffnen.)*
 
 ### 1A. Hardware & erhöhte Kontaktimpedanz prüfen
 1. Wählen Sie unter **Datenmodalitäten auswählen** das Modul **`Impedanzen`** und betrachten Sie die Reiter **`Elektroden-Kontaktinspektor`** sowie **`Mehrvisiten-Impedanzverlauf`**.
@@ -49,34 +49,34 @@ CommonSense führt `demo_visit1_mapping.json`, `demo_visit2_titration_calibratio
 ### 1B. Direktionale Kontakte aus dem 30-Kanal-`BrainSense™ Survey` ranken
 1. Wählen Sie **`BrainSense Survey`** (`BrainSense Survey (Zeitbereich)`; `Zugehörige Survey-Durchgänge automatisch mitwählen (3-Pass-Sitzung)` führt alle 3 Teilmessungen automatisch zu `15 Links + 15 Rechts` Kanälen zusammen) und aktivieren Sie unter **Zusätzliche Analysen einblenden** die Option **`Monopolares Kontaktranking (MCR) & Elektrodenkarte`**.
 2. Prüfen Sie die **Klinische MCR-Übersichtskarte**, das **3D-SenSight-Elektrodenschema** sowie die standardmäßige **Methodenübereinstimmung** (`Behnke 1/d²`, `Strelow 1/d`, `Busch Vertikal×Ring` über `1A–2C`):
-    - **STN links:** Das direktionale Segment **`1A` (`#1`)** führt unter `Behnke 1/d²` und `Strelow 1/d`, während `Busch` **`1B`** nominiert, was **`2/3 Methoden stimmen überein`** für **`1A`** (`3/3 Ebene 1`) ergibt; Ärztinnen und Ärzte können direkt zwischen der Mehr-Methoden-Matrix und jedem einzelnen publizierten Schätzer (`Behnke`, `Strelow`, `Busch`) umschalten, und das Aktions-Badge für das **Medtronic Arztprogrammiergerät mit A610-Anwendung** ordnet die Stimulation auf Ebene `1` automatisch dem kompatiblen Sensing-Dipol **`Sense 0–2`** zu (bzw. Ebene `2` dem Paar **`Sense 1–3`**).
+    - **STN links:** Das direktionale Segment **`1B` (`#1`)** führt unter `Strelow 1/d` und `Busch`, während `Behnke 1/d²` **`1A`** nominiert, was **`2/3 Methoden stimmen überein`** für **`1B`** (`3/3 Ebene 1`) ergibt; Ärztinnen und Ärzte können direkt zwischen der Mehr-Methoden-Matrix und jedem einzelnen publizierten Schätzer (`Behnke`, `Strelow`, `Busch`) umschalten, und das Aktions-Badge für das **Medtronic Arztprogrammiergerät mit A610-Anwendung** ordnet die Stimulation auf Ebene `1` automatisch dem kompatiblen Sensing-Dipol **`Sense 0–2`** zu (bzw. Ebene `2` dem Paar **`Sense 1–3`**).
     - **STN rechts:** Das Segment **`1A` (`#1`)** führt über alle drei direktionalen Schätzer (`Behnke`, `Strelow` und `Busch`) mit **`3/3 Methoden stimmen überein`** für **`1A`**.
 3. Überprüfen Sie den **3D-Schwerpunkt & die fraktionierte Stromaufteilung (`5 %`-Programmierschritte)** sowie die Prüfungen auf `180°-Phasenumkehr` und `Within-Pass wPLI` – oder klappen Sie in Reiter 1 den Bereich **Klinisches Therapiefenster (`mA`) & Nebenwirkungs-Fusion** auf, um LFP-Scores mit klinischen `mA`-Schwellen zu kombinieren.
 
 ### 1C. `60 s` `Indefinite Streaming` analysieren (`FOOOF`, Bursts & `PAC`)
 1. Wechseln Sie zu **`Indefinite Streaming`** und wählen Sie die `60 s`-Aufnahme aus Visite 1 (`6` weite Ringkanäle).
 2. Aktivieren Sie in der 4-spaltigen Werkzeugleiste unter **`Datenfilter`** die Option **`Virtual Ring (0-1, 1-2, 2-3)`**, um benachbarte lokale Ringpaare mittels Kirchhoff-Subtraktion zu rekonstruieren.
-3. Schalten Sie unter **Zusätzliche Analysen einblenden** die Ansicht **Aperiodische (`1/f`-) & Peak-Anpassung** & **Beta-Bursts** (`Oszillatorische Bursts & FOOOF-Spitzenverlauf`) ein – optional mit **BIC-Peak-Modellselektion** (`FOOOF` / `specparam`, Donoghue et al., 2020; `ms-specparam`) –, um `1/f`-bereinigte periodische Beta-Spitzen (`16–18 Hz`, Prominenz in `dB` über `1/f`), prolongierte Tinkhauser-Bursts (`>= 400 ms`) und **Schmalband-Gamma (`FTG`, `83,5 Hz`)** zu beurteilen.
+3. Schalten Sie unter **Zusätzliche Analysen einblenden** die Ansicht **Aperiodische (`1/f`-) & Peak-Anpassung** & **Beta-Bursts** (`Oszillatorische Bursts & FOOOF-Spitzenverlauf`) ein – optional mit **BIC-Peak-Modellselektion** (`FOOOF` / `specparam`, Donoghue et al., 2020; `ms-specparam`) –, um `1/f`-bereinigte periodische Beta-Spitzen (`19–25 Hz`, Prominenz bis `+15,9 dB` über `1/f`) sowie prolongierte Tinkhauser-Bursts (`>= 400 ms`) zu beurteilen.
 4. Aktivieren Sie **`Frequenzübergreifende Kopplung (CFC)`**, um das **2D-Komodulogramm (Tort Modulation Index)** (`13–30 Hz`-Phase moduliert hochfrequente Amplitude) zu inspizieren.
 
 ---
 
-## Schritt 2 — Visite 2: Artefaktbereinigung, gestufte `mA`-Titration & `aDBS`-Aktivierung
+## Schritt 2 — Visite 2: Unilaterale `L`- & `R`-Titration, `PATS`-EKG-Bereinigung & `aDBS`-Aktivierung
 
-### 2A. `PATS`-EKG-Artefaktbereinigung & Paketverlust-Prüfung
-1. Öffnen Sie **`BrainSense Streaming`** (`BrainSense™ Streaming`) und wählen Sie die linkshemisphärische Aufnahme aus Visite 2.
-2. Beachten Sie in der **Kanalintegritäts-Diagnose** den gezielt hinterlegten **Funk-Mikroaussetzer von 3 Paketen (`0,60 s`)**, der über **Erwartete Paketanzahl** (`GlobalPacketSizes` / `GlobalSequences`) und **Hardware-Paket-Zeitstempel** (`TicksInMses` / `TicksInSec`) erkannt wird – CommonSense fügt explizite `NaN`-Lückenmarker ein, statt fehlende Telemetriedaten künstlich zu interpolieren.
+### 2A. `PATS`-EKG-Artefaktbereinigung ohne Tieffrequenz-Überhöhungen (`Rec 12 · 0-2-Left`)
+1. Öffnen Sie **`BrainSense Streaming`** und wählen Sie **`Rec 12 · 0-2-Left`** (`167,5 s`, `110 Hz DBS`).
+2. Beachten Sie den regelmäßigen kardialen QRS-Rhythmus bei `75,7 bpm` (`Autokorr. = 0,600`, `RR-CV = 0,063`), der im Rohspektrum scharfe `4–15 Hz`-Oberwellenkämme ohne langsame Bewegungs- oder Driftbuckel erzeugt.
 3. In der 4-spaltigen Werkzeugleiste unter **`Artefaktbereinigung (sequenziell)`** (mit standardmäßig aktiviertem phasenfreiem **`Bandpassfilter`** `1,0–100,0 Hz`):
-    - Aktivieren Sie **`EKG-Artefaktbereinigung (PATS)`** und klappen Sie den `PATS`-Inspektor auf, um das 3-stufige Vorab-Screening, Rohsignal vs. bereinigtes Zeitsignal, das QRS-Template, das Welch-PSD sowie den dritten Reiter (**`Spektrogramm-Vergleich (Vorher vs. Nachher)`**) zu prüfen.
+    - Aktivieren Sie **`EKG-Artefaktbereinigung (PATS)`** und klappen Sie den `PATS`-Inspektor auf, um alle 3 bestandenen Screening-Stufen, Rohsignal vs. bereinigtes Signal (`−66,2 %` Varianzreduktion), das QRS-Template, das Welch-PSD (vollständige Eliminierung der EKG-Oberwellen auf eine glatte `1/f`-Basislinie bei Erhalt des `+6,1 dB`-Beta-Peaks bei `22,7 Hz`) sowie den **`Spektrogramm-Vergleich (Vorher vs. Nachher)`** zu prüfen.
 
-### 2B. `PARRM`-Bereinigung gefalteter Stimulationsaliase
-1. Wählen Sie den hochfrequent stimulierten Streaming-Durchgang (`111,0 Hz` / `107,0 Hz` gefalteter Alias).
-2. Aktivieren Sie **`Stim.-Artefaktbereinigung (PARRM)`** in der **`Artefaktbereinigung (sequenziell)`** und klappen Sie die `PARRM`-Ansicht auf, um die sub-sample-genaue periodische Oberwellensubtraktion ohne Notch-Filter-Phasenringing durchzuführen.
+### 2B. `PARRM`-Bereinigung schmalbandiger Stimulationsartefakte
+1. Bleiben Sie auf **`Rec 12 · 0-2-Left`** (`110 Hz DBS` In-Band-Stimulationslinie).
+2. Aktivieren Sie **`Stim.-Artefaktbereinigung (PARRM)`** in der **`Artefaktbereinigung (sequenziell)`** und klappen Sie die `PARRM`-Ansicht auf, um die sub-sample-genaue periodische Oberwellensubtraktion ohne Notch-Filter-Phasenringing zu inspizieren.
 
-### 2C. Zwei-Reiter-Dosis-Wirkungs-Kurve (`mA`) & I<sub>min</sub> / I<sub>max</sub>-Strategie
-1. Wählen Sie die Aufnahme zur **gestuften `mA`-Titration** aus Visite 2 (`7` Stromstufen: `0 -> 5 mA` Links auf `1–3`; `0 -> 6 mA` Rechts auf `0–2`).
-2. Scrollen Sie zu **`Stimulationstitration & Dosis-Wirkungs-Kurve`** und vergleichen Sie die beiden synchronisierten Reiter:
-    - **Reiter 1 (`2 Hz On-Chip LFP [a.u. · 256-pt FFT]`):** Zeigt die schmalbandigen Hardware-Akkumulatorstufen – **STN links (`1–3`)** beginnt ab **I<sub>min</sub> = 1,0 mA** mit der Beta-Suppression und erreicht das Plateau-Knie bei **I<sub>max</sub> = 3,0 mA** (`Rechts 0–2` startet ab I<sub>min</sub> = 2,0 mA).
+### 2C. `mA`-Stufentitration unter aktiver THS & Dosis-Wirkungs-Kurve (`Rec 1 · 0-2-Left` & `Rec 2 · 1-3-Right`)
+1. Wählen Sie **`Rec 1 · 0-2-Left`** (`354,2 s`, `125 Hz DBS`) oder **`Rec 2 · 1-3-Right`** (`270,5 s`, `125 Hz DBS`) aus den 12 gebündelten unilateralen `BrainSense Streaming`-Titrationsaufnahmen.
+2. Scrollen Sie zu **`Stimulationstitration & Dosis-Wirkungs-Kurve`** und vergleichen Sie die beiden synchronisierten Reiter für **`Rec 1 · Left` (`10` Stufen `0,00 → 3,50 mA`, `91,1 %` Spitzensuppression, I<sub>min</sub> = 1,00 mA, I<sub>max</sub> = 2,00 mA)** und **`Rec 2 · Right` (`7` Stufen `0,00 → 2,50 mA`, `93,5 %` Spitzensuppression, I<sub>min</sub> = 1,00 mA, I<sub>max</sub> = 1,50 mA)**:
+    - **Reiter 1 (`2 Hz On-Chip LFP [a.u. · 256-pt FFT]`):** Berechnet unverzerrte **Mittelwerte ± SEM** je Stufe nach Verwerfen der Schalttransienten (Stufenmedian im Hover-Tooltip).
     - **Reiter 2 (`250 Hz Sensing Time-Domain LFP [µV_rms]`):** Wertet eingeschwungene Plateaus über gleitende `1,0 s`-RMS-Fenster aus (`1,5 s` Einschwingtransienten nach Amplitudenwechsel werden verworfen) und rechnet `µV_rms`-Landmarken in äquivalente Percept-`a.u.`-Schwellen um.
 3. Testen Sie unter **I<sub>min</sub> / I<sub>max</sub>-Strategie** den Wechsel zwischen **`LFP Curve Landmarks`** (`ED20`-Beginn / `ED75`-Knie), **Peak Suppression Step as I<sub>max</sub>** und **`Manual Clinician Step Selection`**.
 
@@ -88,29 +88,29 @@ Wechseln Sie zu **`LFP-Timeline`** (`Chronische LFP-Timeline (Trend-Logs)` – o
 
 | Zeitabschnitt | Therapiemodus | Klinische Beobachtung im Verlauf |
 |---|---|---|
-| **07. Jan. – 15. Jan. (Visite 1)** | Reine `Gruppe A` **`cDBS`** (`3,30 -> 3,80 mA` L / `2,30 mA` R) | Konstante Stromkurve (`mA`) bei gleichzeitigen nachmittäglichen **`Wearing-Off`**-LFP-Anstiegen und `Medication`-Ereignismarkern – klinische Motivation für Closed-Loop-Therapie. |
+| **08. Jan. – 15. Jan. (Visite 1)** | Reine `Gruppe A` **`cDBS`** (`3,30 -> 3,80 mA` L / `2,30 mA` R) | Konstante Stromkurve (`mA`) bei gleichzeitigen nachmittäglichen **`Wearing-Off`**-LFP-Anstiegen und `Medication`-Ereignismarkern – klinische Motivation für Closed-Loop-Therapie. |
 | **01. Apr. – 04. Apr. `16:24 UTC`** | Prä-Visite-2 **`cDBS`**-Vorlauf | `~3,4` Tage konstante Open-Loop-Stimulation unmittelbar vor dem Ambulanztermin. |
 | **04. Apr. `16:24 UTC` – 15. Apr.** | Ambulante Aktivierung **`Dual-Threshold aDBS`** (`Gruppe D`) | Übergang in die geschlossene Regelung (`Links 2,50–4,00 mA` `[382, 969] a.u.`; `Rechts 1,30–3,30 mA` konservativ weit `[709, 2.003] a.u.`) mit blauer Hintergrundschattierung und dynamischer `mA`-Nachführung. |
-| **30. Jun. – 08. Jul. `09:00 UTC`** | Rekalibrierte **`Dual-Threshold aDBS`** | Enger gefasste Schwellen ab Visite 3 (`Links [409, 1.100] a.u.`, `Rechts [305, 951] a.u.`) mit aktiver Anpassung an Tagesschwankungen (`> 40 %` Tagesauslenkungen rechts). |
+| **01. Jul. – 08. Jul. `09:00 UTC`** | Rekalibrierte **`Dual-Threshold aDBS`** | Enger gefasste Schwellen ab Visite 3 (`Links [409, 1.100] a.u.`, `Rechts [305, 951] a.u.`) mit aktiver Anpassung an Tagesschwankungen (`> 40 %` Tagesauslenkungen rechts). |
 | **08. Jul. `09:00` – 10. Jul. `09:00 UTC`** | **`48 h` ambulanter `cDBS`-Rückwechsel** | Nach einem dokumentierten **`Dyskinesia`**-Ereignis wechselt der Patient per Patienten-Therapiegerät für 48 Stunden in `Gruppe A` (`cDBS`: unbeschattetes Intervall, konstante `mA`, ausgeblendete Schwellen) und kehrt anschließend in `Gruppe D` (`aDBS`) zurück. |
 | **10. Jul. `09:00` – 15. Jul.** | Fortgesetzte **`Dual-Threshold aDBS`** | Regelgerechte geschlossene Dual-Threshold-Nachführung bis zum Auslesetermin bei Visite 3. |
 
 Scrollen Sie innerhalb von **Chronische LFP-Timeline** weiter nach unten, um folgende Zusatzmodule zu prüfen:
 
-- **aDBS-Schwellenwert-Aufenthaltsdauer & Perzentil-Simulator:** Vergleichen Sie den Zeitanteil oberhalb, zwischen und unterhalb der **Oberen / Unteren LFP-Schwellen** (*Upper / Lower LFP Thresholds*; `UpperLfpThreshold` und `LowerLfpThreshold` in `Groups` / `SensingConfig`, mit automatischer Tages-Referenz `08:00–22:00` `P75` / `P25` bei nicht konfigurierter `cDBS`-Baseline; in `Percept LFP a.u.`, wobei `1 LSB ≈ 0,01 µV²`; Medtronic plc, `UC202012929dEN`) für `Alle 24 h` vs. `Wachzeit tagsüber (08:00–22:00)` und verschieben Sie die simulierten `P25`-/`P75`-Perzentile zur Vorschau vor der Programmierung (Stanslaski et al., 2024).
+- **aDBS-Schwellenwert-Aufenthaltsdauer & Open-Loop-Basisquantile:** Vergleichen Sie die beobachtete Hardware-Zonenverweildauer in `Wachzeit tagsüber (08:00–22:00)` vs. `Nachtschlaf (22:00–08:00)` über konfigurierte **Obere / Untere LFP-Schwellen** (`UpperLfpThreshold` und `LowerLfpThreshold` in `Groups` / `SensingConfig`, in `Percept LFP a.u.`, wobei `1 LSB ≈ 0,01 µV²`; Medtronic plc, `UC202012929dEN`; Stanslaski et al., 2024). In nicht konfigurierten Open-Loop-`cDBS`-Abschnitten zeigt CommonSense rein deskriptive Basisquantile (`Wach-P25 / P50 / P75` sowie nächtliche Absenkung) statt einer tautologischen Perzentil-Simulation; optionale statische **`Eigene Referenz`**-Grenzen sind ausdrücklich als historische Bin-Auszählung ohne Closed-Loop-Rückkopplungsmodell ausgewiesen.
 - **24-Stunden-Zirkadiane LFP-Heatmap:** Bestätigen Sie die physiologische nächtliche Beta-Suppression (`00:00–06:00` ggü. `08:00–20:00`; van Rheede et al., 2022).
 - **Peri-Ereignis-LFP-Antwort (`-30` bis `+90 Min.`):** Quantifizieren Sie den postmedikamentösen LFP-Abfall ausgerichtet auf patientendokumentierte `Medication`-Ereignisse (Feldmann et al., 2021).
-- **Patientenereignis-Frequenzspektren (`256-pt FFT`):** Überlagern Sie vollständige `0–96,68 Hz`-Spektren (`µVp`-Spitzenbetrag, `LFP-Ereignis-Snapshots (Events)`) für `Wearing-Off`, `Good Motor State`, `Medication` und `Dyskinesia`.
+- **Patientenereignis-Frequenzspektren (`256-pt FFT`):** Überlagern Sie vollständige `0–96,68 Hz`-Spektren (`µVp`-Spitzenbetrag, `LFP-Ereignis-Snapshots (Events)`) für `Wearing-Off`, `Good Motor State` und `Dyskinesia` (18 enthaltene FFT-Snapshots; `Medication`-Einträge sind reine Zeitstempel-Marker für die Peri-Ereignis-LFP-Antwort oben).
 
 ---
 
-## Schritt 4 — Snapshot, eigenständigen HTML-Bericht oder Parameter-Zusammenfassung exportieren
+## Schritt 4 — Sitzungs-Snapshot, Zusammenfassungsbericht oder Parameter-Zusammenfassung exportieren
 
 1. Schalten Sie unten in der linken Seitenleiste testweise den **`Farbsicherer Modus`** ein, um die farbsichere (Deuteranopie-/Protanopie-geeignete) semantische Okabe-Ito-Farbcodierung (Wong, 2011) sowie `Cividis`-2D-Heatmaps (Nuñez et al., 2018) zu prüfen.
-2. Scrollen Sie am Ende des Arbeitsbereichs zum Abschnitt **`Bericht & Klinischen Snapshot exportieren`**:
-    - Laden Sie über **`Snapshot exportieren (.json — in App wiederladbar)`** ein kompaktes Zustandspaket inklusive aller Filter-, Artefaktbereinigungs- und Schwelleneinstellungen herunter.
-    - Erstellen Sie über **`Schreibgeschützten Klinikbericht exportieren (.html)`** einen eigenständigen interaktiven Befundbericht für das interdisziplinäre THS-Board.
-    - Öffnen Sie optional **`Parameter-Zusammenfassung kopieren (EN / DE / 中文)`**, um aktive Stimulations-, Sensing- und Impedanzwerte auf Englisch, Deutsch oder Vereinfachtem Chinesisch zu kopieren.
+2. Scrollen Sie am Ende des Arbeitsbereichs zum Abschnitt **`Zusammenfassenden Bericht & Sitzungs-Snapshot exportieren`**:
+    - Laden Sie über **`Sitzungs-Snapshot exportieren (.json — in App wiederladbar)`** ein kompaktes Zustandspaket inklusive aller Filter-, Artefaktbereinigungs- und Schwelleneinstellungen herunter.
+    - Erstellen Sie über **`Schreibgeschützten Zusammenfassungsbericht exportieren (.html)`** einen eigenständigen interaktiven Zusammenfassungsbericht für das interdisziplinäre THS-Board.
+    - Öffnen Sie optional **`Datenzusammenfassung (EN / DE / 中文)`**, um umbrochene modalitätsübergreifende Stimulations-, Sensing-, Titrations- und Impedanzwerte auf Englisch, Deutsch oder Vereinfachtem Chinesisch zu prüfen oder zu kopieren.
 
 ---
 

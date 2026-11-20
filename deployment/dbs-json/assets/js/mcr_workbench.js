@@ -2,11 +2,14 @@
   const root = document.getElementById("{{DOM_ID}}");
   if (!root) return;
   const svgMount = document.getElementById("{{DOM_ID}}_svg_mount");
+  const svgTemplates = {{SVG_TEMPLATES_JSON}};
+  const defaultSvgMarkup = {{SVG_JSON}};
   const algoViews = {{ALGO_VIEWS_JSON}};
   let activeAlgo = "{{DEFAULT_ALGO}}";
   let dataMap = (algoViews[activeAlgo] && algoViews[activeAlgo].contacts) ? algoViews[activeAlgo].contacts : {{CONTACTS_JSON}};
   const scene = {{SCENE_JSON}};
   let currentCid = "{{DEFAULT_CID}}";
+  let mountedSvgKind = "";
   const ORD_SFX = {1: "st", 2: "nd", 3: "rd"};
 
   function fmtOrdRank(n) {
@@ -65,10 +68,15 @@
       const shape = g.querySelector(".mcr-contact-shape");
       const lbl = g.querySelector(".mcr-contact-lbl");
       const sub = g.querySelector(".mcr-contact-sub");
-      const d = cMap[cid];
+      let tipEl = g.querySelector("title");
+      const p = scene.passive_labels ? scene.passive_labels[cid] : null;
+      const d = cMap[cid] || (cid && cid.length === 2 ? cMap[cid.charAt(0)] : null);
       if (d) {
         g.removeAttribute("data-passive");
         g.setAttribute("opacity", "1");
+        if (tipEl && tipEl.parentNode) {
+          tipEl.parentNode.removeChild(tipEl);
+        }
         if (shape) {
           shape.setAttribute("fill", d.surface_hex);
           shape.setAttribute("stroke", d.stroke_col);
@@ -76,16 +84,23 @@
         }
         if (lbl) {
           lbl.setAttribute("fill", d.txt_col);
-          lbl.textContent = d.badge_label;
+          lbl.setAttribute("dy", "6.5");
+          lbl.textContent = cMap[cid] ? d.badge_label : (p ? p.hemi_label : cid);
         }
         if (sub) {
           sub.setAttribute("fill", d.txt_col);
           setOrdinalText(sub, "", true);
         }
       } else {
-        const p = scene.passive_labels ? scene.passive_labels[cid] : null;
         g.setAttribute("data-passive", "1");
         g.setAttribute("opacity", "0.92");
+        if (p && p.tooltip) {
+          if (!tipEl) {
+            tipEl = document.createElementNS("http://www.w3.org/2000/svg", "title");
+            g.insertBefore(tipEl, g.firstChild);
+          }
+          tipEl.textContent = p.tooltip;
+        }
         if (shape && p) {
           shape.setAttribute("fill", p.metal_grad);
           shape.setAttribute("stroke", "#94A3B8");
@@ -93,6 +108,7 @@
         }
         if (lbl && p) {
           lbl.setAttribute("fill", "#475569");
+          lbl.setAttribute("dy", p.sub_label ? "0" : "6.5");
           lbl.textContent = p.hemi_label;
         }
         if (sub && p) {
@@ -136,12 +152,21 @@
     });
   }
 
-  if (svgMount) {
-    svgMount.innerHTML = {{SVG_JSON}};
+  function mountSvgTemplate(isRingView) {
+    if (!svgMount) return;
+    const targetKind = isRingView ? "ring" : "dir";
+    if (mountedSvgKind === targetKind) return;
+    mountedSvgKind = targetKind;
+    svgMount.innerHTML = (svgTemplates && svgTemplates[targetKind])
+      ? svgTemplates[targetKind]
+      : defaultSvgMarkup;
 
+    const lvlsMap = (scene.levels_by_kind && scene.levels_by_kind[targetKind])
+      ? scene.levels_by_kind[targetKind]
+      : scene.levels;
     svgMount.querySelectorAll("[data-level-tick]").forEach(tick => {
       const lvl = tick.getAttribute("data-level-tick");
-      const lcfg = scene.levels ? scene.levels[lvl] : null;
+      const lcfg = lvlsMap ? lvlsMap[lvl] : null;
       if (lcfg) {
         const elLbl = tick.querySelector(".mcr-level-lbl");
         const elMm = tick.querySelector(".mcr-level-mm");
@@ -194,12 +219,15 @@
         if (texts[1]) {
           texts[1].setAttribute("fill", "#713F12");
         }
-        if (rects[3]) {
-          rects[3].setAttribute("fill", "#E0F2FE");
-          rects[3].setAttribute("stroke", "#0072B2");
+        const stimRect = rects[rects.length - 1];
+        const stimTxtA = texts[texts.length - 2];
+        const stimTxtB = texts[texts.length - 1];
+        if (stimRect) {
+          stimRect.setAttribute("fill", "#E0F2FE");
+          stimRect.setAttribute("stroke", "#0072B2");
         }
-        if (texts[4]) texts[4].setAttribute("fill", "#0369A1");
-        if (texts[5]) texts[5].setAttribute("fill", "#0369A1");
+        if (stimTxtA) stimTxtA.setAttribute("fill", "#0369A1");
+        if (stimTxtB) stimTxtB.setAttribute("fill", "#0369A1");
       }
     }
 
@@ -210,22 +238,38 @@
       }
     });
 
+    svgMount.querySelectorAll(".mcr-contact-node").forEach(n => {
+      const cid = n.getAttribute("data-contact");
+      n.addEventListener("mouseenter", () => selectContact(cid));
+      n.addEventListener("click", () => selectContact(cid));
+    });
+  }
+
+  if (svgMount) {
+    mountSvgTemplate(Boolean(algoViews[activeAlgo] && algoViews[activeAlgo].is_ring_view));
     renderSvgScene(dataMap, scene.zcog, scene.theta);
   }
 
   function selectContact(cid) {
-    const d = dataMap[cid];
+    const resolvedCid = dataMap[cid]
+      ? cid
+      : (cid && cid.length === 2 && dataMap[cid.charAt(0)] ? cid.charAt(0) : cid);
+    const d = dataMap[resolvedCid];
     if (!d) return;
-    currentCid = cid;
+    currentCid = resolvedCid;
     root.querySelectorAll(".mcr-contact-node").forEach(n => {
-      if (n.getAttribute("data-contact") === cid) {
+      const ncid = n.getAttribute("data-contact");
+      if (
+        ncid === resolvedCid ||
+        (!dataMap[ncid] && ncid && ncid.length === 2 && ncid.charAt(0) === resolvedCid)
+      ) {
         n.classList.add("mcr-active");
       } else {
         n.classList.remove("mcr-active");
       }
     });
     root.querySelectorAll(".mcr-matrix-btn").forEach(mb => {
-      if (mb.getAttribute("data-matrix-contact") === cid) {
+      if (mb.getAttribute("data-matrix-contact") === resolvedCid) {
         mb.classList.add("mcr-active");
       } else {
         mb.classList.remove("mcr-active");
@@ -324,26 +368,36 @@
         btn.setAttribute("aria-pressed", "false");
       }
     });
+    mountSvgTemplate(Boolean(av.is_ring_view));
     renderSvgScene(dataMap, av.zcog, av.theta);
     const pillBar = root.querySelector(".mcr-pill-bar");
     if (pillBar && av.ordered_cids) {
-      const pills = Array.from(pillBar.querySelectorAll(".mcr-pill"));
       const pillByCid = {};
-      pills.forEach(p => {
-        const pcid = p.getAttribute("data-contact");
-        pillByCid[pcid] = p;
-        if (dataMap[pcid] && dataMap[pcid].pill_label) {
-          setOrdinalText(p, dataMap[pcid].pill_label, false);
-        }
+      Array.from(pillBar.querySelectorAll(".mcr-pill")).forEach(p => {
+        pillByCid[p.getAttribute("data-contact")] = p;
       });
+      pillBar.innerHTML = "";
       av.ordered_cids.forEach(ocid => {
-        if (pillByCid[ocid]) pillBar.appendChild(pillByCid[ocid]);
+        let p = pillByCid[ocid];
+        if (!p) {
+          p = document.createElement("button");
+          p.type = "button";
+          p.className = "mcr-contact-node mcr-pill";
+          p.setAttribute("data-contact", ocid);
+          p.addEventListener("mouseenter", () => selectContact(ocid));
+          p.addEventListener("click", () => selectContact(ocid));
+        }
+        const lbl = (dataMap[ocid] && dataMap[ocid].pill_label)
+          ? dataMap[ocid].pill_label
+          : ocid;
+        setOrdinalText(p, lbl, false);
+        pillBar.appendChild(p);
       });
     }
-    selectContact(av.top1 || currentCid);
+    selectContact(av.selected_inspection_contact || av.top1 || currentCid);
   }
 
-  root.querySelectorAll(".mcr-contact-node").forEach(n => {
+  root.querySelectorAll(".mcr-pill").forEach(n => {
     const cid = n.getAttribute("data-contact");
     n.addEventListener("mouseenter", () => selectContact(cid));
     n.addEventListener("click", () => selectContact(cid));

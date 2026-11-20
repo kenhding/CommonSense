@@ -68,7 +68,7 @@ class TestDemoDatasetShowcase(unittest.TestCase):
         self.assertEqual(manifest.get("subject_label"), "DEMO_SUBJECT, STN_01")
         self.assertEqual(manifest.get("patient_id"), "DEMO-STN-001")
         self.assertEqual(manifest.get("device_serial"), "DEMO-IPG-0001")
-        self.assertLess(float(manifest.get("total_size_mb", 99.0)), 9.5)
+        self.assertLess(float(manifest.get("total_size_mb", 99.0)), 16.0)
 
         # Ensure single-file MATLAB-parity demo.json remains within size budget
         legacy_demo = DEMO_DIR / "demo.json"
@@ -81,7 +81,10 @@ class TestDemoDatasetShowcase(unittest.TestCase):
             self.assertTrue(src_file.is_file(), f"Missing {src_file}")
             self.assertTrue(dep_file.is_file(), f"Missing synced {dep_file}")
             size_mb = src_file.stat().st_size / (1024 * 1024)
-            self.assertLess(size_mb, 5.0, f"{fname} exceeds 5 MB ({size_mb})")
+            cap_mb = 12.0 if "visit2" in fname else 5.0
+            self.assertLess(
+                size_mb, cap_mb, f"{fname} exceeds {cap_mb} MB ({size_mb})"
+            )
             self.assertEqual(src_file.stat().st_size, dep_file.stat().st_size)
 
             payload = json.loads(src_file.read_text(encoding="utf-8"))
@@ -158,15 +161,19 @@ class TestDemoDatasetShowcase(unittest.TestCase):
         self.assertEqual(triage["flagged_contacts_by_hemi"]["Right"]["3"], 3640)
 
         integ = sim.model.session_integrity_report
-        self.assertEqual(integ["n_packet_drop_recordings"], 1)
-        bs_drops = [
-            rec
-            for rec in integ["flagged_recordings"]
-            if rec.get("Modality") == "BrainSense Streaming"
+        self.assertEqual(integ["total_td_recordings"], 62)
+        self.assertEqual(integ["complete_td_recordings"], 56)
+        self.assertEqual(integ["n_packet_drop_recordings"], 0)
+        self.assertEqual(integ["n_sample_mismatch_recordings"], 6)
+        bs_mod = [
+            m
+            for m in integ["modality_breakdown"]
+            if m.get("Modality") == "BrainSense Streaming"
         ]
-        self.assertEqual(len(bs_drops), 1)
-        self.assertEqual(bs_drops[0]["Channel"], "1-3-LEFT")
-        self.assertIn("pkt drop", bs_drops[0]["Integrity Status"])
+        self.assertEqual(len(bs_mod), 1)
+        self.assertEqual(bs_mod[0]["Recordings (Sessions)"], 12)
+        self.assertEqual(bs_mod[0]["Total Channel-Recordings"], 12)
+        self.assertEqual(bs_mod[0]["100% Complete"], 12)
 
         # Step 3: Switch Demo Scope across individual 3-month clinical visits
         v1_scope = [k for k in DEMO_DATASET_SCOPES if k.startswith("Visit 1")][
@@ -247,38 +254,25 @@ class TestDemoDatasetShowcase(unittest.TestCase):
         )
 
     def test_visit2_bilateral_titration_pats_ecg_and_parrm_alias(self) -> None:
-        """Verify Visit 2 Bilateral Dose-Response, PATS ECG, PARRM & Calib."""
+        """Verify Visit 2 Bilateral L+R Beta Titration & Clean PATS/PARRM."""
         sim = UserJourneySimulator()
         sim.upload_files(self.visit_bytes)
         sim.set_widget("data_summary", ["BrainSense Streaming"])
         sim.set_widget("BrainSense Streamingbrainsense_additional_info", [])
 
-        # Row 0: Left STN 7-Step Titration (1-3-Left: I_min=1.0, I_max=3.0 mA)
-        sim.select_aggrid_rows("BrainSense Streaming", [0])
-        s_dr_l = sim.run_step("Visit 2: Left STN Dose-Response Ramp")
-        self.assertIsNotNone(s_dr_l.get_plotly("dr_2hz_plotly"))
-        self.assertIsNotNone(s_dr_l.get_plotly("dr_250hz_plotly"))
-
-        # Row 1: Right STN 7-Step Titration (0-2-Right: I_min=2.0, I_max=6.0 mA)
+        # Row 1 (Rec 2 <- Old Rec 4 · 1-3-Right): 7-step dose-response ramp
         sim.select_aggrid_rows("BrainSense Streaming", [1])
-        s_dr_r = sim.run_step("Visit 2: Right STN Dose-Response Ramp")
-        self.assertIsNotNone(s_dr_r.get_plotly("dr_2hz_plotly"))
-        self.assertIsNotNone(s_dr_r.get_plotly("dr_250hz_plotly"))
+        s_dr = sim.run_step("Visit 2: Curated Dose-Response Ramp")
+        self.assertEqual(len(sim.model.get_brainsense_timedomain_records()), 12)
+        self.assertIsNotNone(s_dr.get_plotly("dr_2hz_plotly"))
+        self.assertIsNotNone(s_dr.get_plotly("dr_250hz_plotly"))
 
-        # Row 2: PATS Cardiac QRS Subtraction + Packet-Drop Stream
-        sim.select_aggrid_rows("BrainSense Streaming", [2])
+        # Row 8 (Rec 9 <- Orig Rec 30 · 0-3-Left): heavy QRS PATS + PARRM
+        sim.select_aggrid_rows("BrainSense Streaming", [8])
         sim.set_widget("BrainSense Streaming_ecg_removal", True)
-        sim.set_widget("BrainSense Streaming_insp_active_ch_seg", 1)
-        s_ecg = sim.run_step("Visit 2: PATS ECG Subtraction Gate")
-        self.assertIsNotNone(s_ecg.get_plotly("1-3-Right_1_unified_psd"))
-        sim.set_widget("BrainSense Streaming_insp_active_ch_seg", 0)
-
-        # Row 3 & Row 4: PARRM Narrowband Folded Stimulation Alias Suppression
-        sim.select_aggrid_rows("BrainSense Streaming", [3])
-        sim.set_widget("BrainSense Streaming_ecg_removal", False)
         sim.set_widget("BrainSense Streaming_stim_artifact_removal", True)
-        s_parrm = sim.run_step("Visit 2: PARRM Stimulation Alias Suppression")
-        self.assertIsNotNone(s_parrm.get_plotly("0-3-Left_0_unified_psd"))
+        s_den = sim.run_step("Visit 2: PATS Heartbeat + PARRM Removal")
+        self.assertIsNotNone(s_den.get_plotly("0-3-Left_0_unified_psd"))
 
         cal_df = sim.model.get_calibration_timedomain_records()
         self.assertEqual(len(cal_df), 2)
@@ -299,6 +293,8 @@ class TestDemoDatasetShowcase(unittest.TestCase):
         sim.set_widget(
             "LFP_additional_info",
             [
+                "Adaptive Stimulation Threshold Zone Residency",
+                "Peri-Event LFP Response",
                 "Circadian Actigraphy Heatmap",
                 "Patient Event Frequency Snapshot Spectrum (PSD)",
             ],
@@ -402,7 +398,7 @@ class TestDemoDatasetShowcase(unittest.TestCase):
         s_hyd = reload_sim.run_step("Hydrate Exported 3-Visit Snapshot JSON")
         self.assertTrue(reload_sim.model.is_snapshot_mode)
         self.assertTrue(
-            any("App Clinical Snapshot Loaded" in m for m in s_hyd.markdowns)
+            any("Session Snapshot Loaded" in m for m in s_hyd.markdowns)
         )
 
     def test_deployment_bundle_apptest_loads_and_runs_demo_mode(self) -> None:

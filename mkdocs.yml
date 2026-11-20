@@ -75,13 +75,19 @@ plugins:
             Chronic LFP Timeline & Adaptive DBS: Chronische LFP-Timeline & Adaptive THS (aDBS)
             250 Hz Streaming, Denoising & Dose-Response: 250-Hz-Streaming, Artefaktbereinigung & Dosis-Wirkung
             Directional Contact Ranking (MCR) & Impedance: Direktionales Kontaktranking (MCR) & Impedanzen
-            Reports, Snapshots & Accessibility: Berichte, Snapshots & Barrierefreiheit
+            Summary Reports, Snapshots & Accessibility: Zusammenfassende Berichte, Snapshots & Barrierefreiheit
             Clinical FAQ & Glossary: Klinische FAQ & Glossar
             Units, Metrics & Clinical Terms: Einheiten, Metriken & Fachbegriffe
             Technical & Methods: Technik & Methoden
             Signal Physics, Algorithms & Benchmarks: Signalphysik, Algorithmen & Benchmarks
             Software Architecture & Zero-PHI Diagnostics: Software-Architektur & Zero-PHI-Diagnostik
-            Core DSP Reference: DSP-API-Referenz
+            Python Toolbox & Agent SDK: Python-Toolbox & Agenten-SDK
+            API Reference: API-Referenz
+            commonsense_dbs (Toolbox & SDK): commonsense_dbs (Toolbox & SDK)
+            dsp (Signal Engines): dsp (Signal-Engines)
+            core (Export & Zero-PHI): core (Export & Zero-PHI)
+            engine (PerceptSession): engine (PerceptSession)
+            tools_api (Agent Tools): tools_api (Agenten-Tools)
         - locale: zh
           build: true
           name: 简体中文
@@ -96,13 +102,19 @@ plugins:
             Chronic LFP Timeline & Adaptive DBS: LFP Timeline 与自适应 DBS (aDBS)
             250 Hz Streaming, Denoising & Dose-Response: 250 Hz Streaming、伪迹去除与量效关系
             Directional Contact Ranking (MCR) & Impedance: 方向性触点排序 (MCR) 与 Impedance
-            Reports, Snapshots & Accessibility: 临床报告、快照与无障碍支持
+            Summary Reports, Snapshots & Accessibility: 摘要报告、会话快照与无障碍支持
             Clinical FAQ & Glossary: 临床常见问题与术语解析
             Units, Metrics & Clinical Terms: 物理单位、核心指标与临床术语
             Technical & Methods: 算法原理与技术参考
             Signal Physics, Algorithms & Benchmarks: 信号物理机制、核心算法与基准验证
             Software Architecture & Zero-PHI Diagnostics: 软件架构与零隐私泄露诊断
-            Core DSP Reference: 核心 DSP 接口参考
+            Python Toolbox & Agent SDK: Python 工具箱与智能体 SDK
+            API Reference: API 接口参考
+            commonsense_dbs (Toolbox & SDK): commonsense_dbs (工具箱与 SDK)
+            dsp (Signal Engines): dsp (信号处理引擎)
+            core (Export & Zero-PHI): core (导出与零隐私)
+            engine (PerceptSession): engine (PerceptSession)
+            tools_api (Agent Tools): tools_api (智能体工具)
   - mkdocstrings:
       default_handler: python
       handlers:
@@ -169,10 +181,142 @@ nav:
       - Chronic LFP Timeline & Adaptive DBS: clinical-manual/chronic-lfp-and-adbs.md
       - 250 Hz Streaming, Denoising & Dose-Response: clinical-manual/streaming-and-titration.md
       - Directional Contact Ranking (MCR) & Impedance: clinical-manual/directional-mcr-and-impedance.md
-      - Reports, Snapshots & Accessibility: clinical-manual/reports-and-accessibility.md
+      - Summary Reports, Snapshots & Accessibility: clinical-manual/reports-and-accessibility.md
   - Clinical FAQ & Glossary:
       - Units, Metrics & Clinical Terms: faq.md
   - Technical & Methods:
       - Signal Physics, Algorithms & Benchmarks: technical/methods-and-validation.md
       - Software Architecture & Zero-PHI Diagnostics: technical/architecture-and-ui.md
-      - Core DSP Reference: technical/dsp-reference.md
+      - Python Toolbox & Agent SDK: technical/python-toolbox-and-api.md
+  - API Reference:
+      - Overview: api/index.md
+      - commonsense_dbs (Toolbox & SDK):
+          - engine (PerceptSession):
+              - api/commonsense_dbs-engine/index.md
+              - PerceptSession (class): api/generated/commonsense_dbs.engine.PerceptSession.md
+              - from_files: api/generated/commonsense_dbs.engine.PerceptSession.from_files.md
+              - from_bytes: api/generated/commonsense_dbs.engine.PerceptSession.from_bytes.md
+              - from_dicts: api/generated/commonsense_dbs.engine.PerceptSession.from_dicts.md
+              - model: api/generated/commonsense_dbs.engine.PerceptSession.model.md
+              - json_data: api/generated/commonsense_dbs.engine.PerceptSession.json_data.md
+              - available_modalities: api/generated/commonsense_dbs.engine.PerceptSession.available_modalities.md
+              - session_summary: api/generated/commonsense_dbs.engine.PerceptSession.session_summary.md
+              - export_merged_json: api/generated/commonsense_dbs.engine.PerceptSession.export_merged_json.md
+              - compute_longitudinal_delta: api/generated/commonsense_dbs.engine.PerceptSession.compute_longitudinal_delta.md
+              - extract_group_history: api/generated/commonsense_dbs.engine.PerceptSession.extract_group_history.md
+              - prepare_timeline: api/generated/commonsense_dbs.engine.PerceptSession.prepare_timeline.md
+              - estimate_circadian_sleep_window: api/generated/commonsense_dbs.engine.PerceptSession.estimate_circadian_sleep_window.md
+              - compute_timeline_residency: api/generated/commonsense_dbs.engine.PerceptSession.compute_timeline_residency.md
+              - propose_adbs_thresholds: api/generated/commonsense_dbs.engine.PerceptSession.propose_adbs_thresholds.md
+              - compute_event_lfp_response: api/generated/commonsense_dbs.engine.PerceptSession.compute_event_lfp_response.md
+              - compute_circadian_heatmap: api/generated/commonsense_dbs.engine.PerceptSession.compute_circadian_heatmap.md
+              - extract_frequency_snapshots: api/generated/commonsense_dbs.engine.PerceptSession.extract_frequency_snapshots.md
+              - list_streaming_recordings: api/generated/commonsense_dbs.engine.PerceptSession.list_streaming_recordings.md
+              - preprocess_timedomain: api/generated/commonsense_dbs.engine.PerceptSession.preprocess_timedomain.md
+              - extract_streaming_timedomain: api/generated/commonsense_dbs.engine.PerceptSession.extract_streaming_timedomain.md
+              - clean_streaming_artifacts: api/generated/commonsense_dbs.engine.PerceptSession.clean_streaming_artifacts.md
+              - extract_brainsense_lfp: api/generated/commonsense_dbs.engine.PerceptSession.extract_brainsense_lfp.md
+              - compute_streaming_dose_response: api/generated/commonsense_dbs.engine.PerceptSession.compute_streaming_dose_response.md
+              - analyze_streaming_fooof_bursts: api/generated/commonsense_dbs.engine.PerceptSession.analyze_streaming_fooof_bursts.md
+              - recommend_sensing_foi: api/generated/commonsense_dbs.engine.PerceptSession.recommend_sensing_foi.md
+              - compute_spectrogram: api/generated/commonsense_dbs.engine.PerceptSession.compute_spectrogram.md
+              - compute_scalogram: api/generated/commonsense_dbs.engine.PerceptSession.compute_scalogram.md
+              - compute_cfc: api/generated/commonsense_dbs.engine.PerceptSession.compute_cfc.md
+              - compute_pac_comodulogram: api/generated/commonsense_dbs.engine.PerceptSession.compute_pac_comodulogram.md
+              - rank_monopolar_contacts: api/generated/commonsense_dbs.engine.PerceptSession.rank_monopolar_contacts.md
+              - analyze_impedance: api/generated/commonsense_dbs.engine.PerceptSession.analyze_impedance.md
+              - generate_emr_summary: api/generated/commonsense_dbs.engine.PerceptSession.generate_emr_summary.md
+          - tools_api (Agent Tools):
+              - api/commonsense_dbs-tools_api/index.md
+              - list_engine_tools: api/generated/commonsense_dbs.tools_api.list_engine_tools.md
+              - invoke_engine_tool: api/generated/commonsense_dbs.tools_api.invoke_engine_tool.md
+              - to_json_safe: api/generated/commonsense_dbs.tools_api.to_json_safe.md
+      - dsp (Signal Engines):
+          - timeline:
+              - api/dsp-timeline/index.md
+              - TimelineProcessor (class): api/generated/dsp.timeline.TimelineProcessor.md
+              - prepare_lfp_plot_data: api/generated/dsp.timeline.TimelineProcessor.prepare_lfp_plot_data.md
+              - summarize_sensing_epochs: api/generated/dsp.timeline.TimelineProcessor.summarize_sensing_epochs.md
+              - estimate_circadian_sleep_window: api/generated/dsp.timeline.TimelineProcessor.estimate_circadian_sleep_window.md
+              - compute_threshold_zone_residency: api/generated/dsp.timeline.TimelineProcessor.compute_threshold_zone_residency.md
+              - extract_adaptive_therapy_bouts: api/generated/dsp.timeline.TimelineProcessor.extract_adaptive_therapy_bouts.md
+              - prepare_circadian_actigraphy_heatmap: api/generated/dsp.timeline.TimelineProcessor.prepare_circadian_actigraphy_heatmap.md
+              - compute_circadian_distribution_shifts: api/generated/dsp.timeline.TimelineProcessor.compute_circadian_distribution_shifts.md
+              - compute_event_triggered_lfp_response: api/generated/dsp.timeline.TimelineProcessor.compute_event_triggered_lfp_response.md
+              - compute_adbs_threshold_proposal: api/generated/dsp.timeline.TimelineProcessor.compute_adbs_threshold_proposal.md
+          - streaming:
+              - api/dsp-streaming/index.md
+              - StreamingProcessor (class): api/generated/dsp.streaming.StreamingProcessor.md
+              - audit_json_session_integrity: api/generated/dsp.streaming.StreamingProcessor.audit_json_session_integrity.md
+              - extract_paired_brainsense_lfp_for_channel: api/generated/dsp.streaming.StreamingProcessor.extract_paired_brainsense_lfp_for_channel.md
+              - reconstruct_indefinite_streaming_virtual_rings: api/generated/dsp.streaming.StreamingProcessor.reconstruct_indefinite_streaming_virtual_rings.md
+              - apply_pats_ecg_removal: api/generated/dsp.streaming.StreamingProcessor.apply_pats_ecg_removal.md
+              - apply_stim_artifact_removal: api/generated/dsp.streaming.StreamingProcessor.apply_stim_artifact_removal.md
+              - apply_bandpass_filter: api/generated/dsp.streaming.StreamingProcessor.apply_bandpass_filter.md
+              - crop_timedomain_interval: api/generated/dsp.streaming.StreamingProcessor.crop_timedomain_interval.md
+              - compute_streaming_dose_response: api/generated/dsp.streaming.StreamingProcessor.compute_streaming_dose_response.md
+          - pats:
+              - api/dsp-pats/index.md
+              - preflight_ecg_gate: api/generated/dsp.pats.preflight_ecg_gate.md
+              - detect_r_peaks_pan_tompkins: api/generated/dsp.pats.detect_r_peaks_pan_tompkins.md
+              - refine_r_peaks_with_template: api/generated/dsp.pats.refine_r_peaks_with_template.md
+              - fit_ar_burg: api/generated/dsp.pats.fit_ar_burg.md
+              - kf_rts: api/generated/dsp.pats.kf_rts.md
+              - run_pats: api/generated/dsp.pats.run_pats.md
+          - stim_artifact_remover:
+              - api/dsp-stim_artifact_remover/index.md
+              - compute_aliased_stim_frequencies: api/generated/dsp.stim_artifact_remover.compute_aliased_stim_frequencies.md
+              - auto_detect_stim_frequency: api/generated/dsp.stim_artifact_remover.auto_detect_stim_frequency.md
+              - scan_narrowband_artifact_peaks: api/generated/dsp.stim_artifact_remover.scan_narrowband_artifact_peaks.md
+              - find_period_lfp_parrm: api/generated/dsp.stim_artifact_remover.find_period_lfp_parrm.md
+              - periodic_filter_parrm: api/generated/dsp.stim_artifact_remover.periodic_filter_parrm.md
+              - apply_parrm_filter: api/generated/dsp.stim_artifact_remover.apply_parrm_filter.md
+              - run_parrm: api/generated/dsp.stim_artifact_remover.run_parrm.md
+          - fooof_analyzer:
+              - api/dsp-fooof_analyzer/index.md
+              - compute_robust_welch_psd: api/generated/dsp.fooof_analyzer.compute_robust_welch_psd.md
+              - fit_fooof: api/generated/dsp.fooof_analyzer.fit_fooof.md
+              - extract_canonical_beta_peak: api/generated/dsp.fooof_analyzer.extract_canonical_beta_peak.md
+              - quantify_beta_bursts_and_trends: api/generated/dsp.fooof_analyzer.quantify_beta_bursts_and_trends.md
+          - monopolar_review:
+              - api/dsp-monopolar_review/index.md
+              - MonopolarReviewProcessor (class): api/generated/dsp.monopolar_review.MonopolarReviewProcessor.md
+              - prepare_monopolar_review_ranking: api/generated/dsp.monopolar_review.MonopolarReviewProcessor.prepare_monopolar_review_ranking.md
+              - compute_behnke_directional_estimates: api/generated/dsp.monopolar_review.MonopolarReviewProcessor.compute_behnke_directional_estimates.md
+              - compute_strelow_directional_estimates: api/generated/dsp.monopolar_review.MonopolarReviewProcessor.compute_strelow_directional_estimates.md
+              - compute_busch_directional_estimates: api/generated/dsp.monopolar_review.MonopolarReviewProcessor.compute_busch_directional_estimates.md
+              - compute_strelow_ring_level_estimates: api/generated/dsp.monopolar_review.MonopolarReviewProcessor.compute_strelow_ring_level_estimates.md
+              - compute_muller_ring_level_estimates: api/generated/dsp.monopolar_review.MonopolarReviewProcessor.compute_muller_ring_level_estimates.md
+              - compute_behnke_derived_normalized_ring_estimates: api/generated/dsp.monopolar_review.MonopolarReviewProcessor.compute_behnke_derived_normalized_ring_estimates.md
+              - compute_method_agreement: api/generated/dsp.monopolar_review.MonopolarReviewProcessor.compute_method_agreement.md
+              - compute_fractional_current_split: api/generated/dsp.monopolar_review.MonopolarReviewProcessor.compute_fractional_current_split.md
+              - recommend_brainsense_foi_and_check_aliases: api/generated/dsp.monopolar_review.MonopolarReviewProcessor.recommend_brainsense_foi_and_check_aliases.md
+              - fuse_mcr_with_therapeutic_window: api/generated/dsp.monopolar_review.MonopolarReviewProcessor.fuse_mcr_with_therapeutic_window.md
+          - time_frequency:
+              - api/dsp-time_frequency/index.md
+              - TimeFrequencyProcessor (class): api/generated/dsp.time_frequency.TimeFrequencyProcessor.md
+              - prepare_brainsense_timedomain_spectrogram: api/generated/dsp.time_frequency.TimeFrequencyProcessor.prepare_brainsense_timedomain_spectrogram.md
+              - prepare_brainsense_timedomain_scalogram: api/generated/dsp.time_frequency.TimeFrequencyProcessor.prepare_brainsense_timedomain_scalogram.md
+          - pac_cfc:
+              - api/dsp-pac_cfc/index.md
+              - PacCfcProcessor (class): api/generated/dsp.pac_cfc.PacCfcProcessor.md
+              - prepare_brainsense_timedomain_cfc: api/generated/dsp.pac_cfc.PacCfcProcessor.prepare_brainsense_timedomain_cfc.md
+              - prepare_2d_pac_comodulogram: api/generated/dsp.pac_cfc.PacCfcProcessor.prepare_2d_pac_comodulogram.md
+          - device_lead:
+              - api/dsp-device_lead/index.md
+              - DeviceLeadProcessor (class): api/generated/dsp.device_lead.DeviceLeadProcessor.md
+              - process_impedance_data: api/generated/dsp.device_lead.DeviceLeadProcessor.process_impedance_data.md
+              - compute_longitudinal_session_delta: api/generated/dsp.device_lead.DeviceLeadProcessor.compute_longitudinal_session_delta.md
+              - generate_clinical_emr_note_summary: api/generated/dsp.device_lead.DeviceLeadProcessor.generate_clinical_emr_note_summary.md
+      - core (Export & Zero-PHI):
+          - report_exporter:
+              - api/core-report_exporter/index.md
+              - ClinicalReportExporter (class): api/generated/core.report_exporter.ClinicalReportExporter.md
+              - build_pruned_dataset: api/generated/core.report_exporter.ClinicalReportExporter.build_pruned_dataset.md
+              - build_snapshot_export_bytes: api/generated/core.report_exporter.ClinicalReportExporter.build_snapshot_export_bytes.md
+              - generate_readonly_html_report: api/generated/core.report_exporter.ClinicalReportExporter.generate_readonly_html_report.md
+              - generate_emr_clinical_note: api/generated/core.report_exporter.ClinicalReportExporter.generate_emr_clinical_note.md
+          - diagnostics:
+              - api/core-diagnostics/index.md
+              - scrub_zero_phi_text: api/generated/core.diagnostics.scrub_zero_phi_text.md
+              - build_zero_phi_crash_report: api/generated/core.diagnostics.build_zero_phi_crash_report.md

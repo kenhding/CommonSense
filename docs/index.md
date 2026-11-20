@@ -35,7 +35,7 @@ Clinical visualization, physics-based artifact subtraction, and longitudinal Ada
   </div>
   <div>
     <span class="cs-spec-item__k">Signal Engines</span>
-    <span class="cs-spec-item__v">PATS · PARRM · FOOOF · 3-Method MCR</span>
+    <span class="cs-spec-item__v">PATS · PARRM · FOOOF · MCR v2.1 · Python/AI SDK</span>
   </div>
 </div>
 
@@ -49,7 +49,7 @@ Clinical visualization, physics-based artifact subtraction, and longitudinal Ada
 
     ---
 
-    Run CommonSense offline on Windows, macOS, or Linux hospital workstations with zero Python setup, including SmartScreen and Gatekeeper guidance.
+    Run CommonSense offline on Windows, macOS, or Linux hospital workstations with zero Python setup, or install the headless `commonsense_dbs` Python toolbox.
 
     [:octicons-arrow-right-24: Installation & Launch](getting-started/installation.md)
 
@@ -65,9 +65,17 @@ Clinical visualization, physics-based artifact subtraction, and longitudinal Ada
 
     ---
 
-    Feature-by-feature clinical workflows with interactive controls, underlying Python packages, concise calculation methods, and white-paper citations.
+    Feature-by-feature clinical workflows with interactive controls, exact parameter tables, concise calculation methods, and white-paper citations.
 
     [:octicons-arrow-right-24: Open User Manual](clinical-manual/workspace-and-upload.md)
+
+-   **:material-code-braces: Python Toolbox & Agent SDK (`commonsense_dbs`)**
+
+    ---
+
+    Run 100% of CommonSense's DSP & clinical pipelines headlessly (`0` UI dependencies) in Jupyter, cohort scripts, or `22` LLM/MCP function-calling tools.
+
+    [:octicons-arrow-right-24: Python Toolbox & Agent SDK](technical/python-toolbox-and-api.md)
 
 -   **:material-function-variant: Signal Physics & Validation**
 
@@ -90,7 +98,7 @@ Clinical visualization, physics-based artifact subtraction, and longitudinal Ada
 | **Signal Verification & Denoising** | [`250 Hz` Streaming & Denoising](clinical-manual/streaming-and-titration.md) | Is a low-beta peak genuine neural activity or a left-chest cardiac R-wave harmonic (`PATS`) or timer-quantized stimulation alias (`PARRM`)? |
 | **Amplitude Titration & Biomarkers** | [Dose-Response, Aperiodic (`1/f`) & Peak Fit & `PAC`](clinical-manual/streaming-and-titration.md) | At what exact `mA` plateau (I<sub>min</sub> to I<sub>max</sub>) does stimulation suppress prolonged beta bursts (`>= 400 ms`) or shift `1/f`-separated peaks (`dB` above `1/f`, `FOOOF` / `specparam`) and `2D PAC`? |
 | **Chronic Home Monitoring & `aDBS`** | [Chronic LFP Timeline & `aDBS`](clinical-manual/chronic-lfp-and-adbs.md) | How much waking time (`08:00–22:00`) is spent above, inside, or below **Upper / Lower LFP Thresholds** (`UpperLfpThreshold` / `LowerLfpThreshold`)? Did the patient switch to `cDBS` at home? How does LFP respond post-medication? |
-| **Lead Safety & Session Archival** | [Impedance, Snapshots & Reports](clinical-manual/reports-and-accessibility.md) | Are any contacts approaching open (`> 4,000 Ω`) or short (`< 250 Ω`) limits? Archive reloadable `.json` snapshots, standalone `.html` reports, or `EN`/`DE`/`中文` parameter summaries. |
+| **Lead Safety & Session Archival** | [Impedance, Snapshots & Summary Reports](clinical-manual/reports-and-accessibility.md) | Are any contacts approaching open (`> 4,000 Ω`) or short (`< 250 Ω`) limits? Archive reloadable `.json` session snapshots, standalone `.html` summary reports, or `EN`/`DE`/`中文` parameter summaries. |
 
 ---
 

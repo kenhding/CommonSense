@@ -34,13 +34,13 @@ flowchart LR
 2. Leave **Demo Visit Scope** set to **`All 3 Visits — Full Longitudinal STN Showcase (Default)`** (or select `Visit 1`, `Visit 2`, or `Visit 3` to inspect a single appointment in isolation).
 3. Click **`Load Demo Dataset`**.
 
-CommonSense merges `demo_visit1_mapping.json`, `demo_visit2_titration_calibration.json`, and `demo_visit3_chronic_adbs.json` chronologically, runs the Pre-Flight Data Integrity check (**Interrupted Session Flag** [`AbnormalEnd` / `FullyReadForSession` / `ReadAllStatus`], **Expected Packet Count** [`GlobalPacketSizes` / `GlobalSequences`], and **Hardware Packet Timestamps** [`TicksInMses` / `TicksInSec`]), populates the **Patient & Hardware Sidebar**, and unlocks the 1-click **`Clinical Visit Workflow Preset`** bar (`Initial Monopolar Review`, `Outpatient Follow-Up`, `aDBS Calibration & Audit`).
+CommonSense merges `demo_visit1_mapping.json`, `demo_visit2_titration_calibration.json`, and `demo_visit3_chronic_adbs.json` chronologically, runs the Pre-Flight Data Integrity check (**Interrupted Session Flag** [`AbnormalEnd` / `FullyReadForSession` / `ReadAllStatus`], **Expected Packet Count** [`GlobalPacketSizes` / `GlobalSequences`], and **Hardware Packet Timestamps** [`TicksInMses` / `TicksInSec`]), populates the **Patient & Hardware Sidebar**, and unlocks the 1-click **`Clinical Visit Workflow Preset`** bar (`Monopolar Review`, `Outpatient Follow-Up`, `aDBS Calibration & Audit`).
 
 ---
 
 ## Step 1 — Visit 1: Directional Contact Mapping (`MCR`) & Baseline `cDBS`
 
-*(Tip: Click **`Initial Monopolar Review`** in the `Clinical Visit Workflow Preset` bar to open Steps 1A–1B automatically.)*
+*(Tip: Click **`Monopolar Review`** in the `Clinical Visit Workflow Preset` bar to open Steps 1A–1B automatically.)*
 
 ### 1A. Inspect Hardware & Elevated Contact Impedance
 1. Select **`Impedance`** under **Select Data Access** and inspect **`Lead Contact Inspector`** and **`Multi-Visit Trajectory`**.
@@ -49,34 +49,34 @@ CommonSense merges `demo_visit1_mapping.json`, `demo_visit2_titration_calibratio
 ### 1B. Rank Directional Contacts from the 30-Channel Survey
 1. Select **`BrainSense Survey`** (`Auto-Select Companion Survey Passes` automatically merges all 3 sequential passes into `15 Left + 15 Right` channels) and enable **`Monopolar Review (MCR) & Lead Map`** under **View Additional Information**.
 2. Inspect the **Clinical Monopolar Review Summary Card**, **3D SenSight Lead Schematic**, and default **Method agreement** view (`Behnke 1/d²`, `Strelow 1/d`, `Busch Vertical×Ring` over `1A–2C`):
-    - **Left STN:** Directional segment **`1A` (`#1`)** leads under `Behnke 1/d²` and `Strelow 1/d`, while `Busch` nominates **`1B`**, yielding **`2/3 methods agree`** on **`1A`** (`3/3 Level 1`); clinicians can switch between the multi-method comparison matrix and any individual published estimator (`Behnke`, `Strelow`, `Busch`), and the **`Medtronic Percept™ Tablet Programming & Sensing Action`** badge maps Level `1` stimulation to **`Sense 0–2`** (or Level `2` to **`Sense 1–3`**).
+    - **Left STN:** Directional segment **`1B` (`#1`)** leads under `Strelow 1/d` and `Busch`, while `Behnke 1/d²` nominates **`1A`**, yielding **`2/3 methods agree`** on **`1B`** (`3/3 Level 1`); clinicians can switch between the multi-method comparison matrix and any individual published estimator (`Behnke`, `Strelow`, `Busch`), and the **`Medtronic Percept™ Tablet Programming & Sensing Action`** badge maps Level `1` stimulation to **`Sense 0–2`** (or Level `2` to **`Sense 1–3`**).
     - **Right STN:** Directional segment **`1A` (`#1`)** leads across all three directional estimators (`Behnke`, `Strelow`, and `Busch`) with **`3/3 methods agree`** on **`1A`**.
 3. Review the **3D Center-of-Gravity & Fractional Current Steering (`5%` Programmer Steps)** split and `180° Phase Reversal` / `Within-Pass wPLI` checks, or expand **`Bedside Clinical Therapeutic Window (mA) & Side-Effect Fusion`** in Tab 1 to fuse LFP scores with bedside `mA` thresholds.
 
 ### 1C. Explore `60 s` Indefinite Streaming (`FOOOF`, Bursts & `PAC`)
 1. Switch to **`Indefinite Streaming`** and select the Visit 1 `60 s` streaming session (`6` wide ring channels).
 2. In the 4-column toolbar under **`Data Filters`**, enable **`Virtual Ring (0-1, 1-2, 2-3)`** to reconstruct adjacent local ring channels via Kirchhoff subtraction.
-3. Under **View Additional Information**, enable **Aperiodic (`1/f`) & Peak Fit** & **Beta Bursts** (*`Oscillatory Burst & FOOOF Peak Trends`*)—optionally toggling **BIC Peak Model Selection** (`FOOOF` / `specparam`, Donoghue et al., 2020; `ms-specparam`)—to inspect `1/f`-separated periodic beta peaks (`16–18 Hz`, prominence reported in `dB` above `1/f`), prolonged Tinkhauser bursts (`>= 400 ms`), and **`83.5 Hz` Finely-Tuned Gamma (`FTG`)**.
+3. Under **View Additional Information**, enable **Aperiodic (`1/f`) & Peak Fit** & **Beta Bursts** (*`Oscillatory Burst & FOOOF Peak Trends`*)—optionally toggling **BIC Peak Model Selection** (`FOOOF` / `specparam`, Donoghue et al., 2020; `ms-specparam`)—to inspect `1/f`-separated periodic beta peaks (`19–25 Hz`, prominence up to `+15.9 dB` above `1/f`) and prolonged Tinkhauser bursts (`>= 400 ms`).
 4. Enable **`Cross-Frequency Coupling`** to view the **2D Tort Modulation Index Comodulogram** (`13–30 Hz` phase modulating high-frequency amplitude).
 
 ---
 
-## Step 2 — Visit 2: Artifact Cleaning, Stepped `mA` Titration & `aDBS` Activation
+## Step 2 — Visit 2: Unilateral `L` & `R` Titration, Clean Cardiac `PATS` Denoising & `aDBS` Activation
 
-### 2A. `PATS` Cardiac ECG Subtraction & Packet Drop Audit
-1. Select **`BrainSense Streaming`** and pick the Visit 2 left-hemisphere recording.
-2. Observe the **Channel Integrity Diagnostic** highlighting an intentional **3-packet (`0.60 s`) wireless micro-drop** detected via **Expected Packet Count** (`GlobalPacketSizes` / `GlobalSequences`) and **Hardware Packet Timestamps** (`TicksInMses` / `TicksInSec`)—CommonSense inserts `NaN` gap markers rather than interpolating across missing telemetry.
+### 2A. `PATS` Cardiac ECG Subtraction Without Low-Frequency Bumps (`Rec 12 · 0-2-Left`)
+1. Select **`BrainSense Streaming`** and pick **`Rec 12 · 0-2-Left`** (`167.5 s`, `110 Hz DBS`).
+2. Observe the regular `75.7 bpm` cardiac QRS rhythm (`autocorr = 0.600`, `rr_cv = 0.063`) producing sharp `4–15 Hz` harmonic comb teeth in the raw spectrum without slow movement or drift bumps.
 3. In the 4-column toolbar under **`Denoising Pipeline (Sequential)`** (where the zero-phase **`Bandpass Filter`** `1.0–100.0 Hz` is enabled by default):
-    - Enable **`ECG Removal`** and expand **`ECG Artifact Suppression (PATS)`** to inspect the 3-tier screening gate, raw vs. cleaned waveform, QRS template, Welch PSD, and the 3rd inspector tab (**`Before vs. After Spectrogram Comparison`**).
+    - Enable **`ECG Removal`** and expand **`ECG Artifact Suppression (PATS)`** to inspect all 3 screening tiers passing, raw vs. cleaned waveform (`−66.2%` variance reduction), QRS template, Welch PSD (collapsing every cardiac comb tooth onto a smooth `1/f` floor while preserving a `+6.1 dB` beta peak at `22.7 Hz`), and **`Before vs. After Spectrogram Comparison`**.
 
-### 2B. `PARRM` Folded Stimulation Alias Removal
-1. Select the high-rate stimulation streaming pass (`111.0 Hz` / `107.0 Hz` folded alias).
-2. Enable **`Stimulation Artifact Removal`** in **`Denoising Pipeline (Sequential)`** and expand **`Stimulation Artifact Suppression (PARRM)`** to run sub-sample period-refined harmonic subtraction without notch-filter phase ringing.
+### 2B. `PARRM` Narrowband Stimulation Artifact Removal
+1. Stay on **`Rec 12 · 0-2-Left`** (`110 Hz DBS` in-band stimulation line).
+2. Enable **`Stimulation Artifact Removal`** in **`Denoising Pipeline (Sequential)`** and expand **`Stimulation Artifact Suppression (PARRM)`** to inspect sub-sample period-refined harmonic subtraction without notch-filter phase ringing.
 
-### 2C. Dual-Tab Stepped `mA` Dose-Response & I<sub>min</sub> / I<sub>max</sub> Strategy
-1. Select the Visit 2 **Stepped `mA` Titration** recording (`7` current plateaus: `0 -> 5 mA` Left on `1–3`; `0 -> 6 mA` Right on `0–2`).
-2. Scroll to **`Stimulation Dose-Response Beta Suppression`** and compare its two synchronized tabs:
-    - **Tab 1 (`2 Hz On-Chip LFP [a.u. · 256-pt FFT]`):** Shows hardware narrowband accumulator steps—**Left STN (`1–3`)** initiates suppression at **I<sub>min</sub> = 1.0 mA** and reaches plateau knee suppression at **I<sub>max</sub> = 3.0 mA** (`Right 0–2` initiates at I<sub>min</sub> = 2.0 mA).
+### 2C. DBS-ON Changing-`mA` Dose-Response Titration (`Rec 1 · 0-2-Left` & `Rec 2 · 1-3-Right`)
+1. Select **`Rec 1 · 0-2-Left`** (`354.2 s`, `125 Hz DBS`) or **`Rec 2 · 1-3-Right`** (`270.5 s`, `125 Hz DBS`) from the 12 bundled unilateral `BrainSense Streaming` titration recordings.
+2. Scroll to **`Stimulation Dose-Response Beta Suppression`** and compare its two synchronized tabs across **`Rec 1 · Left` (`10` steps `0.00 → 3.50 mA`, `91.1%` peak suppression, I<sub>min</sub> = 1.00 mA, I<sub>max</sub> = 2.00 mA)** and **`Rec 2 · Right` (`7` steps `0.00 → 2.50 mA`, `93.5%` peak suppression, I<sub>min</sub> = 1.00 mA, I<sub>max</sub> = 1.50 mA)**:
+    - **Tab 1 (`2 Hz On-Chip LFP [a.u. · 256-pt FFT]`):** Evaluates unbiased post-switch-trimmed step **Mean ± SEM** (`Step Median` shown in hover) on hardware narrowband accumulator samples.
     - **Tab 2 (`250 Hz Sensing Time-Domain LFP [µV_rms]`):** Evaluates `1.0 s` sliding RMS steady-state plateaus (`1.5 s` post-switch transients trimmed) and maps `µV_rms` landmarks back to equivalent Percept `a.u.` thresholds.
 3. Switch **I<sub>min</sub> / I<sub>max</sub> Strategy** between **`LFP Curve Landmarks`** (`ED20` onset / `ED75` knee), **Peak Suppression Step as I<sub>max</sub>**, and **`Manual Clinician Step Selection`**.
 
@@ -88,29 +88,29 @@ Switch to **`LFP Timeline`** (or click the **`Outpatient Follow-Up`** workflow p
 
 | Timeline Epoch | Therapy Mode | What to Observe on the Plot |
 |---|---|---|
-| **Jan 07 – Jan 15 (Visit 1)** | Pure `Group A` **`cDBS`** (`3.30 -> 3.80 mA` L / `2.30 mA` R) | Flat constant-current `mA` trace alongside afternoon **`Wearing-Off`** LFP surges and `Medication` event markers—motivating closed-loop therapy. |
+| **Jan 08 – Jan 15 (Visit 1)** | Pure `Group A` **`cDBS`** (`3.30 -> 3.80 mA` L / `2.30 mA` R) | Flat constant-current `mA` trace alongside afternoon **`Wearing-Off`** LFP surges and `Medication` event markers—motivating closed-loop therapy. |
 | **Apr 01 – Apr 04 `16:24 UTC`** | Pre-Visit 2 **`cDBS`** run-in | `~3.4` days of continuous constant-current baseline immediately preceding the clinic appointment. |
 | **Apr 04 `16:24 UTC` – Apr 15** | In-Clinic **`Dual-Threshold aDBS`** activation (`Group D`) | Step transition into closed-loop stimulation (`Left 2.50–4.00 mA` `[382, 969] a.u.`; `Right 1.30–3.30 mA` conservative wide `[709, 2,003] a.u.`) with blue background shading and active `mA` tracking. |
-| **Jun 30 – Jul 08 `09:00 UTC`** | Recalibrated **`Dual-Threshold aDBS`** | Tightened Visit 3 thresholds (`Left [409, 1,100] a.u.`, `Right [305, 951] a.u.`) actively adapting to daytime beta fluctuations (`> 40%` daytime excursions on Right). |
+| **Jul 01 – Jul 08 `09:00 UTC`** | Recalibrated **`Dual-Threshold aDBS`** | Tightened Visit 3 thresholds (`Left [409, 1,100] a.u.`, `Right [305, 951] a.u.`) actively adapting to daytime beta fluctuations (`> 40%` daytime excursions on Right). |
 | **Jul 08 `09:00` – Jul 10 `09:00 UTC`** | **`48h` Outpatient `cDBS` Fallback** | Following a patient-logged **`Dyskinesia`** event, the patient switches via handheld programmer to `Group A` `cDBS` for 48 hours (unshaded interval, flat `mA`, suppressed thresholds) before resuming `Group D` `aDBS`. |
 | **Jul 10 `09:00` – Jul 15** | Resumed **`Dual-Threshold aDBS`** | Closed-loop dual-threshold tracking resumes cleanly through Visit 3 interrogation. |
 
 Scroll down inside **Chronic LFP Timeline** to inspect:
 
-- **Adaptive DBS Zone Residency & Threshold Simulator:** Compare `All 24h` vs. `Daytime Awake (08:00–22:00)` time spent Above, Between, and Below **Upper / Lower LFP Thresholds** (`UpperLfpThreshold` and `LowerLfpThreshold` in `Groups` / `SensingConfig`, with automatic daytime `08:00–22:00` `P75` / `P25` fallback during unconfigured `cDBS` baseline; in `Percept LFP a.u.`, where `1 LSB ≈ 0.01 µV²`; Medtronic plc, `UC202012929dEN`), and drag simulated `P25`/`P75` percentiles to preview recalibration before programming (Stanslaski et al., 2024).
+- **Adaptive DBS Zone Residency & Open-Loop Baseline Quantiles:** Compare `Daytime Awake (08:00–22:00)` vs. `Nocturnal Sleep (22:00–08:00)` observed hardware zone residency across configured **Upper / Lower LFP Thresholds** (`UpperLfpThreshold` and `LowerLfpThreshold` in `Groups` / `SensingConfig`, in `Percept LFP a.u.`, where `1 LSB ≈ 0.01 µV²`; Medtronic plc, `UC202012929dEN`; Stanslaski et al., 2024). During unconfigured open-loop `cDBS` episodes, CommonSense displays pure descriptive baseline quantiles (`Awake P25 / P50 / P75` and nocturnal shift) rather than a tautological percentile simulation, with optional static `Custom Reference` cutoffs clearly labeled as historical bin counts (no closed-loop feedback model).
 - **24-Hour Circadian Actigraphy Heatmap:** Confirm physiological nighttime beta suppression (`00:00–06:00` vs. `08:00–20:00`; van Rheede et al., 2022).
 - **Peri-Event LFP Response (`-30` to `+90 min`):** Quantify post-medication LFP suppression aligned to patient-logged `Medication` events (Feldmann et al., 2021).
-- **Patient Event Snapshot PSDs (`256-pt FFT`):** Overlay full `0–96.68 Hz` spectra (`µVp` peak magnitude) captured during `Wearing-Off`, `Good Motor State`, `Medication`, and `Dyskinesia`.
+- **Patient Event Snapshot PSDs (`256-pt FFT`):** Overlay full `0–96.68 Hz` spectra (`µVp` peak magnitude) captured during `Wearing-Off`, `Good Motor State`, and `Dyskinesia` (18 bundled FFT snapshots; `Medication` entries are timestamped marker logs evaluated in Peri-Event LFP Response above).
 
 ---
 
-## Step 4 — Export Snapshot, Standalone HTML Report, or Parameter Summary
+## Step 4 — Export Session Snapshot, Summary Report, or Parameter Summary
 
 1. Toggle **Colorblind-Safe Mode** at the bottom of the left sidebar to preview accessible Okabe–Ito semantic remapping (Wong, 2011) and `Cividis` 2D heatmaps (Nuñez et al., 2018).
-2. Scroll to **Export Report & Clinical Snapshot** at the bottom of the workspace:
-    - Download a **Reloadable `.json` Clinical Snapshot** preserving exact filter, denoising, and threshold states for instant future reload.
-    - Download a **Standalone Interactive `.html` Report** for offline multidisciplinary DBS board review.
-    - Optionally expand **Copy Parameter Summary (`EN` / `DE` / `中文`)** to copy active stimulation, sensing, and impedance numbers in English, German, or Simplified Chinese.
+2. Scroll to **Export Summary Report & Session Snapshot** at the bottom of the workspace:
+    - Download a **Reloadable `.json` Session Snapshot** preserving exact filter, denoising, and threshold states for instant future reload.
+    - Download a **Standalone Interactive `.html` Summary Report** for offline multidisciplinary DBS board review.
+    - Optionally expand **Data Summary (`EN` / `DE` / `中文`)** to review or copy wrapped cross-modality stimulation, sensing, residency, titration, and impedance summaries in English, German, or Simplified Chinese.
 
 ---
 

@@ -15,7 +15,7 @@ Wenn Sie **mehrere `.json`-Dateien aus aufeinanderfolgenden Visiten** derselben 
 
 - **Chronologische Sortierung & Deduplizierung:** CommonSense sortiert alle Sitzungen automatisch nach `SessionDate`, bereinigt überlappende 10-Minuten-Intervalle in `LFPTrendLogs` (häufig bei zwei Auslesungen innerhalb des rollierenden 35–60-Tage-Ringspeichers des Percept™) und führt `LfpFrequencySnapshotEvents`, `GroupHistory`, Streaming-Messungen sowie `Impedance`-Werte zu einem durchgängigen Längsschnittdatensatz zusammen.
 - **Patienten- & Seriennummern-Abgleich:** Weisen hochgeladene `.json`-Dateien abweichende `PatientId`-Einträge, IPG-Seriennummern oder Elektrodenmodelle auf, blendet CommonSense vor der Analyse eine deutliche **Warnung bei Patienten-Inkongruenz** ein, damit niemals versehentlich Daten zweier verschiedener Personen vermischt werden.
-- **Wiederherstellen klinischer Snapshots:** Das Hochladen eines zuvor aus CommonSense exportierten `.json`-**Snapshots** stellt den kompakten Teildatensatz samt exakten Filtereinstellungen, ausgewählten Aufnahmezeilen, `PATS`-/ `PARRM`-Artefaktbereinigungsschaltern und klinischen Verlaufsnotizen sofort wieder her.
+- **Wiederherstellen von Sitzungs-Snapshots:** Das Hochladen eines zuvor aus CommonSense exportierten `.json`-**Sitzungs-Snapshots** stellt den kompakten Teildatensatz samt exakten Filtereinstellungen, ausgewählten Aufnahmezeilen, `PATS`-/ `PARRM`-Artefaktbereinigungsschaltern und Verlaufsnotizen sofort wieder her.
 
 ---
 
@@ -54,7 +54,7 @@ Direkt oberhalb der Modalitätsauswahl können Sie ein klinisches Visitenprofil 
 | Workflow-Profil | Automatisch geöffnete Arbeitsbereich-Module |
 |---|---|
 | **`Freie Auswahl` (`Custom Selection`, Standard)** | Manuelle Auswahl einer einzelnen Modalität oder individuelle Zusammenstellung mehrerer gestapelter Module. |
-| **`Initiale Monopolare Kontaktprüfung`** | Öffnet **`Impedanzen`** + **`BrainSense Survey`** (bzw. **`Indefinite Streaming`**) mit voraktiviertem **`Monopolares Kontaktranking (MCR) & Elektrodenkarte`**. |
+| **`Monopolare Kontaktprüfung`** | Öffnet **`Impedanzen`** + **`BrainSense Survey`** (bzw. **`Indefinite Streaming`**) mit voraktiviertem **`Monopolares Kontaktranking (MCR) & Elektrodenkarte`**. |
 | **`Ambulanz-Verlaufskontrolle`** | Öffnet **`LFP-Timeline`** (inkl. **`Zirkadiane LFP-Heatmap`**), **`LFP-Ereignis-Snapshots (Events)`**, **`Gruppenverlauf`** und **`Impedanzen`**. |
 | **`aDBS-Kalibrierung & Audit`** | Öffnet **`LFP-Timeline`**, **`BrainSense Streaming`**, **`Kalibrierungstests`** und **`BrainSense LFP (2 Hz)`**. |
 
@@ -83,7 +83,7 @@ Direkt oberhalb der Modalitätsauswahl können Sie ein klinisches Visitenprofil 
     - Zeigt in der linken Seitenleiste eine Live-Gliederung **`Reihenfolge`** mit nummerierten Sprungmarken (`1 · Impedanzen`, `2 · LFP-Timeline`, ...), mit denen Sie direkt zu jedem gestapelten Abschnitt springen können.
     - Beim Ausschalten von **`Module stapeln`** werden alle geöffneten Modalitätsbereiche sowie ausgeklappte Untermodule geschlossen, sodass die Arbeitsfläche sauber in den 1-Klick-Fokusmodus zurückkehrt.
     - Funktioniert nahtlos auch dann, wenn der Schalter vor Auswahl der ersten Modalität aktiviert wird – die erste gewählte Ansicht wird sofort als `1 ·` angelegt und gerendert.
-    - Beim Export über **`Schreibgeschützten Klinikbericht exportieren (.html)`** werden sämtliche gestapelten Module gemeinsam in ihrer gewählten Reihenfolge übernommen.
+    - Beim Export über **`Schreibgeschützten Zusammenfassungsbericht exportieren (.html)`** werden sämtliche gestapelten Module gemeinsam in ihrer gewählten Reihenfolge übernommen.
 
 ---
 

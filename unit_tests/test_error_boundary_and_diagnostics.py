@@ -471,6 +471,131 @@ class TestErrorBoundaryAndDiagnostics(unittest.TestCase):
             f"Expected Issue #88 confirmation in {success_texts}",
         )
 
+    def test_transient_button_crash_sends_bug_report_and_scope_toggle_clean(
+        self,
+    ) -> None:
+        """Verify 1-click bug report fires on transient button errors & scope."""
+        from pathlib import Path
+
+        from streamlit.testing.v1 import AppTest
+
+        def _transient_panel_app() -> None:
+            import streamlit as st
+            from controller import DataController
+            from model import DataModel
+            from view import DataView
+
+            ctrl = DataController(DataModel(), DataView(), isolate_errors=True)
+            with ctrl._isolated_panel_boundary("BrainSense Streaming"):
+                if st.button("Trigger Transient Error", key="trig_btn"):
+                    raise RuntimeError("Transient button failure")
+                st.markdown("Panel Healthy")
+
+        at_t = AppTest.from_function(_transient_panel_app, default_timeout=20)
+        at_t.run()
+        self.assertEqual(len(at_t.exception), 0)
+        at_t.button(key="trig_btn").click().run()
+        self.assertEqual(len(at_t.exception), 0)
+
+        with patch(
+            "core.diagnostics.http.client.HTTPSConnection"
+        ) as mock_https:
+            conn = MagicMock()
+            conn.getresponse.return_value = _FakeHTTPResponse(
+                200,
+                json.dumps({"ok": True, "issue_number": 99}).encode("utf-8"),
+            )
+            mock_https.return_value = conn
+            with patch.dict(
+                os.environ,
+                {
+                    "COMMONSENSE_BUG_WEBHOOK_URL": (
+                        "https://script.google.com/macros/s/TEST/exec"
+                    )
+                },
+            ):
+                send_btns = [
+                    b for b in at_t.button if "Send Bug Report" in str(b.label)
+                ]
+                self.assertEqual(len(send_btns), 1)
+                send_btns[0].click().run()
+            self.assertEqual(mock_https.call_count, 1)
+
+        self.assertEqual(len(at_t.exception), 0)
+        self.assertTrue(
+            any("Panel Healthy" in str(m.value) for m in at_t.markdown)
+        )
+        self.assertTrue(
+            any("#99" in str(s.value) for s in at_t.success),
+            f"Expected #99 on recovered panel: {[s.value for s in at_t.success]}",
+        )
+
+        # Also verify persistent webhook failure (ok=False) does not double-send
+        def _persistent_fail_app() -> None:
+            import streamlit as st
+            from core.diagnostics import (
+                FlightRecorder,
+                build_zero_phi_crash_report,
+            )
+            from view import DataView
+
+            rec = FlightRecorder(st.session_state)
+            rec.begin_rerun()
+            try:
+                raise ValueError("Persistent error")
+            except ValueError as exc:
+                rep = build_zero_phi_crash_report(
+                    exc, panel="Spectrogram", scope="panel", recorder=rec
+                )
+                DataView().display_clinical_error_boundary_card(
+                    rep, key_suffix="pers_fail"
+                )
+
+        at_f = AppTest.from_function(_persistent_fail_app, default_timeout=20)
+        at_f.run()
+        with patch(
+            "core.diagnostics.http.client.HTTPSConnection"
+        ) as mock_https_f:
+            conn_f = MagicMock()
+            conn_f.getresponse.return_value = _FakeHTTPResponse(503, b"down")
+            mock_https_f.return_value = conn_f
+            with patch.dict(
+                os.environ,
+                {
+                    "COMMONSENSE_BUG_WEBHOOK_URL": (
+                        "https://script.google.com/macros/s/TEST/exec"
+                    )
+                },
+            ):
+                at_f.button[0].click().run()
+            self.assertEqual(mock_https_f.call_count, 1)
+        self.assertTrue(any("503" in str(w.value) for w in at_f.warning))
+
+        # Verify stale/invalid demo_dataset_scope resets cleanly on mount
+        from core.config import (
+            DEFAULT_DEMO_SCOPE_LABEL,
+            DEMO_DATASET_SCOPES,
+        )
+
+        v1_scope = [k for k in DEMO_DATASET_SCOPES if k.startswith("Visit 1")][
+            0
+        ]
+        at_m = AppTest.from_file(
+            str(Path(__file__).resolve().parent.parent / "main.py"),
+            default_timeout=180,
+        )
+        at_m.run()
+        at_m.session_state["demo_dataset_scope"] = "Invalid Stale Scope"
+        at_m.button(key="load_demo_dataset_btn").click().run()
+        self.assertEqual(len(at_m.exception), 0)
+        self.assertEqual(
+            at_m.session_state["demo_dataset_scope"],
+            DEFAULT_DEMO_SCOPE_LABEL,
+        )
+        at_m.selectbox(key="demo_dataset_scope").set_value(v1_scope).run()
+        self.assertEqual(len(at_m.exception), 0)
+        self.assertEqual(at_m.session_state["demo_dataset_scope"], v1_scope)
+
 
 if __name__ == "__main__":
     unittest.main()

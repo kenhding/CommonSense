@@ -25,6 +25,7 @@ flowchart TD
 | **Layer 2 — Domain Model & Core** | `model.py`, `core/config.py`, `core/session_store.py`, `core/report_exporter.py` | Owns multi-JSON chronological merging, lead geometry catalogs, zero-copy `float64` buffer compaction, `.json` snapshot serialization, and standalone `.html` / parameter export. |
 | **Layer 3 — Clinical Views** | `view.py`, `views/*.py`, `assets/*` | Renders interactive Plotly charts, AgGrid tables, and externalized CSS/JS/SVG templates (`core/asset_loader.py`). |
 | **Layer 4 — Controller & Entry** | `controller.py`, `main.py`, `entrypoint.py` | Coordinates modality focus/stack navigation, dataset fingerprint invalidation, and panel-level Zero-PHI error boundaries. |
+| **Headless Python Toolbox & Agent SDK** | `commonsense_dbs/__init__.py`, `engine.py`, `tools_api.py` | **Zero UI imports (`streamlit`, `plotly`, `st_aggrid` absent).** Wraps all 10 Percept modalities and DSP engines via `PerceptSession` (`32` public members: `27` instance methods, `3` loaders, `2` properties) and `ENGINE_TOOL_SCHEMAS` (`22` JSON-Schema tools). See [Python Toolbox & Agent SDK](python-toolbox-and-api.md). |
 
 ### Single-File Deployment Compiler (`tools/build_deployment.py`)
 For Streamlit Community Cloud hosting (`deployment/dbs-json/main.py`), `tools/build_deployment.py` topologically stitches the modular source tree via AST verification and syncs static `assets/` and `demo_data/`:

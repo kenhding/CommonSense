@@ -1514,10 +1514,8 @@ class TestDeviceLeadBranchSaturation(unittest.TestCase):
                     ]
                 },
             )
-        self.assertIn(
-            "[Mixed cDBS / aDBS Projection]", note_res["emr_plain_text"]
-        )
-        self.assertIn("[Projected / Simulated]", note_res["emr_plain_text"])
+        self.assertIn("[Mixed cDBS / aDBS Overlay]", note_res["emr_plain_text"])
+        self.assertIn("[Static Reference Overlay]", note_res["emr_plain_text"])
         self.assertIn("Bedside Therapeutic Window", note_res["emr_plain_text"])
 
         # 2) `prepare_monopolar_review_ranking` raising RuntimeError

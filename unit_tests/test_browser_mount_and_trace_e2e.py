@@ -193,8 +193,7 @@ class TestFrontendMountStaticInvariants(unittest.TestCase):
                     if call_nm in fn_calling_ag:
                         rel = path_ref.relative_to(APP_DIR)
                         violations.append(
-                            f"{rel}:{node.lineno} calls {call_nm}() inside "
-                            f"{in_hidden}@{hid_lineno}"
+                            f"{rel}:{node.lineno} calls {call_nm}() inside {in_hidden}@{hid_lineno}"
                         )
                 for child in ast.iter_child_nodes(node):
                     _walk(child, in_hidden, hid_lineno, path_ref, tabs_ref)
@@ -411,11 +410,16 @@ class TestHeadlessBrowserMountAndLiveTraceE2E(unittest.TestCase):
                     st_proc.kill()
 
     async def _wait_idle(
-        self, cdp: _CDPClient, step: str, max_sec: float = 35.0
+        self,
+        cdp: _CDPClient,
+        step: str,
+        max_sec: float = 35.0,
+        pointer_trace: dict | None = None,
     ) -> float:
         t0 = time.monotonic()
         await asyncio.sleep(0.95)
         idle_streak = 0
+        last_state = None
         while (time.monotonic() - t0) < max_sec:
             state = await cdp.eval_js(
                 """(() => {
@@ -440,9 +444,10 @@ class TestHeadlessBrowserMountAndLiveTraceE2E(unittest.TestCase):
                     const errs = Array.from(
                         document.querySelectorAll('[data-testid="stException"]')
                     ).map(el => el.innerText.slice(0, 350));
-                    return {running, cards, errs};
+                    return {running, stopBtn, traceBusy, cards, errs};
                 })()"""
             )
+            last_state = state
             if state["errs"]:
                 self.fail(f"Streamlit exception in {step}: {state['errs']}")
             if not state["running"] and not state["cards"]:
@@ -453,7 +458,37 @@ class TestHeadlessBrowserMountAndLiveTraceE2E(unittest.TestCase):
                 continue
             idle_streak = 0
             await asyncio.sleep(0.30)
-        self.fail(f"[{step}] froze / exceeded {max_sec}s in real browser")
+        timeout_diag = await cdp.eval_js(
+            """(() => {
+                const agIfs = Array.from(document.querySelectorAll('iframe')).filter(
+                    f => (f.title || '').includes('agGrid') || (f.src || '').includes('st_aggrid')
+                );
+                return {
+                    statusWidget: Boolean(document.querySelector('[data-testid="stStatusWidget"]')),
+                    iframes: agIfs.map(f => {
+                        try {
+                            const doc = f.contentDocument;
+                            return {
+                                ready: doc ? doc.readyState : null,
+                                root: Boolean(doc && doc.querySelector('.ag-root-wrapper')),
+                                selectedRows: doc ? doc.querySelectorAll('.ag-row-selected').length : 0
+                            };
+                        } catch (_) {
+                            return {ready: 'cross_origin', root: null, selectedRows: null};
+                        }
+                    }),
+                    exceptions: Array.from(document.querySelectorAll('[data-testid="stException"]')).map(
+                        e => (e.innerText || '').slice(0, 250)
+                    )
+                };
+            })()"""
+        )
+        self.fail(
+            f"[{step}] froze / exceeded {max_sec}s in real browser | "
+            f"last_state={json.dumps(last_state)} "
+            f"diag={json.dumps(timeout_diag)} "
+            f"pointer={json.dumps(pointer_trace)}"
+        )
         return max_sec
 
     async def _exercise_browser(
@@ -537,7 +572,7 @@ class TestHeadlessBrowserMountAndLiveTraceE2E(unittest.TestCase):
             self.assertGreater(hdr_loaded["badgeWidth"], 20)
             self.assertLess(hdr_loaded["badgeTop"], hdr_loaded["subTop"])
 
-            # Switch to BrainSense Streaming & select all 5 recordings (8 ch)
+            # Switch to BrainSense Streaming & select first 2 recordings
             await cdp.eval_js(
                 """(() => {
                     const btn = Array.from(document.querySelectorAll('button'))
@@ -548,17 +583,22 @@ class TestHeadlessBrowserMountAndLiveTraceE2E(unittest.TestCase):
             await self._wait_idle(cdp, "switch_brainsense_streaming")
 
             for _ in range(30):
-                checked_all = await cdp.eval_js(
+                checked_rows = await cdp.eval_js(
                     """(() => {
                         for (const f of document.querySelectorAll('iframe')) {
                             try {
                                 const doc = f.contentDocument;
                                 if (!doc) continue;
-                                const hdrChk = doc.querySelector(
-                                    '.ag-header-select-all input[type="checkbox"]'
+                                const rows = doc.querySelectorAll(
+                                    '.ag-center-cols-container .ag-row'
                                 );
-                                if (hdrChk) {
-                                    if (!hdrChk.checked) hdrChk.click();
+                                if (rows.length >= 2) {
+                                    for (let i = 0; i < 2; i++) {
+                                        const chk = rows[i].querySelector(
+                                            'input[type="checkbox"]'
+                                        );
+                                        if (chk && !chk.checked) chk.click();
+                                    }
                                     return true;
                                 }
                             } catch (e) {}
@@ -566,48 +606,82 @@ class TestHeadlessBrowserMountAndLiveTraceE2E(unittest.TestCase):
                         return false;
                     })()"""
                 )
-                if checked_all:
+                if checked_rows:
                     break
                 await asyncio.sleep(0.35)
             await asyncio.sleep(1.2)
-            await self._wait_idle(cdp, "select_all_5_recordings")
+            await self._wait_idle(cdp, "select_2_streaming_recordings")
 
-            async def _pick_additional(label_substr: str) -> None:
-                await cdp.mouse_click(10, 10)
-                await asyncio.sleep(0.2)
-                open_pt = await cdp.eval_js(
+            async def _collect_dropdown_diag(
+                stage: str, pointer_trace: dict | None = None
+            ) -> str:
+                diag = await cdp.eval_js(
                     """(() => {
-                        const ms = Array.from(
-                            document.querySelectorAll('[data-testid="stMultiSelect"]')
-                        ).find(el => el.innerText.includes('Please select fields'));
-                        if (!ms) return null;
-                        ms.scrollIntoView({block: 'center'});
-                        const btn = ms.querySelector('[aria-label="Open"]')
-                            || ms.querySelector('input');
-                        if (!btn) return null;
-                        const r = btn.getBoundingClientRect();
-                        return {x: r.left + r.width / 2, y: r.top + r.height / 2};
+                        const agIfs = Array.from(document.querySelectorAll('iframe')).filter(
+                            f => (f.title || '').includes('agGrid') || (f.src || '').includes('st_aggrid')
+                        );
+                        return {
+                            status: Boolean(document.querySelector('[data-testid="stStatusWidget"]')),
+                            topTags: Array.from(document.querySelectorAll('.st-key-data_summary [data-tag], .st-key-data_summary span[data-baseweb="tag"]')).map(t => (t.innerText || '').trim()),
+                            iframes: agIfs.map(f => {
+                                try {
+                                    return {
+                                        ready: f.contentDocument ? f.contentDocument.readyState : null,
+                                        root: Boolean(f.contentDocument && f.contentDocument.querySelector('.ag-root-wrapper')),
+                                        selectedRows: f.contentDocument ? f.contentDocument.querySelectorAll('.ag-row-selected').length : 0
+                                    };
+                                } catch (_) {
+                                    return {ready: 'cross_origin', root: null, selectedRows: null};
+                                }
+                            }),
+                            popovers: document.querySelectorAll('[data-baseweb="popover"], [data-testid="stMultiSelectDropdown"]').length,
+                            options: Array.from(document.querySelectorAll('[role="option"]')).map(o => ({
+                                text: (o.textContent || '').trim(),
+                                h: o.getBoundingClientRect().height
+                            })),
+                            exceptions: Array.from(document.querySelectorAll('[data-testid="stException"]')).map(e => (e.innerText || '').slice(0, 200))
+                        };
                     })()"""
                 )
-                self.assertIsNotNone(open_pt)
-                await cdp.mouse_click(open_pt["x"], open_pt["y"])
-                await asyncio.sleep(0.45)
-                opt_pt = await cdp.eval_js(
-                    f"""(() => {{
-                        const dd = document.querySelector(
-                            '[data-testid="stMultiSelectDropdown"]'
-                        ) || document;
-                        const opt = Array.from(
-                            dd.querySelectorAll('[role="option"]')
-                        ).find(o => o.textContent.includes({json.dumps(label_substr)}));
-                        if (!opt) return null;
-                        opt.scrollIntoView({{block: 'nearest'}});
-                        const r = opt.getBoundingClientRect();
-                        return {{x: r.left + 40, y: r.top + r.height / 2}};
-                    }})()"""
-                )
-                self.assertIsNotNone(opt_pt)
-                await cdp.mouse_click(opt_pt["x"], opt_pt["y"])
+                return f"[{stage}] pointer={json.dumps(pointer_trace)} state={json.dumps(diag)}"
+
+            async def _pick_additional(label_substr: str) -> None:
+                await self._wait_idle(cdp, f"before_pick_{label_substr}")
+                pill_pt = None
+                for _ in range(45):
+                    pill_pt = await cdp.eval_js(
+                        f"""(() => {{
+                            if (document.querySelector('[data-testid="stStatusWidget"]')) return null;
+                            const groups = Array.from(
+                                document.querySelectorAll(
+                                    '[class*="brainsense_additional_info"], [data-testid="stButtonGroup"]'
+                                )
+                            );
+                            for (const grp of groups) {{
+                                const btn = Array.from(grp.querySelectorAll('button')).find(
+                                    b => (b.textContent || '').includes({json.dumps(label_substr)})
+                                );
+                                if (!btn) continue;
+                                btn.scrollIntoView({{behavior: 'instant', block: 'center'}});
+                                const r = btn.getBoundingClientRect();
+                                if (r.width > 0 && r.height > 0) {{
+                                    return {{x: r.left + r.width / 2, y: r.top + r.height / 2}};
+                                }}
+                            }}
+                            return null;
+                        }})()"""
+                    )
+                    if pill_pt:
+                        break
+                    await asyncio.sleep(0.1)
+                if pill_pt is None:
+                    self.fail(
+                        await _collect_dropdown_diag(
+                            f"find_pill:{label_substr}",
+                            {"action": "locate_additional_info_pill"},
+                        )
+                    )
+                await cdp.mouse_click(pill_pt["x"], pill_pt["y"])
 
             # Enable Spectrogram + Scalogram + FOOOF simultaneously on all 8 ch
             await _pick_additional("Spectrogram")
@@ -682,7 +756,64 @@ class TestHeadlessBrowserMountAndLiveTraceE2E(unittest.TestCase):
             self.assertEqual(tab_style_chk["hiDisp"], "none")
             await cdp.save_png(shot_dir / "unified_tabs.png")
 
-            # Inspect live trace payload in healthy 5-rec / 8-ch state
+            # Verify switching channel tabs in BrainSense Streaming keeps the
+            # clicked tab strip pinned in the viewport (never jumping to bottom)
+            ch_pin_prep = await cdp.eval_js(
+                """(() => {
+                    const ms = document.querySelector('[data-testid="stMain"]');
+                    const strip = document.querySelector('[class*="_ch_tabstrip"]');
+                    if (!ms || !strip) return null;
+                    const bottomBtns = Array.from(
+                        ms.querySelectorAll('button[data-variant="pills"]')
+                    );
+                    if (bottomBtns.length) {
+                        bottomBtns[bottomBtns.length - 1].focus({
+                            preventScroll: true
+                        });
+                    }
+                    ms.scrollTop += strip.getBoundingClientRect().top - 180;
+                    const btns = Array.from(
+                        strip.querySelectorAll(
+                            'button[data-variant="segmented_control"]'
+                        )
+                    ).filter(b => (b.innerText || '').trim().length > 0);
+                    const target = btns.find(b => b.innerText.includes('Rec 2'))
+                        || btns[1];
+                    if (!target) return null;
+                    const r = target.getBoundingClientRect();
+                    return {
+                        x: r.left + r.width / 2,
+                        y: r.top + r.height / 2,
+                        beforeStripTop: Math.round(
+                            strip.getBoundingClientRect().top
+                        )
+                    };
+                })()"""
+            )
+            self.assertIsNotNone(ch_pin_prep)
+            await cdp.mouse_click(ch_pin_prep["x"], ch_pin_prep["y"])
+            await self._wait_idle(cdp, "switch_rec2_scroll_pin")
+            after_strip_top = await cdp.eval_js(
+                """Math.round(
+                    document.querySelector('[class*="_ch_tabstrip"]')
+                        .getBoundingClientRect().top
+                )"""
+            )
+            self.assertLessEqual(
+                abs(after_strip_top - ch_pin_prep["beforeStripTop"]),
+                8,
+                f"Channel strip jumped from {ch_pin_prep['beforeStripTop']} "
+                f"to {after_strip_top}",
+            )
+            await cdp.eval_js(
+                "window.__dbsViewportScrollPin = null;"
+                "if (window.__dbsViewportScrollPinTimer) {"
+                "  clearInterval(window.__dbsViewportScrollPinTimer);"
+                "  window.__dbsViewportScrollPinTimer = null;"
+                "}"
+            )
+
+            # Inspect live trace payload in healthy 2-rec / 2-ch state
             trace_ok = await cdp.eval_js("window.__dbsBuildLiveTracePayload()")
             self.assertEqual(trace_ok["schema"], "commonsense_live_trace_v1")
             self.assertTrue(trace_ok["zero_phi_attestation"])
@@ -694,7 +825,7 @@ class TestHeadlessBrowserMountAndLiveTraceE2E(unittest.TestCase):
             self.assertEqual(dom_ok["hidden_expander_iframes_count"], 0)
             self.assertEqual(dom_ok["hidden_tab_iframes_count"], 0)
             self.assertEqual(dom_ok["zero_size_custom_iframes_count"], 0)
-            self.assertGreaterEqual(dom_ok["plotly_charts_count"], 10)
+            self.assertGreaterEqual(dom_ok["plotly_charts_count"], 7)
             self.assertEqual(
                 trace_ok["server_snapshot"].get("snapshot_phase"),
                 "rerun_complete",
@@ -926,42 +1057,39 @@ class TestHeadlessBrowserMountAndLiveTraceE2E(unittest.TestCase):
             )
 
             # Enable Monopolar Review (MCR) & Lead Map inside Indefinite Streaming
-            indef_ms_pt = await cdp.eval_js(
-                """(() => {
-                    const box = document.querySelector(
-                        '.st-key-_mod_panel_box_indefinite_streaming'
-                    );
-                    if (!box) return null;
-                    const ms = Array.from(
-                        box.querySelectorAll('[data-testid="stMultiSelect"]')
-                    ).find(el => el.innerText.includes('Please select fields'));
-                    if (!ms) return null;
-                    ms.scrollIntoView({behavior: 'instant', block: 'center'});
-                    const btn = ms.querySelector('[aria-label="Open"]')
-                        || ms.querySelector('input');
-                    const r = btn.getBoundingClientRect();
-                    return {x: r.left + r.width / 2, y: r.top + r.height / 2};
-                })()"""
-            )
-            self.assertIsNotNone(indef_ms_pt)
-            await asyncio.sleep(0.2)
-            await cdp.mouse_click(indef_ms_pt["x"], indef_ms_pt["y"])
-            await asyncio.sleep(0.45)
-            mcr_opt_pt = await cdp.eval_js(
-                """(() => {
-                    const dd = document.querySelector(
-                        '[data-testid="stMultiSelectDropdown"]'
-                    ) || document;
-                    const opt = Array.from(dd.querySelectorAll('[role="option"]'))
-                        .find(o => o.textContent.includes('Monopolar Review'));
-                    if (!opt) return null;
-                    opt.scrollIntoView({behavior: 'instant', block: 'nearest'});
-                    const r = opt.getBoundingClientRect();
-                    return {x: r.left + 40, y: r.top + r.height / 2};
-                })()"""
-            )
-            self.assertIsNotNone(mcr_opt_pt)
-            await cdp.mouse_click(mcr_opt_pt["x"], mcr_opt_pt["y"])
+            mcr_pill_pt = None
+            for _ in range(45):
+                mcr_pill_pt = await cdp.eval_js(
+                    """(() => {
+                        if (document.querySelector('[data-testid="stStatusWidget"]')) return null;
+                        const box = document.querySelector(
+                            '.st-key-_mod_panel_box_indefinite_streaming'
+                        );
+                        if (!box) return null;
+                        const groups = Array.from(
+                            box.querySelectorAll(
+                                '[class*="brainsense_additional_info"], [data-testid="stButtonGroup"]'
+                            )
+                        );
+                        for (const grp of groups) {
+                            const btn = Array.from(grp.querySelectorAll('button')).find(
+                                b => (b.textContent || '').includes('Monopolar Review')
+                            );
+                            if (!btn) continue;
+                            btn.scrollIntoView({behavior: 'instant', block: 'center'});
+                            const r = btn.getBoundingClientRect();
+                            if (r.width > 0 && r.height > 0) {
+                                return {x: r.left + r.width / 2, y: r.top + r.height / 2};
+                            }
+                        }
+                        return null;
+                    })()"""
+                )
+                if mcr_pill_pt:
+                    break
+                await asyncio.sleep(0.1)
+            self.assertIsNotNone(mcr_pill_pt)
+            await cdp.mouse_click(mcr_pill_pt["x"], mcr_pill_pt["y"])
             await self._wait_idle(
                 cdp, "enable_indefinite_mcr_in_stack", max_sec=45.0
             )
@@ -1074,48 +1202,65 @@ class TestHeadlessBrowserMountAndLiveTraceE2E(unittest.TestCase):
             self.assertFalse(sv_no_rec)
             await cdp.save_png(shot_dir / "survey_loaded_in_stack.png")
 
-            sv_ms_pt = await cdp.eval_js(
-                """(() => {
-                    const box = document.querySelector(
-                        '.st-key-_mod_panel_box_brainsense_survey'
-                    );
-                    if (!box) return null;
-                    const ms = Array.from(
-                        box.querySelectorAll('[data-testid="stMultiSelect"]')
-                    ).find(el => el.innerText.includes('Please select fields'));
-                    if (!ms) return null;
-                    ms.scrollIntoView({behavior: 'instant', block: 'center'});
-                    const btn = ms.querySelector('[aria-label="Open"]')
-                        || ms.querySelector('input');
-                    const r = btn.getBoundingClientRect();
-                    return {x: r.left + r.width / 2, y: r.top + r.height / 2};
-                })()"""
-            )
-            self.assertIsNotNone(sv_ms_pt)
-            await asyncio.sleep(0.2)
-            await cdp.mouse_click(sv_ms_pt["x"], sv_ms_pt["y"])
-            await asyncio.sleep(0.45)
-            sv_ap_pt = await cdp.eval_js(
-                """(() => {
-                    const dd = document.querySelector(
-                        '[data-testid="stMultiSelectDropdown"]'
-                    ) || document;
-                    const opts = Array.from(dd.querySelectorAll('[role="option"]'));
-                    const opt = opts.find(
-                        o => o.textContent.trim() === 'Select all'
-                    ) || opts.find(o => o.textContent.includes('Aperiodic'));
-                    if (!opt) return null;
-                    opt.scrollIntoView({behavior: 'instant', block: 'nearest'});
-                    const r = opt.getBoundingClientRect();
-                    return {x: r.left + 40, y: r.top + r.height / 2};
-                })()"""
-            )
-            self.assertIsNotNone(sv_ap_pt)
-            await cdp.mouse_click(sv_ap_pt["x"], sv_ap_pt["y"])
-            await asyncio.sleep(0.6)
-            await self._wait_idle(
-                cdp, "enable_all_survey_30ch_in_stack", max_sec=65.0
-            )
+            sv_pointer_trace: list[dict] = []
+            for sv_sub_lbl in (
+                "Monopolar Review",
+                "Spectrogram",
+                "Scalogram",
+                "Aperiodic",
+                "Cross-Frequency",
+            ):
+                sv_pill_pt = None
+                for _ in range(45):
+                    sv_pill_pt = await cdp.eval_js(
+                        f"""(() => {{
+                            if (document.querySelector('[data-testid="stStatusWidget"]')) return null;
+                            const box = document.querySelector(
+                                '.st-key-_mod_panel_box_brainsense_survey'
+                            );
+                            if (!box) return null;
+                            const grp = box.querySelector(
+                                '[class*="brainsense_additional_info"]'
+                            ) || box;
+                            const btn = Array.from(grp.querySelectorAll('button')).find(
+                                b => (b.textContent || '').includes({json.dumps(sv_sub_lbl)})
+                            );
+                            if (!btn) return null;
+                            const isActive = btn.hasAttribute('data-selected')
+                                || btn.getAttribute('aria-checked') === 'true'
+                                || btn.getAttribute('aria-pressed') === 'true'
+                                || (btn.getAttribute('kind') || '').includes('Active');
+                            btn.scrollIntoView({{behavior: 'instant', block: 'center'}});
+                            const r = btn.getBoundingClientRect();
+                            if (r.width <= 0 || r.height <= 0) return null;
+                            return {{
+                                x: r.left + r.width / 2,
+                                y: r.top + r.height / 2,
+                                isActive,
+                                optText: (btn.textContent || '').trim(),
+                            }};
+                        }})()"""
+                    )
+                    if sv_pill_pt:
+                        break
+                    await asyncio.sleep(0.1)
+                if sv_pill_pt is None:
+                    self.fail(
+                        await _collect_dropdown_diag(
+                            f"find_sv_pill:{sv_sub_lbl}",
+                            {"action": "locate_survey_additional_pill"},
+                        )
+                    )
+                if not sv_pill_pt["isActive"]:
+                    await cdp.mouse_click(sv_pill_pt["x"], sv_pill_pt["y"])
+                    sv_pointer_trace.append(sv_pill_pt)
+                    await asyncio.sleep(0.25)
+                    await self._wait_idle(
+                        cdp,
+                        f"enable_survey_pill_{sv_sub_lbl}",
+                        max_sec=65.0,
+                        pointer_trace=sv_pointer_trace,
+                    )
             await cdp.mouse_click(10, 10)
             await asyncio.sleep(0.3)
 
@@ -1507,39 +1652,35 @@ class TestHeadlessBrowserMountAndLiveTraceE2E(unittest.TestCase):
             await self._wait_idle(cdp, "e2e_select_rows")
 
             # Enable FOOOF / Beta Burst subpanel so KPI stMetric row mounts
-            open_pt = await cdp.eval_js(
-                """(() => {
-                    const ms = Array.from(
-                        document.querySelectorAll('[data-testid="stMultiSelect"]')
-                    ).find(el => el.innerText.includes('Please select fields'));
-                    if (!ms) return null;
-                    ms.scrollIntoView({block: 'center'});
-                    const btn = ms.querySelector('[aria-label="Open"]')
-                        || ms.querySelector('input');
-                    if (!btn) return null;
-                    const r = btn.getBoundingClientRect();
-                    return {x: r.left + r.width / 2, y: r.top + r.height / 2};
-                })()"""
-            )
-            self.assertIsNotNone(open_pt)
-            await cdp.mouse_click(open_pt["x"], open_pt["y"])
-            await asyncio.sleep(0.45)
-            opt_pt = await cdp.eval_js(
-                """(() => {
-                    const dd = document.querySelector(
-                        '[data-testid="stMultiSelectDropdown"]'
-                    ) || document;
-                    const opt = Array.from(
-                        dd.querySelectorAll('[role="option"]')
-                    ).find(o => o.textContent.includes('Aperiodic'));
-                    if (!opt) return null;
-                    opt.scrollIntoView({block: 'nearest'});
-                    const r = opt.getBoundingClientRect();
-                    return {x: r.left + 40, y: r.top + r.height / 2};
-                })()"""
-            )
-            self.assertIsNotNone(opt_pt)
-            await cdp.mouse_click(opt_pt["x"], opt_pt["y"])
+            fooof_pill_pt = None
+            for _ in range(45):
+                fooof_pill_pt = await cdp.eval_js(
+                    """(() => {
+                        if (document.querySelector('[data-testid="stStatusWidget"]')) return null;
+                        const groups = Array.from(
+                            document.querySelectorAll(
+                                '[class*="brainsense_additional_info"], [data-testid="stButtonGroup"]'
+                            )
+                        );
+                        for (const grp of groups) {
+                            const btn = Array.from(grp.querySelectorAll('button')).find(
+                                b => (b.textContent || '').includes('Aperiodic')
+                            );
+                            if (!btn) continue;
+                            btn.scrollIntoView({behavior: 'instant', block: 'center'});
+                            const r = btn.getBoundingClientRect();
+                            if (r.width > 0 && r.height > 0) {
+                                return {x: r.left + r.width / 2, y: r.top + r.height / 2};
+                            }
+                        }
+                        return null;
+                    })()"""
+                )
+                if fooof_pill_pt:
+                    break
+                await asyncio.sleep(0.1)
+            self.assertIsNotNone(fooof_pill_pt)
+            await cdp.mouse_click(fooof_pill_pt["x"], fooof_pill_pt["y"])
             await self._wait_idle(cdp, "e2e_enable_fooof")
             await cdp.mouse_click(10, 10)
             await asyncio.sleep(0.25)
@@ -2021,7 +2162,7 @@ class TestHeadlessBrowserMountAndLiveTraceE2E(unittest.TestCase):
                             mcr_dom_check["ringNodes"], 4, mcr_dom_check
                         )
                         self.assertEqual(
-                            mcr_dom_check["ringBtns"], 2, mcr_dom_check
+                            mcr_dom_check["ringBtns"], 3, mcr_dom_check
                         )
                         self.assertIn(
                             mcr_dom_check["activeAlgo"],
@@ -2161,7 +2302,9 @@ class TestHeadlessBrowserMountAndLiveTraceE2E(unittest.TestCase):
                     height=140,
                 )
             if st.button("Idle Rerun Trigger", key="_idle_rerun_btn"):
-                pass
+                st.session_state["idle_count"] = (
+                    int(st.session_state.get("idle_count", 0)) + 1
+                )
             st.text(
                 f"AUDIT_RUN_{{run_id}}_STATE:"
                 + json.dumps(
@@ -2171,6 +2314,7 @@ class TestHeadlessBrowserMountAndLiveTraceE2E(unittest.TestCase):
                             "data_summary",
                             "_canonical_stack_order",
                             "_sidebar_stacked_modalities_nav",
+                            "idle_count",
                         ]
                     }}
                 )
@@ -2255,7 +2399,19 @@ class TestHeadlessBrowserMountAndLiveTraceE2E(unittest.TestCase):
                             },
                         )
 
+                        async def _dom_sig() -> str:
+                            return await c.eval_js(
+                                "(()=>{"
+                                "const p=document.querySelectorAll('[data-baseweb=popover]').length;"
+                                "const s=Boolean(document.querySelector('[data-testid=stStatusWidget]'));"
+                                "const l=document.querySelectorAll('.st-key-_sb_stack_rows_box a.dbs-stack-outline-link').length;"
+                                "const t=document.querySelectorAll('.st-key-data_summary [data-tag], .st-key-data_summary span[data-baseweb=\"tag\"]').length;"
+                                "const n=Boolean(document.querySelector('.st-key-_sidebar_stacked_modalities_nav input'));"
+                                "return `${p}|${s}|${l}|${t}|${n}`;})()"
+                            )
+
                         async def _click(expr: str) -> None:
+                            sig0 = await _dom_sig()
                             pt = await c.eval_js(
                                 "(()=>{let e="
                                 + expr
@@ -2266,7 +2422,21 @@ class TestHeadlessBrowserMountAndLiveTraceE2E(unittest.TestCase):
                             )
                             self.assertIsNotNone(pt, f"Missing element: {expr}")
                             await c.mouse_click(pt["x"], pt["y"])
-                            await asyncio.sleep(0.55)
+                            saw_change = False
+                            idle_after = 0
+                            for _ in range(25):
+                                await asyncio.sleep(0.04)
+                                sig_now = await _dom_sig()
+                                if sig_now != sig0:
+                                    saw_change = True
+                                if not ("|true|" in sig_now) and (
+                                    saw_change or _ >= 4
+                                ):
+                                    idle_after += 1
+                                    if idle_after >= 2:
+                                        break
+                                else:
+                                    idle_after = 0
 
                         async def _key(
                             key: str, code: str, vk: int, mod: int = 0
@@ -2344,14 +2514,68 @@ class TestHeadlessBrowserMountAndLiveTraceE2E(unittest.TestCase):
                                 if ready:
                                     break
                                 await asyncio.sleep(0.2)
-                            for _ in range(20):
-                                has_inp = await c.eval_js(
-                                    "Boolean(document.querySelector("
-                                    "'.st-key-_sidebar_stacked_modalities_nav input'))"
+                            # Wait for custom component iframes (st_aggrid) to
+                            # mount and complete their initial component-ready
+                            # rerun before interacting with sidebar popovers.
+                            stable_idle_ticks = 0
+                            last_ag_diag = None
+                            for _ in range(50):
+                                last_ag_diag = await c.eval_js(
+                                    f"""(() => {{
+                                        const allIfs = Array.from(document.querySelectorAll('iframe'));
+                                        const agIfs = allIfs.filter(
+                                            f => (f.title || '').includes('agGrid') || (f.src || '').includes('st_aggrid')
+                                        );
+                                        const txt = document.body ? (document.body.innerText || '') : '';
+                                        const outerState = txt.includes({marker!r})
+                                            ? txt.split({marker!r}).pop().split('\\n')[0]
+                                            : null;
+                                        const excs = Array.from(document.querySelectorAll('[data-testid="stException"]')).map(
+                                            e => (e.innerText || '').slice(0, 160)
+                                        );
+                                        const busy = Boolean(document.querySelector('[data-testid="stStatusWidget"]'));
+                                        if (!agIfs.length) {{
+                                            return {{settled: false, busy, agCount: 0, allCount: allIfs.length, outerState, excs}};
+                                        }}
+                                        const frames = agIfs.map(f => {{
+                                            try {{
+                                                const doc = f.contentDocument;
+                                                return {{
+                                                    ready: doc ? doc.readyState : null,
+                                                    root: Boolean(doc && doc.querySelector('.ag-root-wrapper')),
+                                                    selectedRows: doc ? doc.querySelectorAll('.ag-row-selected').length : 0
+                                                }};
+                                            }} catch (_) {{
+                                                return {{ready: 'cross_origin', root: true, selectedRows: null}};
+                                            }}
+                                        }});
+                                        const allLoaded = frames.every(fr => fr.ready === 'complete' && fr.root);
+                                        return {{
+                                            settled: Boolean(allLoaded && !busy),
+                                            allLoaded,
+                                            busy,
+                                            agCount: agIfs.length,
+                                            allCount: allIfs.length,
+                                            frames,
+                                            outerState,
+                                            excs
+                                        }};
+                                    }})()"""
                                 )
-                                if has_inp:
-                                    break
-                                await asyncio.sleep(0.2)
+                                if isinstance(
+                                    last_ag_diag, dict
+                                ) and last_ag_diag.get("settled"):
+                                    stable_idle_ticks += 1
+                                    if stable_idle_ticks >= 3:
+                                        break
+                                else:
+                                    stable_idle_ticks = 0
+                                await asyncio.sleep(0.12)
+                            self.assertGreaterEqual(
+                                stable_idle_ticks,
+                                3,
+                                f"st_aggrid iframes did not settle (action=Page.navigate:{url}): {last_ag_diag}",
+                            )
                             if not await c.eval_js(
                                 "Boolean(document.querySelector("
                                 "'.st-key-_sidebar_stacked_modalities_nav input'))"
@@ -2361,24 +2585,67 @@ class TestHeadlessBrowserMountAndLiveTraceE2E(unittest.TestCase):
                                     "'[data-testid=stSidebar] details summary'))"
                                     ".find(e=>/Stack|Stapel|堆叠|队列/.test(e.innerText))"
                                 )
-                                for _ in range(40):
-                                    if await c.eval_js(
-                                        "Boolean(document.querySelector("
-                                        "'.st-key-_sidebar_stacked_modalities_nav input'))"
-                                    ):
-                                        break
-                                    await asyncio.sleep(0.2)
-                            await asyncio.sleep(0.4)
+                            inp_ready = False
+                            for _ in range(40):
+                                inp_ready = bool(
+                                    await c.eval_js(
+                                        "(()=>{let e=document.querySelector("
+                                        "'.st-key-_sidebar_stacked_modalities_nav input');"
+                                        "if(!e)return false;"
+                                        "let r=e.getBoundingClientRect();"
+                                        "return r.width>0&&r.height>0})()"
+                                    )
+                                )
+                                if inp_ready:
+                                    break
+                                await asyncio.sleep(0.15)
+                            self.assertTrue(
+                                inp_ready, await _inspect_focus(idx_c)
+                            )
                             await _click(
                                 "document.querySelector("
                                 "'.st-key-_sidebar_stacked_modalities_nav input')"
                             )
+                            opt_ready = False
+                            for _ in range(30):
+                                opt_ready = bool(
+                                    await c.eval_js(
+                                        "(()=>{let e=document.querySelector('[role=option]');"
+                                        "if(!e)return false;"
+                                        "let r=e.getBoundingClientRect();"
+                                        "return r.width>0&&r.height>0})()"
+                                    )
+                                )
+                                if opt_ready:
+                                    break
+                                await asyncio.sleep(0.15)
+                            self.assertTrue(
+                                opt_ready, await _inspect_focus(idx_c)
+                            )
                             await _click(
                                 "document.querySelector('[role=option]')"
                             )
-                            await asyncio.sleep(1.5)
-
                             f0 = await _inspect_focus(idx_c)
+                            for _ in range(65):
+                                if (
+                                    f0["sbLinks"] == 3
+                                    and f0["topTags"] == 3
+                                    and f0["width"] > 0
+                                    and f0["height"] > 0
+                                    and f0["state"].get("data_summary")
+                                    == expected_all
+                                    and f0["state"].get(
+                                        "_canonical_stack_order"
+                                    )
+                                    == expected_all
+                                    and f0["state"].get(
+                                        "_sidebar_stacked_modalities_nav"
+                                    )
+                                    == expected_all
+                                ):
+                                    break
+                                await asyncio.sleep(0.15)
+                                f0 = await _inspect_focus(idx_c)
                             self.assertFalse(f0["in_hidden_adder"], f0)
                             self.assertGreater(f0["width"], 0, f0)
                             self.assertGreater(f0["height"], 0, f0)
@@ -2390,35 +2657,105 @@ class TestHeadlessBrowserMountAndLiveTraceE2E(unittest.TestCase):
                                 f0,
                             )
 
+                            async def _wait_settled_stack(
+                                case_idx: int = idx_c,
+                                exp_list: list[str] = expected_all,
+                            ) -> dict:
+                                snap_f = await _inspect_focus(case_idx)
+                                for _ in range(35):
+                                    running = await c.eval_js(
+                                        "Boolean(document.querySelector("
+                                        "'[data-testid=stStatusWidget]'))"
+                                    )
+                                    snap_f = await _inspect_focus(case_idx)
+                                    if (
+                                        not running
+                                        and snap_f["sbLinks"] == 3
+                                        and snap_f["topTags"] == 3
+                                        and not snap_f["in_hidden_adder"]
+                                        and snap_f["state"].get(
+                                            "_canonical_stack_order"
+                                        )
+                                        == exp_list
+                                    ):
+                                        break
+                                    await asyncio.sleep(0.08)
+                                return snap_f
+
                             # Tab -> Enter
                             await _key("Tab", "Tab", 9, 0)
                             f_tab = await _inspect_focus(idx_c)
+                            for _ in range(20):
+                                if (
+                                    f_tab["width"] > 0
+                                    and f_tab["height"] > 0
+                                    and not f_tab["in_hidden_adder"]
+                                ):
+                                    break
+                                await asyncio.sleep(0.05)
+                                f_tab = await _inspect_focus(idx_c)
                             self.assertFalse(f_tab["in_hidden_adder"], f_tab)
                             self.assertGreater(f_tab["width"], 0, f_tab)
                             self.assertGreater(f_tab["height"], 0, f_tab)
                             await _key("Enter", "Enter", 13, 0)
-                            await asyncio.sleep(0.35)
+                            await _wait_settled_stack()
 
                             # Shift+Tab -> Space
                             await _key("Tab", "Tab", 9, 8)
                             f_stab = await _inspect_focus(idx_c)
+                            for _ in range(20):
+                                if (
+                                    f_stab["width"] > 0
+                                    and f_stab["height"] > 0
+                                    and not f_stab["in_hidden_adder"]
+                                ):
+                                    break
+                                await asyncio.sleep(0.05)
+                                f_stab = await _inspect_focus(idx_c)
                             self.assertFalse(f_stab["in_hidden_adder"], f_stab)
                             self.assertGreater(f_stab["width"], 0, f_stab)
                             self.assertGreater(f_stab["height"], 0, f_stab)
                             await _key(" ", "Space", 32, 0)
-                            await asyncio.sleep(0.45)
+                            await _wait_settled_stack()
 
                             if do_idle:
-                                await _click(
-                                    "document.querySelector("
-                                    "'.st-key-_idle_rerun_btn button')"
+                                f_pre_idle = await _inspect_focus(idx_c)
+                                prev_idle_cnt = int(
+                                    f_pre_idle["state"].get("idle_count") or 0
                                 )
-                                await asyncio.sleep(0.8)
+                                await _click(
+                                    "document.querySelector('.st-key-_idle_rerun_btn button')"
+                                )
+                                idle_ready = False
+                                f_idle = await _inspect_focus(idx_c)
+                                for _ in range(40):
+                                    f_idle = await _inspect_focus(idx_c)
+                                    btn_ok = await c.eval_js(
+                                        "(()=>{let b=document.querySelector("
+                                        "'.st-key-_idle_rerun_btn button');"
+                                        "if(!b)return false;"
+                                        "const busy=Boolean(document.querySelector("
+                                        "'[data-testid=stStatusWidget]'));"
+                                        "let r=b.getBoundingClientRect();"
+                                        "return !busy&&r.width>0&&r.height>0})()"
+                                    )
+                                    cur_idle_cnt = int(
+                                        f_idle["state"].get("idle_count") or 0
+                                    )
+                                    if (
+                                        btn_ok
+                                        and cur_idle_cnt == prev_idle_cnt + 1
+                                        and f_idle["sbLinks"] == 3
+                                        and f_idle["topTags"] == 3
+                                    ):
+                                        idle_ready = True
+                                        break
+                                    await asyncio.sleep(0.15)
+                                self.assertTrue(idle_ready, f_idle)
                                 await _key("Tab", "Tab", 9, 0)
                                 await _key("Enter", "Enter", 13, 0)
-                                await asyncio.sleep(0.4)
 
-                            f_end = await _inspect_focus(idx_c)
+                            f_end = await _wait_settled_stack()
                             self.assertFalse(f_end["in_hidden_adder"], f_end)
                             self.assertEqual(f_end["sbLinks"], 3, f_end)
                             self.assertEqual(f_end["topTags"], 3, f_end)

@@ -9,6 +9,7 @@ import hashlib
 import html
 import json
 import re
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
@@ -21,10 +22,23 @@ from core.asset_loader import (
     render_html_template,
 )
 from core.config import (
+    DISPLAY_TIMEZONE_CATALOG,
+    DISPLAY_TIMEZONE_LABEL_MAP,
     ViewMixinHost,
     format_dbs_diagnosis,
     format_dbs_target,
+    format_utc_badge,
+    parse_utc_offset_minutes,
+    resolve_display_timezone,
     resolve_lead_spec,
+    sanitize_utc_offset_minutes,
+    shift_iso_timestamp_str,
+)
+from core.session_store import (
+    KEY_DISPLAY_TZ_LABEL,
+    KEY_DISPLAY_TZ_MODE,
+    KEY_DISPLAY_TZ_OFFSET_MIN,
+    KEY_DISPLAY_TZ_SOURCE,
 )
 from core.diagnostics import FlightRecorder
 from core.i18n import (
@@ -117,11 +131,13 @@ class DeviceLeadViewMixin(ViewMixinHost):
         )
         sess_raw = cls._clean_sb_str(dev.get("Device Date Time"))
         sess_str = (
-            sess_raw.replace(".000Z", "")
-            .replace("Z", "")
-            .replace("T", " ")[:16]
-            if sess_raw
-            else ""
+            shift_iso_timestamp_str(sess_raw, offset_minutes=0)[:16]
+            if (sess_raw and "T" in sess_raw)
+            else (
+                sess_raw.replace(".000Z", "").replace("Z", "")[:16]
+                if sess_raw
+                else ""
+            )
         )
         imp_raw = cls._clean_sb_str(dev.get("Implant Date"))
         imp_str = (
@@ -193,24 +209,14 @@ class DeviceLeadViewMixin(ViewMixinHost):
         )
         lead_model_badge = uniq_m[0] if len(uniq_m) == 1 else " / ".join(uniq_m)
 
-        batt_pct_raw = akku.get("Battery Percentage")
-        try:
-            batt_pct = (
-                float(batt_pct_raw)
-                if batt_pct_raw not in (None, "Unknown", "")
-                else None
-            )
-        except (TypeError, ValueError):
-            batt_pct = None
-        batt_months_raw = akku.get("Estimated Battery Life Months")
-        try:
-            batt_months = (
-                int(float(batt_months_raw))
-                if batt_months_raw not in (None, "Unknown", "")
-                else None
-            )
-        except (TypeError, ValueError):
-            batt_months = None
+        bp_f = DeviceLeadProcessorMixin.parse_finite_ohm(
+            akku.get("Battery Percentage")
+        )
+        batt_pct = bp_f if np.isfinite(bp_f) else None
+        bm_f = DeviceLeadProcessorMixin.parse_finite_ohm(
+            akku.get("Estimated Battery Life Months")
+        )
+        batt_months = int(bm_f) if np.isfinite(bm_f) else None
 
         return {
             "patient": {
@@ -231,6 +237,7 @@ class DeviceLeadViewMixin(ViewMixinHost):
                 "n_unique_days": 1,
                 "date_range_short": sess_str or "Single Session",
                 "visit_span": sess_str or "Single Session",
+                "session_date_raw": sess_raw,
                 "implant_date": imp_str,
                 "implant_duration": "",
             },
@@ -944,6 +951,13 @@ class DeviceLeadViewMixin(ViewMixinHost):
                     or pat_s.get("visit_span")
                     or ""
                 )
+                act_tz_m = sanitize_utc_offset_minutes(
+                    st.session_state.get(KEY_DISPLAY_TZ_OFFSET_MIN, 0)
+                )
+                act_tz_b = str(
+                    st.session_state.get(KEY_DISPLAY_TZ_LABEL)
+                    or format_utc_badge(act_tz_m)
+                )
                 if n_files > 1:
                     if n_uniq_exp < n_files:
                         files_cnt_lbl = html.escape(tr_text(f"{n_files} JSONs"))
@@ -960,17 +974,48 @@ class DeviceLeadViewMixin(ViewMixinHost):
                         files_val_str = html.escape(
                             tr_text(f"{n_files} JSON files")
                         )
+                    span_disp = dt_short
+                    raw_dates = pat_s.get("session_dates_raw")
+                    if act_tz_m != 0 and isinstance(raw_dates, list):
+                        sh_days = sorted(
+                            {
+                                shift_iso_timestamp_str(
+                                    str(rd), offset_minutes=act_tz_m
+                                )[:10]
+                                for rd in raw_dates
+                                if str(rd).strip()
+                            }
+                        )
+                        if sh_days:
+                            span_core = (
+                                f"{sh_days[0]} → {sh_days[-1]}"
+                                if sh_days[0] != sh_days[-1]
+                                else sh_days[0]
+                            )
+                            span_disp = f"{span_core} ({act_tz_b})"
                     scope_rows_html = _kv_html(
                         tr("sidebar.uploaded_files", default="Uploaded Files"),
                         files_val_str,
                     ) + _kv_html(
                         tr("sidebar.date_span", default="Date Span"),
-                        html.escape(dt_short),
+                        html.escape(span_disp),
                     )
                 else:
+                    raw_s_dt = str(pat_s.get("session_date_raw") or "").strip()
+                    if raw_s_dt and "T" in raw_s_dt:
+                        dt_disp = shift_iso_timestamp_str(
+                            raw_s_dt, offset_minutes=act_tz_m
+                        )[:16]
+                    else:
+                        dt_disp = dt_short
+                    dt_with_tz = (
+                        f"{dt_disp} ({act_tz_b})"
+                        if raw_s_dt and dt_disp and act_tz_m != 0
+                        else dt_disp
+                    )
                     scope_rows_html = _kv_html(
                         tr("sidebar.session_date", default="Session Date"),
-                        html.escape(dt_short),
+                        html.escape(dt_with_tz),
                     )
 
                 notes_val = pat_s.get("clinician_notes") or ""
@@ -1498,6 +1543,61 @@ class DeviceLeadViewMixin(ViewMixinHost):
                 unsafe_allow_html=True,
             )
             render_ui_lang_switcher(location="sidebar")
+
+            raw_dev_utc = str(
+                hw_s.get("programmer_utc")
+                or (dev_info or {}).get("Programmer UTC Offset")
+                or ""
+            ).strip()
+            dev_off_min = parse_utc_offset_minutes(raw_dev_utc)
+            tz_opts = ["auto", *(code for code, _ in DISPLAY_TIMEZONE_CATALOG)]
+            if st.session_state.get(KEY_DISPLAY_TZ_MODE) not in tz_opts:
+                st.session_state[KEY_DISPLAY_TZ_MODE] = "auto"
+
+            def _fmt_tz_opt(
+                code: str, dev_min: int | None = dev_off_min
+            ) -> str:
+                if code == "auto":
+                    if dev_min is not None:
+                        return tr_text(
+                            f"Auto (Device {format_utc_badge(dev_min)})"
+                        )
+                    return tr_text("Auto (UTC — Offset Unavailable)")
+                return tr_text(DISPLAY_TIMEZONE_LABEL_MAP.get(code, code))
+
+            sel_tz_mode = st.selectbox(
+                tr(
+                    "sidebar.display_tz_label",
+                    default=":material/schedule: Display Time Zone",
+                ),
+                options=tz_opts,
+                format_func=_fmt_tz_opt,
+                key=KEY_DISPLAY_TZ_MODE,
+                help=tr(
+                    "sidebar.display_tz_help",
+                    default=(
+                        "Converts UTC device timestamps across Timeline, "
+                        "Circadian Heatmap, Day/Night Residency, and "
+                        "recording tables into local patient wall-clock time. "
+                        "Raw JSON exports always remain canonical UTC."
+                    ),
+                ),
+            )
+            eff_tz_min, eff_tz_badge, eff_tz_src = resolve_display_timezone(
+                sel_tz_mode, raw_dev_utc
+            )
+            st.session_state[KEY_DISPLAY_TZ_OFFSET_MIN] = eff_tz_min
+            st.session_state[KEY_DISPLAY_TZ_LABEL] = eff_tz_badge
+            st.session_state[KEY_DISPLAY_TZ_SOURCE] = eff_tz_src
+            if eff_tz_src == "fallback_utc":
+                st.caption(
+                    tr_text(
+                        ":material/info: Device UTC offset missing or "
+                        "redacted — using UTC. Select patient city/offset "
+                        "above if needed."
+                    )
+                )
+
             cb_enabled = st.toggle(
                 tr(
                     "sidebar.colorblind_toggle",
@@ -1721,8 +1821,10 @@ class DeviceLeadViewMixin(ViewMixinHost):
         zone: str,
         is_stim: bool = False,
         colorblind_safe: bool = False,
+        short_ohm_threshold: int = 250,
     ) -> dict[str, str]:
         """Return clinical tonal color tokens for an impedance zone."""
+        short_thr = int(short_ohm_threshold or 250)
         if zone == "nominal":
             if colorblind_safe:
                 return {
@@ -1732,7 +1834,7 @@ class DeviceLeadViewMixin(ViewMixinHost):
                     "txt_col": "#0369A1" if is_stim else "#1E293B",
                     "bar_hex": "#0072B2" if is_stim else "#56B4E9",
                     "badge_cls": "imp-badge--nominal",
-                    "zone_badge": "Nominal · 250–3kΩ",
+                    "zone_badge": f"Nominal · {short_thr}–3kΩ",
                 }
             return {
                 "surface_hex": "#ECFDF5" if is_stim else "#E2E8F0",
@@ -1741,7 +1843,7 @@ class DeviceLeadViewMixin(ViewMixinHost):
                 "txt_col": "#065F46" if is_stim else "#1E293B",
                 "bar_hex": "#059669" if is_stim else "#3B82F6",
                 "badge_cls": "imp-badge--nominal",
-                "zone_badge": "Nominal · 250–3kΩ",
+                "zone_badge": f"Nominal · {short_thr}–3kΩ",
             }
         if zone == "elevated":
             return {
@@ -1755,7 +1857,7 @@ class DeviceLeadViewMixin(ViewMixinHost):
             }
         if zone in ("short", "high"):
             lbl = (
-                "Short Circuit (<250 Ω)"
+                f"Short Circuit (<{short_thr} Ω)"
                 if zone == "short"
                 else "High / Open (>4kΩ)"
             )
@@ -1877,17 +1979,27 @@ class DeviceLeadViewMixin(ViewMixinHost):
             else ("0", "1", "2", "3")
         )
 
+        parsed_sthr = DeviceLeadProcessorMixin.parse_finite_ohm(
+            hemi_info.get("short_ohm_threshold")
+        )
+        short_thr = (
+            int(parsed_sthr)
+            if np.isfinite(parsed_sthr) and int(parsed_sthr) > 0
+            else 250
+        )
         valid_ohms = [
-            float(c["ohm"])
+            o_f
             for c in contacts
-            if isinstance(c.get("ohm"), (int, float))
-            and np.isfinite(float(c["ohm"]))
+            for o_f in (
+                DeviceLeadProcessorMixin.parse_finite_ohm(c.get("ohm")),
+            )
+            if np.isfinite(o_f)
         ]
         scale_max = max(4500.0, (max(valid_ohms) * 1.12) if valid_ohms else 0.0)
-        nom_left_pct = min(95.0, max(0.0, 100.0 * 250.0 / scale_max))
+        nom_left_pct = min(95.0, max(0.0, 100.0 * float(short_thr) / scale_max))
         nom_width_pct = min(
             100.0 - nom_left_pct,
-            max(0.0, 100.0 * (3000.0 - 250.0) / scale_max),
+            max(0.0, 100.0 * (3000.0 - float(short_thr)) / scale_max),
         )
 
         js_contacts: dict[str, dict] = {}
@@ -1905,24 +2017,24 @@ class DeviceLeadViewMixin(ViewMixinHost):
             zone = str(c_obj.get("zone") or "missing") if c_obj else "missing"
             is_stim = bool(c_obj.get("is_stim_cathode")) if c_obj else False
             pal = cls._zone_palette(
-                zone, is_stim=is_stim, colorblind_safe=cb_safe
+                zone,
+                is_stim=is_stim,
+                colorblind_safe=cb_safe,
+                short_ohm_threshold=short_thr,
             )
             ohm_val = c_obj.get("ohm") if c_obj else None
-            is_meas = bool(
-                isinstance(ohm_val, (int, float))
-                and np.isfinite(float(ohm_val))
-            )
-            ohm_num = (
-                float(ohm_val) if isinstance(ohm_val, (int, float)) else 0.0
-            )
+            ohm_f = DeviceLeadProcessorMixin.parse_finite_ohm(ohm_val)
+            is_meas = bool(np.isfinite(ohm_f))
+            ohm_num = ohm_f if is_meas else 0.0
             ohm_compact = cls._fmt_ohm_compact(ohm_num if is_meas else None)
-            ohm_full = f"{ohm_num:,.0f} Ω" if is_meas else "Untested"
+            ohm_full = f"{ohm_num:,.0f} Ω" if is_meas else tr_text("Untested")
             dv1 = c_obj.get("delta_vs_v1") if c_obj else None
-            if isinstance(dv1, (int, float)) and np.isfinite(float(dv1)):
-                if abs(float(dv1)) < 1.0:
+            dv1_f = DeviceLeadProcessorMixin.parse_finite_ohm(dv1)
+            if np.isfinite(dv1_f):
+                if abs(dv1_f) < 1.0:
                     delta_str = "0 Ω (Baseline / Stable)"
                 else:
-                    delta_str = f"{float(dv1):+,.0f} Ω vs. Visit 1"
+                    delta_str = f"{dv1_f:+,.0f} Ω vs. Visit 1"
             else:
                 delta_str = "Baseline / Single Visit"
 
@@ -2065,7 +2177,7 @@ class DeviceLeadViewMixin(ViewMixinHost):
             },
             "i18n": {
                 "contact_prefix": f"{tr_text('Contact')} ",
-                "leg_nom": tr_text("Nominal (250–3kΩ)"),
+                "leg_nom": tr_text(f"Nominal ({short_thr}–3kΩ)"),
                 "leg_elev": tr_text("Elevated (3–4kΩ)"),
                 "leg_crit": tr_text("Short / High (>4kΩ)"),
             },
@@ -2140,6 +2252,17 @@ class DeviceLeadViewMixin(ViewMixinHost):
             if is_dir
             else "3D Cylindrical Lead & Omnidirectional Ring Field"
         )
+        imp_tip_esc = html.escape(
+            tr_text(
+                "Monopolar impedance measured between IPG Case (+) and this "
+                "physical lead contact (−). Nominal Percept operating window: "
+                f"{short_thr}–3,000 Ω."
+            ),
+            quote=True,
+        )
+        dashed_band_esc = html.escape(
+            tr_text(f"Dashed band: {short_thr}–3,000 Ω nominal")
+        )
         imp_tpl = load_asset_text("templates/impedance_workbench.html").strip()
         return (
             "\n"
@@ -2161,6 +2284,8 @@ class DeviceLeadViewMixin(ViewMixinHost):
                 d0_delta_esc=html.escape(d0["delta_str"]),
                 d0_bipolar_esc=html.escape(d0["bipolar_str"]),
                 d0_therapy_esc=html.escape(d0["therapy_str"]),
+                imp_tip_esc=imp_tip_esc,
+                dashed_band_esc=dashed_band_esc,
                 gauge_rows_html=gauge_rows_html,
                 script_body=script_body,
             )
@@ -2180,14 +2305,16 @@ class DeviceLeadViewMixin(ViewMixinHost):
             for row_lbl in df_mat.index:
                 for col_lbl in df_mat.columns:
                     val = df_mat.loc[row_lbl, col_lbl]
-                    if pd.notnull(val):
+                    # pylint: disable-next=protected-access
+                    f_val = DeviceLeadProcessorMixin._parse_finite_ohm(val)
+                    if np.isfinite(f_val):
                         flat.append(
                             {
                                 "Hemisphere": hemi,
                                 "Type": imp_t,
                                 "Electrode1": str(col_lbl),
                                 "Electrode2": str(row_lbl),
-                                "ResultValue": float(val),
+                                "ResultValue": float(f_val),
                             }
                         )
         # pylint: disable-next=protected-access
@@ -2199,20 +2326,44 @@ class DeviceLeadViewMixin(ViewMixinHost):
         self, impedance_info: dict, title="Impedance Matrix Heatmaps"
     ):
         """Render the DBS Lead Impedance Hardware Inspector."""
+        if not isinstance(impedance_info, Mapping):
+            st.warning("No impedance matrix data to display.")
+            return
         visits = impedance_info.get("visits", [])
         longitudinal_rows = impedance_info.get("longitudinal_rows", [])
 
+        imp_tz_m = sanitize_utc_offset_minutes(
+            st.session_state.get(KEY_DISPLAY_TZ_OFFSET_MIN, 0)
+        )
         selected_visit = None
         if isinstance(visits, list) and len(visits) > 1:
             visit_labels = []
             for idx, v in enumerate(visits):
+                v_dt_raw = str(v.get("SessionDate") or "").strip()
+                v_dt_disp = (
+                    shift_iso_timestamp_str(v_dt_raw, offset_minutes=imp_tz_m)[
+                        :16
+                    ]
+                    if (v_dt_raw and "T" in v_dt_raw)
+                    else v_dt_raw
+                )
                 lbl = v.get("label")
-                if not lbl:
+                if lbl:
+                    if v_dt_raw and v_dt_disp and imp_tz_m != 0:
+                        utc_short = v_dt_raw.replace("T", " ").replace(
+                            ".000Z", "Z"
+                        )
+                        lbl = (
+                            str(lbl)
+                            .replace(utc_short, v_dt_disp)
+                            .replace(v_dt_raw, v_dt_disp)
+                        )
+                else:
                     v_tr = v.get("clinical_triage") or {}
                     st_lbl = v_tr.get("badge_label") or "Nominal"
                     lbl = (
                         f"Visit #{v.get('visit_idx', idx + 1)}: "
-                        f"{v.get('SessionDate') or 'Session'} — {st_lbl}"
+                        f"{v_dt_disp or 'Session'} — {st_lbl}"
                     )
                 visit_labels.append(lbl)
             sel_lbl = st.selectbox(
@@ -2245,7 +2396,8 @@ class DeviceLeadViewMixin(ViewMixinHost):
             src_f = ""
             triage = impedance_info.get("clinical_triage")
 
-        if not matrix_data or len(matrix_data) == 0:
+        has_matrix = bool(matrix_data and len(matrix_data) > 0)
+        if not has_matrix and not isinstance(triage, dict):
             st.warning("No impedance matrix data to display.")
             return
 
@@ -2267,11 +2419,15 @@ class DeviceLeadViewMixin(ViewMixinHost):
         curr_disp = (
             f"{test_current} mA" if test_current not in (None, "") else "—"
         )
-        sess_short = (
-            str(sess_dt).replace("T", " ").replace(".000Z", "Z")[:16]
-            if sess_dt
-            else "Current Session"
-        )
+        if sess_dt:
+            s_raw_imp = str(sess_dt)
+            sess_short = (
+                shift_iso_timestamp_str(s_raw_imp, offset_minutes=imp_tz_m)[:16]
+                if "T" in s_raw_imp
+                else s_raw_imp.replace(".000Z", "Z")[:16]
+            )
+        else:
+            sess_short = "Current Session"
 
         def _hemi_kpi_bits(h_name: str) -> tuple[str, str, str]:
             hi = (triage.get("hemispheres") or {}).get(h_name) or {}
@@ -2283,17 +2439,44 @@ class DeviceLeadViewMixin(ViewMixinHost):
                 return (rng_s, f"{hi['n_critical']} Flagged", "rose")
             if hi.get("n_elevated", 0) > 0:
                 return (rng_s, f"{hi['n_elevated']} Elevated", "amber")
-            n_tot = hi.get("n_total", 0)
-            return (rng_s, f"{n_tot}/{n_tot} Nominal", "emerald")
+            n_tot = int(hi.get("n_total") or 0)
+            n_nom = int(hi.get("n_nominal") or 0)
+            return (rng_s, f"{n_nom}/{n_tot} Nominal", "emerald")
 
         l_rng, l_bdg, l_tone = _hemi_kpi_bits("Left")
         r_rng, r_bdg, r_tone = _hemi_kpi_bits("Right")
+        raw_lm_imp = impedance_info.get("lead_metadata")
+        lm_imp_vals = (
+            raw_lm_imp.values() if isinstance(raw_lm_imp, dict) else ()
+        )
+        short_thr_cands = [
+            int(f_v)
+            for v in (
+                triage.get("short_ohm_threshold"),
+                *(
+                    h_d.get("short_ohm_threshold")
+                    for h_d in (triage.get("hemispheres") or {}).values()
+                    if isinstance(h_d, dict)
+                ),
+                *(
+                    lm.get("short_ohm_threshold")
+                    for lm in lm_imp_vals
+                    if isinstance(lm, dict)
+                ),
+            )
+            for f_v in (DeviceLeadProcessorMixin.parse_finite_ohm(v),)
+            if np.isfinite(f_v) and int(f_v) > 0
+        ]
+        kpi_short_thr = max(short_thr_cands, default=250)
 
         kpi_html = render_html_template(
             load_html_fragments("templates/ui_components.html")["imp_kpi_grid"],
             tone=tone,
             fw_lbl=fw_lbl,
             badge_lbl=badge_lbl,
+            nom_range_esc=html.escape(
+                tr_text(f"Nominal range: {kpi_short_thr} – 3,000 Ω")
+            ),
             curr_disp_esc=html.escape(curr_disp),
             sess_short_esc=html.escape(sess_short),
             l_tone=l_tone,
@@ -2321,6 +2504,10 @@ class DeviceLeadViewMixin(ViewMixinHost):
                 "</div>",
                 unsafe_allow_html=True,
             )
+
+        if not has_matrix:
+            st.warning("No impedance matrix data to display.")
+            return
 
         has_longitudinal = bool(
             longitudinal_rows and isinstance(visits, list) and len(visits) > 1
@@ -2363,12 +2550,13 @@ class DeviceLeadViewMixin(ViewMixinHost):
                     n_c = int(hi.get("n_critical") or 0)
                     n_e = int(hi.get("n_elevated") or 0)
                     n_t = int(hi.get("n_total") or 0)
+                    n_n = int(hi.get("n_nominal") or 0)
                     if n_c > 0:
                         st_tag = f"{n_c} Flagged"
                     elif n_e > 0:
                         st_tag = f"{n_e} Elevated"
                     else:
-                        st_tag = f"{n_t}/{n_t} Nominal"
+                        st_tag = f"{n_n}/{n_t} Nominal"
                     mn_o, mx_o = hi.get("min_ohm"), hi.get("max_ohm")
                     rng_tag = (
                         f" ({mn_o:,.0f}–{mx_o:,.0f} Ω)"
@@ -2420,20 +2608,8 @@ class DeviceLeadViewMixin(ViewMixinHost):
                 )
 
             cmax = max(5000.0, max(all_vals) if all_vals else 5000.0)
-            p_short = min(0.20, 250.0 / cmax)
             p_watch = min(0.82, 3000.0 / cmax)
             p_high = min(0.94, 4000.0 / cmax)
-            semantic_scale = [
-                [0.0, "#E11D48"],
-                [p_short, "#FDA4AF"],
-                [min(p_watch, p_short + 0.002), "#F1F5F9"],
-                [0.5 * (p_short + p_watch), "#DBEAFE"],
-                [p_watch, "#93C5FD"],
-                [min(p_high, p_watch + 0.002), "#FDE68A"],
-                [p_high, "#F59E0B"],
-                [min(0.999, p_high + 0.002), "#FB7185"],
-                [1.0, "#BE123C"],
-            ]
 
             n_cols_hm = max(1, len(active_panels))
             fig = make_subplots(
@@ -2447,6 +2623,29 @@ class DeviceLeadViewMixin(ViewMixinHost):
                 horizontal_spacing=0.12,
             )
             for c_idx, (h_nm, sub_m) in enumerate(active_panels, start=1):
+                parsed_h_sthr = DeviceLeadProcessorMixin.parse_finite_ohm(
+                    ((triage.get("hemispheres") or {}).get(h_nm) or {}).get(
+                        "short_ohm_threshold"
+                    )
+                )
+                h_sthr = (
+                    parsed_h_sthr
+                    if np.isfinite(parsed_h_sthr) and parsed_h_sthr > 0
+                    else float(kpi_short_thr)
+                )
+                p_short = min(0.20, p_watch, h_sthr / cmax)
+                p_mid = 0.5 * (p_short + p_watch)
+                semantic_scale = [
+                    [0.0, "#E11D48"],
+                    [p_short, "#FDA4AF"],
+                    [min(p_mid, p_short + 0.002), "#F1F5F9"],
+                    [p_mid, "#DBEAFE"],
+                    [p_watch, "#93C5FD"],
+                    [min(p_high, p_watch + 0.002), "#FDE68A"],
+                    [p_high, "#F59E0B"],
+                    [min(0.999, p_high + 0.002), "#FB7185"],
+                    [1.0, "#BE123C"],
+                ]
                 txt_mat = sub_m.map(
                     lambda v: f"{v:.0f}" if not pd.isnull(v) else ""
                 )
@@ -2478,9 +2677,24 @@ class DeviceLeadViewMixin(ViewMixinHost):
                     row=1,
                     col=c_idx,
                 )
-                fig.update_yaxes(title_text="Cathode (−)", row=1, col=c_idx)
+                y_tick_lbls = [str(v) for v in sub_m.index]
+                x_tick_lbls = [str(v) for v in sub_m.columns]
+                fig.update_yaxes(
+                    title_text="Cathode (−)",
+                    tickmode="array",
+                    tickvals=y_tick_lbls,
+                    ticktext=list(y_tick_lbls),
+                    row=1,
+                    col=c_idx,
+                )
                 fig.update_xaxes(
-                    title_text="Anode (+)", tickangle=-35, row=1, col=c_idx
+                    title_text="Anode (+)",
+                    tickangle=-35,
+                    tickmode="array",
+                    tickvals=x_tick_lbls,
+                    ticktext=list(x_tick_lbls),
+                    row=1,
+                    col=c_idx,
                 )
 
             fig.update_layout(
@@ -2520,6 +2734,24 @@ class DeviceLeadViewMixin(ViewMixinHost):
                         .astype(str)
                         .map(self._canonical_contact_level_label)
                     )
+                    if imp_tz_m != 0 and "Session Date" in mono_df.columns:
+                        mono_df = mono_df.copy()
+                        mono_df["Session Date"] = (
+                            mono_df["Session Date"]
+                            .astype(str)
+                            .map(
+                                lambda s_dt, off_m=imp_tz_m: (
+                                    shift_iso_timestamp_str(
+                                        re.sub(
+                                            r"^(\d{4}-\d{2}-\d{2}) (\d{2}:)",
+                                            r"\1T\2",
+                                            s_dt.strip(),
+                                        ),
+                                        offset_minutes=off_m,
+                                    )
+                                )
+                            )
+                        )
                     visit_col = (
                         "Visit" if "Visit" in mono_df.columns else "Visit #"
                     )
@@ -2573,6 +2805,22 @@ class DeviceLeadViewMixin(ViewMixinHost):
                         ).items()
                         for slot_k in (h_d.get("active_contacts") or {}).keys()
                     }
+                    hemi_short_map = {
+                        h_k: (
+                            float(int(st_f))
+                            if np.isfinite(st_f) and int(st_f) > 0
+                            else float(kpi_short_thr)
+                        )
+                        for h_k in ("Left", "Right")
+                        for st_f in (
+                            DeviceLeadProcessorMixin.parse_finite_ohm(
+                                (
+                                    (triage.get("hemispheres") or {}).get(h_k)
+                                    or {}
+                                ).get("short_ohm_threshold")
+                            ),
+                        )
+                    }
                     user_focus_cols = st.multiselect(
                         (
                             ":material/filter_center_focus: Highlight "
@@ -2582,11 +2830,11 @@ class DeviceLeadViewMixin(ViewMixinHost):
                         default=[],
                         key="imp_traj_focus_select",
                         help=(
-                            "Out-of-range (<250 Ω or >4kΩ), elevated "
-                            "(3–4kΩ), drifting (|Δ| ≥ 400 Ω), and active "
-                            "Stim − contacts are highlighted automatically. "
-                            "Stable nominal contacts are muted in neutral "
-                            "slate for calm clinical comparison."
+                            f"Out-of-range (<{kpi_short_thr} Ω or >4kΩ), "
+                            "elevated (3–4kΩ), drifting (|Δ| ≥ 400 Ω), and "
+                            "active Stim − contacts are highlighted "
+                            "automatically. Stable nominal contacts are muted "
+                            "in neutral slate for calm clinical comparison."
                         ),
                     )
                     user_focus_set = set(user_focus_cols)
@@ -2618,10 +2866,20 @@ class DeviceLeadViewMixin(ViewMixinHost):
                             else 0.0
                         )
                         is_l = c_col.lower().startswith("left ")
+                        is_r = c_col.lower().startswith("right ")
+                        c_short_thr = (
+                            hemi_short_map["Left"]
+                            if is_l
+                            else (
+                                hemi_short_map["Right"]
+                                if is_r
+                                else float(kpi_short_thr)
+                            )
+                        )
 
                         focus_col = ""
                         focus_tag = ""
-                        if min_v < 250.0 or max_v > 4000.0:
+                        if min_v < c_short_thr or max_v > 4000.0:
                             focus_col = "#E11D48"
                             focus_tag = "Short / High"
                         elif max_v >= 3000.0:
@@ -2642,6 +2900,7 @@ class DeviceLeadViewMixin(ViewMixinHost):
                                 go.Scatter(
                                     x=x_visits,
                                     y=y_series,
+                                    customdata=list(x_visits),
                                     mode="lines+markers",
                                     name=f"{c_col} ({focus_tag})",
                                     line=dict(
@@ -2652,7 +2911,8 @@ class DeviceLeadViewMixin(ViewMixinHost):
                                     marker=dict(size=7.5, color=focus_col),
                                     hovertemplate=(
                                         f"<b>{c_col} · {focus_tag}</b><br>"
-                                        "%{x}<br>Impedance: %{y:,.0f} Ω"
+                                        "%{customdata}<br>"
+                                        "Impedance: %{y:,.0f} Ω"
                                         "<extra></extra>"
                                     ),
                                 )
@@ -2662,8 +2922,12 @@ class DeviceLeadViewMixin(ViewMixinHost):
                                 go.Scatter(
                                     x=x_visits,
                                     y=y_series,
+                                    customdata=list(x_visits),
                                     mode="lines+markers",
-                                    name="Nominal Stable Contacts (250–3kΩ)",
+                                    name=(
+                                        "Nominal Stable Contacts "
+                                        f"({kpi_short_thr}–3kΩ)"
+                                    ),
                                     legendgroup="nominal_context",
                                     showlegend=not ctx_legend_shown,
                                     line=dict(
@@ -2677,7 +2941,8 @@ class DeviceLeadViewMixin(ViewMixinHost):
                                     ),
                                     hovertemplate=(
                                         f"<b>{c_col}</b> (Nominal)<br>"
-                                        "%{x}<br>Impedance: %{y:,.0f} Ω"
+                                        "%{customdata}<br>"
+                                        "Impedance: %{y:,.0f} Ω"
                                         "<extra></extra>"
                                     ),
                                 )
@@ -2699,7 +2964,12 @@ class DeviceLeadViewMixin(ViewMixinHost):
                         margin=dict(t=64, b=46, l=60, r=36),
                         template="plotly_white",
                         yaxis=dict(title="Monopolar Impedance (Ω)"),
-                        xaxis=dict(title="Clinical Visit"),
+                        xaxis=dict(
+                            title="Clinical Visit",
+                            tickmode="array",
+                            tickvals=list(x_visits),
+                            ticktext=list(x_visits),
+                        ),
                         legend=dict(
                             orientation="h",
                             y=1.08,

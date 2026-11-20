@@ -15,7 +15,7 @@ CommonSense 采用单屏临床驾驶舱（Clinical Cockpit）设计理念，旨�
 
 - **按时间自动排序与重叠去重：** CommonSense 会自动依据 `SessionDate` 对会话按时间升序排列，对重叠的 10 分钟 `LFPTrendLogs` 采样点自动去重（当两次门诊程控间隔处于 Percept™ 芯片 35–60 天滚动存储缓冲区内时尤为常见），并将 `LfpFrequencySnapshotEvents`、`GroupHistory`、流式传输采集记录以及 `Impedance` 阻抗测量无缝整合为一条统一的纵向病程档案。
 - **患者身份与序列号防混校验：** 若上传的多个 `.json` 文件之间存在 `PatientId`、脉冲发生器（IPG）序列号或电极型号不一致，CommonSense 会在进入分析前弹出醒目的 **患者信息不匹配警告（Patient Mismatch Warning）**，严防误将不同患者的数据混合分析。
-- **临床会话快照重载：** 上传此前由 CommonSense 导出的 `.json` **临床会话快照（Snapshot）**，可在数秒内精准恢复裁剪后的数据集、通道筛选条件、已选记录行、`PATS`/`PARRM` 去伪迹开关及临床随访备注。
+- **会话快照重载：** 上传此前由 CommonSense 导出的 `.json` **会话快照（Snapshot）**，可在数秒内精准恢复裁剪后的数据集、通道筛选条件、已选记录行、`PATS`/`PARRM` 去伪迹开关及会话随访备注。
 
 ---
 
@@ -54,7 +54,7 @@ CommonSense 采用单屏临床驾驶舱（Clinical Cockpit）设计理念，旨�
 | 临床门诊工作流预设 | 自动展开的工作区面板组合 |
 |---|---|
 | **`自定义选择`（默认）** | 手动自由选择任意单一数据模态或自定义多模态纵向叠加顺序。 |
-| **`首次单极程控筛查`** | 自动打开 **`Impedance`** + **`BrainSense Survey`**（或 **`Indefinite Streaming`**），并预先开启 **`单极触点排序 (MCR) 与三维电极图`**。 |
+| **`单极程控筛查`** | 自动打开 **`Impedance`** + **`BrainSense Survey`**（或 **`Indefinite Streaming`**），并预先开启 **`单极触点排序 (MCR) 与三维电极图`**。 |
 | **`常规门诊随访`** | 自动打开 **`LFP Timeline`**（含 **`昼夜 LFP 热图`**）、**`LFP Frequency Snapshot Events`**、**`Group History`** 与 **`Impedance`**。 |
 | **`闭环 aDBS 校准与审查`** | 自动打开 **`LFP Timeline`**、**`BrainSense Streaming`**、**`Calibration Tests`** 与 **`BrainSense LFP`**。 |
 
@@ -83,7 +83,7 @@ CommonSense 采用单屏临床驾驶舱（Clinical Cockpit）设计理念，旨�
     - 左侧固定边栏会实时显示 **页面顺序** 大纲卡片，附带编号快速跳转链接（`1 · Impedance`、`2 · LFP Timeline`……），点击即可直达任意叠加模块。
     - 关闭 **叠加多个模态** 开关时会自动关闭所有已展开的数据模态并收起内部进阶子面板，使工作区立即回到清爽的一键切换状态。
     - 即使在尚未选择任何模态前先行开启平铺开关，随后勾选的第一个模态也会立即作为 `1 ·` 自动追加并渲染。
-    - 导出 **只读交互式临床报告（`.html`）** 时，所有已叠加面板将严格按照当前页面顺序一并打包归档。
+    - 导出 **只读交互式摘要报告（`.html`）** 时，所有已叠加面板将严格按照当前页面顺序一并打包归档。
 
 ---
 

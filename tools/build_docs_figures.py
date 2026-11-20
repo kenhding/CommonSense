@@ -30,7 +30,7 @@ if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
 from dsp.pats import (  # noqa: E402  # pylint: disable=wrong-import-position
-    detect_r_peaks_pan_tompkins,
+    preflight_ecg_gate,
     run_pats,
 )
 from model import DataModel  # noqa: E402  # pylint: disable=wrong-import-position
@@ -323,11 +323,16 @@ def build_streaming_denoising_and_titration_svg(out_path: Path) -> None:
         )
     )
     fs = 250.0
-    raw_ecg_rec = payload["BrainSenseTimeDomain"][4]
+    # Panel A: Visit 2 Flagship Clean-ECG Stream (BSTD[11] = Rec 12, 0-2-Left)
+    raw_ecg_rec = payload["BrainSenseTimeDomain"][11]
     raw_sig = np.asarray(raw_ecg_rec["TimeDomainData"], dtype=float)
-    r_peaks = detect_r_peaks_pan_tompkins(raw_sig, fs=fs)
+    ecg_gate = preflight_ecg_gate(raw_sig, fs=fs)
+    r_peaks = np.asarray(ecg_gate["r_peaks"], dtype=int)
     pats_res = run_pats(raw_sig, r_peaks, fs=fs)
     clean_sig = np.asarray(pats_res["clean_signal"], dtype=float)
+    var_red_pct = 100.0 * (
+        1.0 - np.var(clean_sig) / max(np.var(raw_sig), 1e-12)
+    )
 
     f_hz, psd_raw = scipy.signal.welch(
         raw_sig, fs=fs, nperseg=512, noverlap=256
@@ -347,14 +352,17 @@ def build_streaming_denoising_and_titration_svg(out_path: Path) -> None:
     )
     ap_fit = 10.0 ** (intercept + slope * np.log10(f_plot))
 
-    # Panel B: Visit 2 Stepped mA Titration (BSLFP[0] Left STN)
-    ramp_pts = payload["BrainSenseLfp"][0]["LfpData"]
-    t_sec = np.arange(len(ramp_pts), dtype=float) * 0.5
-    lfp_ramp = np.asarray([p["Left"]["LFP"] for p in ramp_pts], dtype=float)
-    ma_ramp = np.asarray([p["Left"]["mA"] for p in ramp_pts], dtype=float)
+    # Panel B: Visit 2 Curated Right STN mA Titration (BSLFP[1] = Rec 2)
+    bs_lfp_0 = payload["BrainSenseLfp"][1]
+    sr_lfp = float(bs_lfp_0.get("SampleRateInHz") or 2.0)
+    ramp_pts = bs_lfp_0["LfpData"]
+    t_sec = np.arange(len(ramp_pts), dtype=float) / sr_lfp
+    lfp_ramp = np.asarray([p["Right"]["LFP"] for p in ramp_pts], dtype=float)
+    ma_ramp = np.asarray([p["Right"]["mA"] for p in ramp_pts], dtype=float)
     lfp_smooth = (
-        pd.Series(lfp_ramp).rolling(11, min_periods=1, center=True).median()
+        pd.Series(lfp_ramp).rolling(15, min_periods=1, center=True).median()
     )
+    y_top = float(max(np.percentile(lfp_ramp, 98), np.max(lfp_smooth)) * 1.2)
 
     fig, (ax1, ax2) = plt.subplots(
         1, 2, figsize=(11.2, 4.1), gridspec_kw={"wspace": 0.24}
@@ -371,14 +379,14 @@ def build_streaming_denoising_and_titration_svg(out_path: Path) -> None:
         linestyle="--",
         linewidth=1.35,
         alpha=0.88,
-        label="Raw 0–3 Left (Cardiac R-Wave Contaminated)",
+        label="Raw 0–2 Left (75.7 bpm Cardiac QRS)",
     )
     ax1.semilogy(
         f_plot,
         psd_clean[mask],
         color=CS_BLUE,
         linewidth=1.85,
-        label="PATS Cardiac-Subtracted Neural LFP (−84.9% Var)",
+        label=f"PATS Cardiac-Subtracted Neural LFP (−{var_red_pct:.1f}% Var)",
     )
     ax1.semilogy(
         f_plot,
@@ -390,7 +398,7 @@ def build_streaming_denoising_and_titration_svg(out_path: Path) -> None:
     )
     ax1.text(
         21.5,
-        0.072,
+        float(np.min(psd_clean[mask]) * 1.15),
         "Beta Band (13–30 Hz)",
         fontsize=7.8,
         fontweight="bold",
@@ -398,7 +406,10 @@ def build_streaming_denoising_and_titration_svg(out_path: Path) -> None:
         ha="center",
         va="bottom",
     )
-    ax1.set_ylim(0.055, 160.0)
+    ax1.set_ylim(
+        float(np.min(psd_clean[mask]) * 0.7),
+        float(np.max(psd_raw[mask]) * 2.2),
+    )
     ax1.set_title(
         "A · PATS State-Space Cardiac Removal & 1/f Separation",
         fontsize=9.5,
@@ -417,25 +428,25 @@ def build_streaming_denoising_and_titration_svg(out_path: Path) -> None:
         fontsize=7.5,
     )
 
-    # Panel B — Stepped Amplitude Dose-Response & [Imin, Imax] Window
+    # Panel B — Right STN Amplitude Dose-Response & [Imin, Imax] Window
     ax2.plot(
         t_sec,
-        lfp_ramp,
+        np.minimum(lfp_ramp, y_top * 0.98),
         color=CS_SUBTLE,
         linewidth=0.65,
         alpha=0.45,
-        label="2 Hz Hardware LFP (a.u.)",
+        label=f"{sr_lfp:g} Hz Hardware LFP (a.u.)",
     )
     ax2.plot(
         t_sec,
         lfp_smooth,
         color=CS_BLUE,
         linewidth=1.75,
-        label="Smoothed Beta Envelope",
+        label="Smoothed Right Beta Envelope",
     )
-    ax2.set_ylim(0, 3450)
+    ax2.set_ylim(0, y_top)
     ax2.set_title(
-        "B · Stepped Stimulation Titration & $[I_{\\mathrm{min}}, "
+        "B · Right STN Stimulation Titration & $[I_{\\mathrm{min}}, "
         "I_{\\mathrm{max}}]$ Window",
         fontsize=9.5,
         fontweight="bold",
@@ -444,7 +455,7 @@ def build_streaming_denoising_and_titration_svg(out_path: Path) -> None:
     )
     ax2.set_xlabel("Titration Time (s)", fontsize=8.8, fontweight="bold")
     ax2.set_ylabel(
-        "Left STN Beta Envelope (a.u.)",
+        "Right STN Beta Envelope (a.u.)",
         fontsize=8.8,
         fontweight="bold",
         color=CS_BLUE_DARK,
@@ -460,18 +471,18 @@ def build_streaming_denoising_and_titration_svg(out_path: Path) -> None:
         where="post",
         color=CS_EMERALD,
         linewidth=1.65,
-        label="Stimulation Staircase (mA)",
+        label="Right Stim Staircase (mA)",
     )
-    ax2_r.axhspan(1.0, 3.0, color="#ECFDF5", alpha=0.45, zorder=0)
-    ax2_r.set_ylim(-0.15, 6.35)
+    ax2_r.axhspan(1.0, 1.5, color="#ECFDF5", alpha=0.45, zorder=0)
+    ax2_r.set_ylim(-0.15, 3.05)
     ax2_r.set_ylabel(
         "Stimulation (mA)", fontsize=8.8, fontweight="bold", color=CS_EMERALD
     )
     ax2_r.tick_params(axis="y", labelsize=8.5, colors=CS_EMERALD)
     ax2_r.text(
-        245.0,
-        2.0,
-        "aDBS Corridor [1.0, 3.0 mA]",
+        float(t_sec[-1]) * 0.98,
+        1.25,
+        "Right aDBS Landmarks [1.0, 1.5 mA]",
         fontsize=7.6,
         fontweight="bold",
         color="#047857",

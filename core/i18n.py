@@ -160,6 +160,7 @@ _COMPOUND_SEPARATORS: tuple[str, ...] = (
     "· ",
     " • ",
     " → ",
+    "; ",
     ": ",
 )
 
@@ -784,6 +785,7 @@ def _snapshot_plotly_english_strings(fig: Any) -> dict[str, Any]:
         "title": None,
         "legend_title": None,
         "axes": {},
+        "axis_ticktext": {},
         "annotations": [],
         "traces": [],
     }
@@ -814,6 +816,11 @@ def _snapshot_plotly_english_strings(fig: Any) -> dict[str, Any]:
                         snap["axes"][k_ax] = ax_t["text"]
                     elif isinstance(ax_t, str):
                         snap["axes"][k_ax] = ax_t
+                    ax_tt = v_ax.get("ticktext")
+                    if isinstance(ax_tt, (list, tuple)) and [
+                        item for item in ax_tt if isinstance(item, str)
+                    ]:
+                        snap["axis_ticktext"][k_ax] = list(ax_tt)
         anns = getattr(layout, "annotations", None) or ()
         for idx_a, ann in enumerate(anns):
             a_txt = getattr(ann, "text", None)
@@ -826,14 +833,10 @@ def _snapshot_plotly_english_strings(fig: Any) -> dict[str, Any]:
         t_name = getattr(trace, "name", None)
         if isinstance(t_name, str) and t_name and not t_name.startswith("_"):
             tr_entry["name"] = t_name
-        for attr in ("hovertemplate", "hovertext", "text"):
+        for attr in ("hovertemplate", "hovertext", "text", "customdata"):
             value = getattr(trace, attr, None)
-            if isinstance(value, str):
-                tr_entry[attr] = value
-            elif isinstance(value, (list, tuple)) and any(
-                isinstance(item, str) for item in value
-            ):
-                tr_entry[attr] = list(value)
+            if _has_nested_str(value):
+                tr_entry[attr] = _clone_nested_seq(value)
         marker = getattr(trace, "marker", None)
         cbar = (
             getattr(marker, "colorbar", None)
@@ -855,6 +858,31 @@ def _snapshot_plotly_english_strings(fig: Any) -> dict[str, Any]:
         if len(tr_entry) > 1:
             snap["traces"].append(tr_entry)
     return snap
+
+
+def _has_nested_str(val: Any) -> bool:
+    """Return True if `val` is a string or nested sequence containing one."""
+    if isinstance(val, str):
+        return True
+    if isinstance(val, (list, tuple)):
+        return any(_has_nested_str(item) for item in val)
+    return False
+
+
+def _clone_nested_seq(val: Any) -> Any:
+    """Clone nested list/tuple sequences into plain baseline lists."""
+    if isinstance(val, (list, tuple)):
+        return [_clone_nested_seq(item) for item in val]
+    return val
+
+
+def _map_nested_seq(val: Any, map_fn: Callable[[str], str]) -> Any:
+    """Apply `map_fn` to strings inside a string or nested list structure."""
+    if isinstance(val, str):
+        return map_fn(val)
+    if isinstance(val, list):
+        return [_map_nested_seq(item, map_fn) for item in val]
+    return val
 
 
 def _prune_dead_i18n_fig_entries() -> None:
@@ -932,6 +960,10 @@ def localize_plotly_figure(fig: Any, lang: str | None = None) -> Any:
             ax_obj = getattr(fig.layout, ax_key, None)
             if ax_obj is not None and hasattr(ax_obj, "title"):
                 ax_obj.title.text = _map_str(orig_ax_txt)
+        for ax_key, orig_tt in base.get("axis_ticktext", {}).items():
+            getattr(fig.layout, ax_key).ticktext = [
+                _map_str(it) if isinstance(it, str) else it for it in orig_tt
+            ]
         anns = getattr(fig.layout, "annotations", None) or ()
         for idx_a, orig_ann in base.get("annotations", ()):
             if idx_a < len(anns):
@@ -942,18 +974,12 @@ def localize_plotly_figure(fig: Any, lang: str | None = None) -> Any:
             if idx_t >= len(traces):
                 continue
             trace_obj = traces[idx_t]
-            for attr in ("hovertemplate", "hovertext", "text"):
-                value = tr_info.get(attr)
-                if isinstance(value, str):
-                    setattr(trace_obj, attr, _map_str(value))
-                elif isinstance(value, list):
+            for attr in ("hovertemplate", "hovertext", "text", "customdata"):
+                if attr in tr_info:
                     setattr(
                         trace_obj,
                         attr,
-                        [
-                            _map_str(item) if isinstance(item, str) else item
-                            for item in value
-                        ],
+                        _map_nested_seq(tr_info[attr], _map_str),
                     )
             if "name" in tr_info:
                 trace_obj.name = _map_str(tr_info["name"])
@@ -982,6 +1008,39 @@ def restore_plotly_english_base(fig: Any) -> Any:
     with _I18N_FIG_REGISTRY_LOCK:
         _I18N_FIG_BASE_REGISTRY.pop(id(fig), None)
     return fig
+
+
+def clone_plotly_figure_with_i18n_base(fig: Any) -> Any:
+    """Clone a Plotly `Figure` and preserve its canonical English i18n base."""
+    if not (
+        fig is not None
+        and type(fig).__module__.startswith("plotly.")
+        and type(fig).__name__ == "Figure"
+    ):
+        return fig
+    fig_copy = type(fig)(fig)
+    with _I18N_FIG_REGISTRY_LOCK:
+        src_base = _I18N_FIG_BASE_REGISTRY.get(id(fig))
+        src_ref = src_base.get("_fig_ref") if src_base is not None else None
+        valid_base = (
+            dict(src_base)
+            if src_base is not None and src_ref is not None and src_ref() is fig
+            else None
+        )
+    if valid_base is not None:
+        copy_id = id(fig_copy)
+
+        def _on_copy_gc(unused_ref: Any, fid: int = copy_id) -> None:
+            del unused_ref
+            with _I18N_FIG_REGISTRY_LOCK:
+                if _I18N_FIG_BASE_REGISTRY.get(fid) is valid_base:
+                    _I18N_FIG_BASE_REGISTRY.pop(fid, None)
+
+        valid_base["_fig_ref"] = weakref.ref(fig_copy, _on_copy_gc)
+        with _I18N_FIG_REGISTRY_LOCK:
+            _prune_dead_i18n_fig_entries()
+            _I18N_FIG_BASE_REGISTRY[copy_id] = valid_base
+    return fig_copy
 
 
 def _compose_format_func(
@@ -1355,9 +1414,9 @@ def render_ui_lang_switcher(location: str = "top") -> str:
     help_txt = tr(
         "i18n.switcher_help",
         default=(
-            "100% offline UI & clinical report language switch (English, "
+            "100% offline UI & summary report language switch (English, "
             "Deutsch, 简体中文). Preserves all cached DSP results and "
-            "cross-language Snapshot compatibility."
+            "cross-language Session Snapshot compatibility."
         ),
         lang=cur_lang,
     )

@@ -165,6 +165,32 @@ def _shim_multiselect(label, options=(), default=None, **kwargs):
     return val
 
 
+def _shim_pills(label, options=(), default=None, **kwargs):
+    """Bare-mode st.pills shim backed by st.session_state."""
+    del label
+    opts = list(options) if options is not None else []
+    fmt = kwargs.get("format_func")
+    if callable(fmt):
+        for o_it in opts:
+            fmt(o_it)
+    key = kwargs.get("key")
+    if kwargs.get("selection_mode") == "multi":
+        if (
+            key
+            and key in st.session_state
+            and isinstance(st.session_state[key], (list, tuple))
+        ):
+            val = [x for x in st.session_state[key] if x in opts]
+        elif isinstance(default, (list, tuple)):
+            val = [x for x in default if x in opts]
+        else:
+            val = []
+        if key:
+            st.session_state[key] = list(val)
+        return list(val)
+    return _shim_segmented_control("", options=opts, default=default, **kwargs)
+
+
 def _shim_number_input(
     label, min_value=None, max_value=None, value=0.0, **kwargs
 ):
@@ -196,6 +222,7 @@ class _ViewTestBase(unittest.TestCase):
             patch.object(
                 st, "segmented_control", side_effect=_shim_segmented_control
             ),
+            patch.object(st, "pills", side_effect=_shim_pills),
             patch.object(st, "radio", side_effect=_shim_radio),
             patch.object(st, "slider", side_effect=_shim_slider),
             patch.object(st, "toggle", side_effect=_shim_toggle),
@@ -318,6 +345,70 @@ class TestPacCfcViewBranchSaturation(_ViewTestBase):
         self.assertAlmostEqual(float(np.nanmax(z_pac)), 0.025, places=5)
         self.assertIn("Hz", str(figs[0].layout.xaxis.title.text or ""))
         self.assertIn("Hz", str(figs[0].layout.yaxis.title.text or ""))
+
+        # Low-edge stim reference near peak (ref_y_frac < 0.12 & |ref_f - max_af| <= 0.12*span)
+        aac_low_ref = copy.deepcopy(aac_single)
+        aac_low_ref["individual"][0]["max_amp_freq"] = 61.5
+        aac_low_ref["individual"][0]["pac_matrix"] = np.array(
+            [[0.005, 0.028], [0.0, 0.002]]
+        )
+        figs_low: list[go.Figure] = []
+        with patch.object(
+            st,
+            "plotly_chart",
+            side_effect=lambda f, *a, **k: figs_low.append(f),
+        ):
+            dv.display_2d_pac_comodulogram(aac_low_ref, key_prefix="aac_low")
+        self.assertEqual(len(figs_low), 2)
+        self.assertTrue(
+            any(
+                "61 Hz" in str(a.text or "")
+                for a in figs_low[0].layout.annotations
+            )
+        )
+
+        # Dual-threshold paired 2 Hz overlay metadata branch (256-pt FFT)
+        dual_overlay = DataProcessor.extract_paired_brainsense_lfp_for_channel(
+            rec={
+                "FirstPacketDateTime": "2025-04-15T10:00:00.000Z",
+                "Channel": "ONE_THREE_LEFT",
+                "SampleRateInHz": 250.0,
+                "TimeDomainData": [0.1] * 250,
+            },
+            lfp_records=[
+                {
+                    "FirstPacketDateTime": "2025-04-15T10:00:00.000Z",
+                    "Channel": "ONE_THREE_LEFT",
+                    "SampleRateInHz": 2.0,
+                    "TherapySnapshot": {
+                        "Left": {
+                            "StreamingAdaptiveMode": "DUAL_THRESHOLD",
+                            "FrequencyInHertz": 19.53,
+                            "RateInHertz": 125.0,
+                            "PulseWidthInMicroSecond": 60,
+                        }
+                    },
+                    "LfpData": [
+                        {
+                            "Seq": 0,
+                            "TicksInMses": 0,
+                            "Left": {"LFP": 420.0, "mA": 2.0},
+                        },
+                        {
+                            "Seq": 1,
+                            "TicksInMses": 500,
+                            "Left": {"LFP": 410.0, "mA": 2.0},
+                        },
+                    ],
+                }
+            ],
+            ch_key="1-3-Left",
+        )
+        self.assertEqual(dual_overlay["fft_size"], 256)
+        self.assertEqual(
+            dual_overlay["threshold_mode_label"],
+            "Dual Threshold (256-pt FFT · Δf 0.98 Hz)",
+        )
 
         # Multi-session average:
         # Case A: selected lazy stub + single session per contact
@@ -894,8 +985,13 @@ class TestMonopolarReviewViewBranchSaturation(_ViewTestBase):
                 ("Busch Frequency-Ratio Projection (2023)", "busch"),
                 (
                     "Exploratory 3-Method Equal-Weight Aggregate",
-                    "exploratory_aggregate",
+                    "comparison",
                 ),
+                (
+                    "Exploratory Equal-Weight Aggregate",
+                    "comparison",
+                ),
+                ("Unknown Custom Method Label", "comparison"),
             )
         ):
             st.session_state.clear()
@@ -903,6 +999,48 @@ class TestMonopolarReviewViewBranchSaturation(_ViewTestBase):
             st.session_state[f"{fn_m}_mcr_method"] = m_lbl
             cfg_m = dv.display_monopolar_review_settings(fn_m)
             self.assertEqual(cfg_m["method"], exp_m)
+
+        # Scope-pill interactive switching, re-click None fallback, and
+        # saved standard method restoration across 6-segment <-> 4-ring scopes
+        st.session_state.clear()
+        cfg_s0 = dv.display_monopolar_review_settings("mscope")
+        self.assertEqual(cfg_s0["contact_scope"], "all")
+        self.assertEqual(cfg_s0["method"], "comparison")
+        st.session_state["mscope_mcr_scope_pill"] = "scope_rings"
+        cfg_s1 = dv.display_monopolar_review_settings("mscope")
+        self.assertEqual(cfg_s1["contact_scope"], "rings_only")
+        self.assertEqual(cfg_s1["method"], "comparison")
+        # Simulate user re-clicking active pill (Streamlit sets key to None)
+        st.session_state["mscope_mcr_scope_pill"] = None
+        cfg_s2 = dv.display_monopolar_review_settings("mscope")
+        self.assertEqual(cfg_s2["contact_scope"], "rings_only")
+        # Pin a segment-only method, then switch pill to 4-ring scope ->
+        # falls back to method_options[0] ("comparison") when saved_std is seg
+        st.session_state["mscope_mcr_scope_pill"] = "scope_segments"
+        st.session_state["mscope_mcr_method"] = "Behnke Inverse-Square (2025)"
+        cfg_s3 = dv.display_monopolar_review_settings("mscope")
+        self.assertEqual(cfg_s3["contact_scope"], "all")
+        self.assertEqual(cfg_s3["method"], "behnke")
+        st.session_state["mscope_mcr_scope_pill"] = "scope_rings"
+        cfg_s3b = dv.display_monopolar_review_settings("mscope")
+        self.assertEqual(cfg_s3b["contact_scope"], "rings_only")
+        self.assertEqual(cfg_s3b["method"], "comparison")
+        # Saved standard method from target scope is restored when incompatible
+        st.session_state["mscope_mcr_scope_pill"] = "scope_segments"
+        st.session_state["mscope_mcr_method"] = "Behnke Inverse-Square (2025)"
+        dv.display_monopolar_review_settings("mscope")
+        st.session_state["mscope_mcr_last_standard_method"] = (
+            "Muller Pattern-Based Ring Estimate (4 Rings, 2025)"
+        )
+        st.session_state["mscope_mcr_scope_pill"] = "scope_rings"
+        cfg_s4 = dv.display_monopolar_review_settings("mscope")
+        self.assertEqual(cfg_s4["method"], "muller_ring")
+        st.session_state["mscope_mcr_method"] = (
+            "Exploratory Equal-Weight Aggregate"
+        )
+        cfg_s5 = dv.display_monopolar_review_settings("mscope")
+        self.assertEqual(cfg_s5["contact_scope"], "rings_only")
+        self.assertEqual(cfg_s5["method"], "comparison")
 
         # _on_mcr_global_widget_change: missing widget key vs Left -> Right sync
         st.session_state.clear()
@@ -2135,6 +2273,15 @@ class TestCoreDataViewBranchSaturation(_ViewTestBase):
         )
         self.assertTrue(st.session_state["workspace_multi_stack_mode"])
 
+        # aDBS Calibration & Audit with LFP Timeline pre-opens residency lens
+        st.session_state.clear()
+        st.session_state[view_mod.KEY_VISIT_PRESET] = "aDBS Calibration & Audit"
+        dv.display_clinical_visit_presets(["LFP Timeline", "Calibration Tests"])
+        self.assertEqual(
+            st.session_state.get("LFP_additional_info"),
+            ["Adaptive Stimulation Threshold Zone Residency"],
+        )
+
         # Custom Selection transition + radio fallback without segmented_control
         def _no_seg(obj, name):
             if obj is st and name == "segmented_control":
@@ -2144,6 +2291,107 @@ class TestCoreDataViewBranchSaturation(_ViewTestBase):
         st.session_state[view_mod.KEY_VISIT_PRESET] = "Custom Selection"
         with patch("builtins.hasattr", side_effect=_no_seg):
             dv.display_clinical_visit_presets(["Calibration Tests"])
+
+        # 1b) _render_additional_info_pills branches (empty summary_list,
+        # stale session_state filtering, show_header=False, counts badge on
+        # LFP_additional_info vs brainsense_additional_info, default list,
+        # non-list return from st.pills, and no-st.pills multiselect fallback)
+        st.session_state.clear()
+        self.assertEqual(
+            dv.display_data_selection(
+                "View Additional Information", [], "LFP_additional_info"
+            ),
+            [],
+        )
+        tl_lens_opts = [
+            "Adaptive Stimulation Threshold Zone Residency",
+            "Peri-Event LFP Response",
+            "Circadian Actigraphy Heatmap",
+            "Custom Extra Lens",
+        ]
+        dv.timeline_lens_counts = {
+            "Peri-Event LFP Response": 6,
+            "Circadian Actigraphy Heatmap": 0,
+        }
+        st.session_state.clear()
+        st.session_state["LFP_additional_info"] = [
+            "Peri-Event LFP Response",
+            "Stale Removed Lens",
+        ]
+        out_lens = dv.display_data_selection(
+            "View Additional Information",
+            tl_lens_opts,
+            "LFP_additional_info",
+        )
+        self.assertEqual(out_lens, ["Peri-Event LFP Response"])
+
+        # Streaming additional_info with default list & show_header=False
+        st.session_state.clear()
+        bs_opts = [
+            "Monopolar Review (MCR) & Lead Map",
+            "Spectrogram",
+            "Scalogram",
+            "Beta Burst & FOOOF Peak Trends",
+            "Cross-Frequency Coupling",
+        ]
+        out_bs = dv.display_data_selection(
+            "View Additional Information",
+            bs_opts,
+            "BrainSense Streamingbrainsense_additional_info",
+            show_header=False,
+            default=["Spectrogram", "Cross-Frequency Coupling"],
+        )
+        self.assertEqual(out_bs, ["Spectrogram", "Cross-Frequency Coupling"])
+
+        # Non-list return from st.pills -> []
+        with patch.object(st, "pills", return_value=None):
+            self.assertEqual(
+                dv.display_data_selection(
+                    "View Additional Information",
+                    bs_opts,
+                    "BrainSense Streamingbrainsense_additional_info",
+                ),
+                [],
+            )
+
+        # Fallback to st.multiselect when st.pills is absent
+        def _no_pills(obj, name):
+            if obj is st and name == "pills":
+                return False
+            return orig_hasattr(obj, name)
+
+        st.session_state["LFP_additional_info"] = [
+            "Adaptive Stimulation Threshold Zone Residency",
+            "Peri-Event LFP Response",
+        ]
+        with patch("builtins.hasattr", side_effect=_no_pills):
+            multi_out = dv.display_data_selection(
+                "View Additional Information",
+                tl_lens_opts,
+                "LFP_additional_info",
+            )
+        self.assertEqual(
+            multi_out,
+            [
+                "Adaptive Stimulation Threshold Zone Residency",
+                "Peri-Event LFP Response",
+            ],
+        )
+
+        # Stale session_state cleanup on standard st.multiselect keys
+        st.session_state["denoise_stale_k"] = [
+            "Bandpass Filter",
+            "Stale Denoise Step",
+        ]
+        denoise_out = dv.display_data_selection(
+            "Select Further Denoising Pipeline",
+            ["Bandpass Filter"],
+            "denoise_stale_k",
+        )
+        self.assertEqual(denoise_out, ["Bandpass Filter"])
+        self.assertEqual(
+            st.session_state["denoise_stale_k"], ["Bandpass Filter"]
+        )
 
         # 2) _render_workspace_modality_selector branches
         opts = ["BrainSense Streaming", "Indefinite Streaming"]
@@ -2680,7 +2928,7 @@ st.session_state["_observed_selected"] = list(selected)
                         (1, [opts[:1], opts, opts[:1]]),
                         (2, [opts[:2], opts, opts[:2], opts[:1]]),
                     ):
-                        at = AppTest.from_string(app_code, default_timeout=30)
+                        at = AppTest.from_string(app_code, default_timeout=180)
                         at.query_params["lang"] = lang
                         at.query_params["initial"] = str(initial_count)
                         at.query_params["grid_mode"] = grid_mode

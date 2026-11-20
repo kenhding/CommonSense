@@ -35,7 +35,7 @@ Klinische Visualisierung, physikbasierte Artefaktsubtraktion und longitudinale A
   </div>
   <div>
     <span class="cs-spec-item__k">Signalverarbeitung</span>
-    <span class="cs-spec-item__v">PATS · PARRM · FOOOF · 3-Methoden-MCR</span>
+    <span class="cs-spec-item__v">PATS · PARRM · FOOOF · MCR v2.1 · Python/KI-SDK</span>
   </div>
 </div>
 
@@ -49,7 +49,7 @@ Klinische Visualisierung, physikbasierte Artefaktsubtraktion und longitudinale A
 
     ---
 
-    CommonSense vollständig offline auf Windows-, macOS- oder Linux-Klinikrechnern ohne Python-Einrichtung starten – inklusive Hinweisen zu SmartScreen und Gatekeeper.
+    CommonSense vollständig offline auf Windows-, macOS- oder Linux-Klinikrechnern starten oder als UI-freie `commonsense_dbs`-Python-Toolbox installieren.
 
     [:octicons-arrow-right-24: Installation & Start](getting-started/installation.md)
 
@@ -65,9 +65,17 @@ Klinische Visualisierung, physikbasierte Artefaktsubtraktion und longitudinale A
 
     ---
 
-    Klinische Workflows Schritt für Schritt – mit interaktiven Bedienelementen, eingesetzten Python-Bibliotheken, Berechnungsprinzipien und Primärliteratur.
+    Klinische Workflows Schritt für Schritt – mit interaktiven Bedienelementen, Parametertabellen, Berechnungsprinzipien und Primärliteratur.
 
     [:octicons-arrow-right-24: Benutzerhandbuch öffnen](clinical-manual/workspace-and-upload.md)
+
+-   **:material-code-braces: Python-Toolbox & Agenten-SDK (`commonsense_dbs`)**
+
+    ---
+
+    100 % aller DSP- und Klinik-Pipelines UI-frei in Jupyter, Kohorten-Skripten oder über `22` LLM-/MCP-Function-Calling-Tools ausführen.
+
+    [:octicons-arrow-right-24: Python-Toolbox & Agenten-SDK](technical/python-toolbox-and-api.md)
 
 -   **:material-function-variant: Signalphysik & Validierung**
 
@@ -90,7 +98,7 @@ Klinische Visualisierung, physikbasierte Artefaktsubtraktion und longitudinale A
 | **Signalprüfung & Artefaktbereinigung** | [`250 Hz` BrainSense™ Streaming & Artefaktbereinigung](clinical-manual/streaming-and-titration.md) | Entspricht ein Low-Beta-Peak echter neuronaler Aktivität oder einer linkspektoralen kardialen R-Zacken-Oberwelle (`PATS`) bzw. einem Timer-quantisierten Stimulationsalias (`PARRM`)? |
 | **Amplitudentitration & Biomarker** | [Dosis-Wirkung, Aperiodische (`1/f`-) & Peak-Anpassung & `PAC`](clinical-manual/streaming-and-titration.md) | Ab welcher `mA`-Stufe (I<sub>min</sub> bis I<sub>max</sub>) unterdrückt die Stimulation prolongierte Beta-Bursts (`>= 400 ms`) oder moduliert `1/f`-bereinigte Spitzen (`dB` über `1/f`, `FOOOF` / `specparam`) und die `2D PAC`? |
 | **Chronisches Heim-Monitoring & `aDBS`** | [Chronische LFP-Timeline & `aDBS`](clinical-manual/chronic-lfp-and-adbs.md) | Welcher Anteil der Wachzeit (`08:00–22:00`) entfällt auf den Bereich oberhalb, innerhalb oder unterhalb der **Oberen / Unteren LFP-Schwellen** (`UpperLfpThreshold` / `LowerLfpThreshold`)? Erfolgte zu Hause ein Wechsel auf `cDBS`? Wie reagiert das LFP nach Medikamenteneinnahme? |
-| **Elektrodensicherheit & Archivierung** | [Impedanzen, Snapshots & Berichte](clinical-manual/reports-and-accessibility.md) | Nähern sich Kontakte den Grenzen für Kabelbruch (`> 4.000 Ω`) oder Kurzschluss (`< 250 Ω`)? Export wiederladbarer `.json`-Snapshots, eigenständiger `.html`-Berichte oder `EN`/`DE`/`中文`-Parameterzusammenfassungen. |
+| **Elektrodensicherheit & Archivierung** | [Impedanzen, Snapshots & Zusammenfassende Berichte](clinical-manual/reports-and-accessibility.md) | Nähern sich Kontakte den Grenzen für Kabelbruch (`> 4.000 Ω`) oder Kurzschluss (`< 250 Ω`)? Export wiederladbarer `.json`-Sitzungs-Snapshots, eigenständiger `.html`-Zusammenfassungsberichte oder `EN`/`DE`/`中文`-Parameterzusammenfassungen. |
 
 ---
 
