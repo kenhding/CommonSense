@@ -572,6 +572,392 @@ class TestHeadlessBrowserMountAndLiveTraceE2E(unittest.TestCase):
             self.assertGreater(hdr_loaded["badgeWidth"], 20)
             self.assertLess(hdr_loaded["badgeTop"], hdr_loaded["subTop"])
 
+            # Switch to LFP Timeline and verify Plotly native layout.Shape
+            # legend toggle ("Adaptive DBS" hides & restores adbs_bg rects)
+            await cdp.eval_js(
+                """(() => {
+                    const btn = Array.from(document.querySelectorAll('button'))
+                        .find(b => (b.innerText || '').includes('LFP Timeline'));
+                    if (btn) btn.click();
+                })()"""
+            )
+            await self._wait_idle(cdp, "switch_lfp_timeline")
+
+            adbs_before = None
+            for _ in range(30):
+                adbs_before = await cdp.eval_js(
+                    """(() => {
+                        const gds = Array.from(
+                            document.querySelectorAll('.js-plotly-plot')
+                        );
+                        const gd = gds.find(
+                            el => el && el.layout
+                                && Array.isArray(el.layout.shapes)
+                                && el.layout.shapes.some(
+                                    s => s.legendgroup === 'adbs_bg'
+                                )
+                        );
+                        if (!gd) return null;
+                        const items = Array.from(
+                            gd.querySelectorAll('.legend .traces')
+                        );
+                        const adbsItem = items.find(
+                            t => (t.querySelector('.legendtext')?.textContent
+                                || '').trim() === 'Adaptive DBS'
+                        );
+                        if (!adbsItem) return null;
+                        adbsItem.scrollIntoView({
+                            behavior: 'instant', block: 'center'
+                        });
+                        const tg = adbsItem.querySelector('.legendtoggle')
+                            || adbsItem;
+                        const r = tg.getBoundingClientRect();
+                        if (r.width <= 0 || r.height <= 0) return null;
+                        const adbsShapes = gd.layout.shapes.filter(
+                            s => s.legendgroup === 'adbs_bg'
+                        );
+                        return {
+                            x: r.left + r.width / 2,
+                            y: r.top + r.height / 2,
+                            adbsCount: adbsShapes.length,
+                            allVisible: adbsShapes.every(
+                                s => s.visible !== 'legendonly'
+                            ),
+                            shapePaths: gd.querySelectorAll(
+                                '.shapelayer path'
+                            ).length,
+                        };
+                    })()"""
+                )
+                if adbs_before:
+                    break
+                await asyncio.sleep(0.25)
+            self.assertIsNotNone(adbs_before)
+            self.assertGreaterEqual(adbs_before["adbsCount"], 2, adbs_before)
+            self.assertTrue(adbs_before["allVisible"], adbs_before)
+            self.assertGreaterEqual(
+                adbs_before["shapePaths"],
+                adbs_before["adbsCount"],
+                adbs_before,
+            )
+
+            async def _read_adbs_shape_state() -> dict:
+                return await cdp.eval_js(
+                    """(() => {
+                        const gd = Array.from(
+                            document.querySelectorAll('.js-plotly-plot')
+                        ).find(
+                            el => el && el.layout
+                                && Array.isArray(el.layout.shapes)
+                                && el.layout.shapes.some(
+                                    s => s.legendgroup === 'adbs_bg'
+                                )
+                        );
+                        if (!gd) return {found: false};
+                        const adbsShapes = gd.layout.shapes.filter(
+                            s => s.legendgroup === 'adbs_bg'
+                        );
+                        return {
+                            found: true,
+                            allLegendOnly: adbsShapes.every(
+                                s => s.visible === 'legendonly'
+                            ),
+                            allVisible: adbsShapes.every(
+                                s => s.visible !== 'legendonly'
+                            ),
+                            shapePaths: gd.querySelectorAll(
+                                '.shapelayer path'
+                            ).length,
+                        };
+                    })()"""
+                )
+
+            await cdp.mouse_click(adbs_before["x"], adbs_before["y"])
+            await asyncio.sleep(0.35)
+            adbs_hidden = await _read_adbs_shape_state()
+            self.assertTrue(adbs_hidden["found"], adbs_hidden)
+            self.assertTrue(adbs_hidden["allLegendOnly"], adbs_hidden)
+            self.assertEqual(
+                adbs_hidden["shapePaths"],
+                adbs_before["shapePaths"] - adbs_before["adbsCount"],
+                (adbs_before, adbs_hidden),
+            )
+
+            await cdp.mouse_click(adbs_before["x"], adbs_before["y"])
+            await asyncio.sleep(0.35)
+            adbs_restored = await _read_adbs_shape_state()
+            self.assertTrue(adbs_restored["found"], adbs_restored)
+            self.assertTrue(adbs_restored["allVisible"], adbs_restored)
+            self.assertEqual(
+                adbs_restored["shapePaths"],
+                adbs_before["shapePaths"],
+                (adbs_before, adbs_restored),
+            )
+
+            # Open Threshold Residency & Output docked lens and verify Option A
+            # inline micro-KDE SVG, ordered Imin/Mid/Imax split, and ? tooltips
+            res_pill_pt = None
+            for _ in range(30):
+                res_pill_pt = await cdp.eval_js(
+                    """(() => {
+                        const groups = Array.from(
+                            document.querySelectorAll(
+                                '[class*="LFP_additional_info"], [data-testid="stButtonGroup"]'
+                            )
+                        );
+                        for (const grp of groups) {
+                            const btn = Array.from(
+                                grp.querySelectorAll('button')
+                            ).find(
+                                b => (b.textContent || '').includes(
+                                    'Threshold Residency'
+                                ) || (b.textContent || '').includes(
+                                    'Threshold Zone Residency'
+                                )
+                            );
+                            if (!btn) continue;
+                            btn.scrollIntoView({
+                                behavior: 'instant', block: 'center'
+                            });
+                            const r = btn.getBoundingClientRect();
+                            if (r.width > 0 && r.height > 0) {
+                                return {
+                                    x: r.left + r.width / 2,
+                                    y: r.top + r.height / 2,
+                                };
+                            }
+                        }
+                        return null;
+                    })()"""
+                )
+                if res_pill_pt:
+                    break
+                await asyncio.sleep(0.15)
+            self.assertIsNotNone(res_pill_pt)
+            await cdp.mouse_click(res_pill_pt["x"], res_pill_pt["y"])
+            await self._wait_idle(cdp, "open_residency_lens")
+            res_dom = None
+            for _ in range(25):
+                res_dom = await cdp.eval_js(
+                    """(() => {
+                        const bento = document.querySelector(
+                            '.dbs-residency-bento'
+                        );
+                        if (!bento) return null;
+                        bento.scrollIntoView({
+                            behavior: 'instant', block: 'center'
+                        });
+                        const svgs = Array.from(
+                            bento.querySelectorAll('svg.dbs-amp-kde-svg')
+                        );
+                        const qhelps = Array.from(
+                            bento.querySelectorAll('.dbs-qhelp')
+                        );
+                        const splits = Array.from(
+                            bento.querySelectorAll('.dbs-amp-rail-split')
+                        );
+                        return {
+                            svgCount: svgs.length,
+                            svgChildrenOk: svgs.every(
+                                s => {
+                                    const r = s.getBoundingClientRect();
+                                    const pl = s.querySelector('polyline');
+                                    return r.width > 40
+                                        && r.height >= 20
+                                        && Boolean(s.querySelector('rect'))
+                                        && Boolean(s.querySelector('path'))
+                                        && Boolean(pl)
+                                        && pl.getAttribute('vector-effect')
+                                            === 'non-scaling-stroke'
+                                        && Boolean(s.querySelector('line'));
+                                }
+                            ),
+                            splitCount: splits.length,
+                            qhelpCount: qhelps.length,
+                            qhelpTipsOk: qhelps.every(
+                                q => (q.getAttribute('data-tip') || '').length
+                                    > 20
+                                    && q.getAttribute('tabindex') === '0'
+                            ),
+                            hasOldPinning: bento.innerText.includes(
+                                'Imax / Imin Pinning'
+                            ),
+                        };
+                    })()"""
+                )
+                if res_dom and res_dom["svgCount"] >= 2:
+                    break
+                await asyncio.sleep(0.2)
+            self.assertIsNotNone(res_dom)
+            self.assertGreaterEqual(res_dom["svgCount"], 2, res_dom)
+            self.assertTrue(res_dom["svgChildrenOk"], res_dom)
+            self.assertGreaterEqual(res_dom["splitCount"], 2, res_dom)
+            self.assertGreaterEqual(res_dom["qhelpCount"], 8, res_dom)
+            self.assertTrue(res_dom["qhelpTipsOk"], res_dom)
+            self.assertFalse(res_dom["hasOldPinning"], res_dom)
+
+            # Verify live hover visibility AND strictly in-bounds tooltip
+            # geometry against both viewport and [data-testid="stMain"] across
+            # desktop (1280px, 1440px), narrow desktop (864px), and mobile (480px)
+            hover_pt = await cdp.eval_js(
+                """(() => {
+                    const q = document.querySelector(
+                        '.dbs-residency-bento .dbs-qhelp--center'
+                    );
+                    if (!q) return null;
+                    q.scrollIntoView({behavior: 'instant', block: 'center'});
+                    const r = q.getBoundingClientRect();
+                    return {x: r.left + r.width / 2, y: r.top + r.height / 2};
+                })()"""
+            )
+            self.assertIsNotNone(hover_pt)
+            await cdp.call(
+                "Input.dispatchMouseEvent",
+                {
+                    "type": "mouseMoved",
+                    "x": hover_pt["x"],
+                    "y": hover_pt["y"],
+                },
+            )
+            await asyncio.sleep(0.25)
+            hover_vis = await cdp.eval_js(
+                """(() => {
+                    const q = document.querySelector(
+                        '.dbs-residency-bento .dbs-qhelp--center'
+                    );
+                    if (!q) return null;
+                    const cs = window.getComputedStyle(q, '::after');
+                    return {
+                        opacity: cs.opacity,
+                        visibility: cs.visibility,
+                    };
+                })()"""
+            )
+            self.assertEqual(hover_vis["opacity"], "1", hover_vis)
+            self.assertEqual(hover_vis["visibility"], "visible", hover_vis)
+
+            async def _check_qhelp_bounds(vw_label: str) -> None:
+                bounds_res = await cdp.eval_js(
+                    """(() => {
+                        const vw = window.innerWidth;
+                        const mainEl = document.querySelector(
+                            '[data-testid="stMain"]'
+                        );
+                        const mr = mainEl
+                            ? mainEl.getBoundingClientRect()
+                            : {left: 0, right: vw};
+                        const minBound = Math.max(0, mr.left);
+                        const maxBound = Math.min(vw, mr.right);
+                        const qhelps = Array.from(
+                            document.querySelectorAll(
+                                '.dbs-residency-bento .dbs-qhelp'
+                            )
+                        );
+                        const failures = [];
+                        for (const q of qhelps) {
+                            const anc = q.closest(
+                                '.dbs-residency-amp-hdr, .dbs-residency-amp-cell'
+                            );
+                            if (!anc) {
+                                failures.push({cls: q.className, err: 'no_anc'});
+                                continue;
+                            }
+                            const ar = anc.getBoundingClientRect();
+                            const cs = window.getComputedStyle(q, '::after');
+                            const w = parseFloat(cs.width) || 0;
+                            const lRaw = cs.left;
+                            const rRaw = cs.right;
+                            const tf = cs.transform || '';
+                            let leftPx;
+                            let rightPx;
+                            if (tf && tf !== 'none' && lRaw !== 'auto') {
+                                leftPx = ar.left + parseFloat(lRaw) - w / 2;
+                                rightPx = leftPx + w;
+                            } else if (lRaw !== 'auto' && rRaw !== 'auto') {
+                                leftPx = ar.left + parseFloat(lRaw);
+                                rightPx = ar.right - parseFloat(rRaw);
+                            } else if (rRaw !== 'auto' && lRaw === 'auto') {
+                                rightPx = ar.right - parseFloat(rRaw);
+                                leftPx = rightPx - w;
+                            } else {
+                                leftPx = ar.left + (parseFloat(lRaw) || 0);
+                                rightPx = leftPx + w;
+                            }
+                            if (
+                                w < 80
+                                || leftPx < minBound - 1
+                                || rightPx > maxBound + 1
+                            ) {
+                                failures.push({
+                                    cls: q.className,
+                                    vw, minBound, maxBound,
+                                    w, leftPx, rightPx,
+                                    ancLeft: ar.left, ancRight: ar.right,
+                                });
+                            }
+                        }
+                        return {
+                            count: qhelps.length,
+                            vw,
+                            minBound,
+                            maxBound,
+                            failures,
+                        };
+                    })()"""
+                )
+                self.assertGreaterEqual(bounds_res["count"], 8, bounds_res)
+                self.assertEqual(
+                    bounds_res["failures"],
+                    [],
+                    f"Tooltip clipping at {vw_label}: {bounds_res}",
+                )
+
+            await _check_qhelp_bounds("desktop_1280px")
+            await cdp.call(
+                "Emulation.setDeviceMetricsOverride",
+                {
+                    "width": 864,
+                    "height": 960,
+                    "deviceScaleFactor": 1,
+                    "mobile": False,
+                },
+            )
+            await asyncio.sleep(0.25)
+            await _check_qhelp_bounds("desktop_narrow_864px")
+            await cdp.call(
+                "Emulation.setDeviceMetricsOverride",
+                {
+                    "width": 480,
+                    "height": 960,
+                    "deviceScaleFactor": 1,
+                    "mobile": True,
+                },
+            )
+            await asyncio.sleep(0.25)
+            await _check_qhelp_bounds("mobile_480px")
+            await cdp.call(
+                "Emulation.setDeviceMetricsOverride",
+                {
+                    "width": 1440,
+                    "height": 960,
+                    "deviceScaleFactor": 1,
+                    "mobile": False,
+                },
+            )
+            await asyncio.sleep(0.25)
+            await _check_qhelp_bounds("desktop_1440px")
+            await cdp.call(
+                "Emulation.setDeviceMetricsOverride",
+                {
+                    "width": 1280,
+                    "height": 880,
+                    "deviceScaleFactor": 2,
+                    "mobile": False,
+                },
+            )
+            await asyncio.sleep(0.2)
+            await cdp.save_png(shot_dir / "residency_micro_kde.png")
+
             # Switch to BrainSense Streaming & select first 2 recordings
             await cdp.eval_js(
                 """(() => {

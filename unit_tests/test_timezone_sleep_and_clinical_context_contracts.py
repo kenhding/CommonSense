@@ -10872,7 +10872,8 @@ class TestExceptionOnlySignalPatternAndReferenceOverlayContracts(
             res_fc, colorblind_safe=False
         )
         self.assertIn("Minimal mA modulation observed", html_fc)
-        self.assertIn("100.0% between limits (Δ 0.00 mA)", html_fc)
+        self.assertIn("Flat / minimal variation (Δ 0.00 mA)", html_fc)
+        self.assertIn("Mid <b>100.0%</b>", html_fc)
         self.assertNotIn("actively modulating", html_fc)
 
         # Dual->Single threshold reprogramming & open-loop Lower=0.0 never drop
@@ -12224,7 +12225,41 @@ class TestExceptionOnlySignalPatternAndReferenceOverlayContracts(
                 "hardware thresholds for that hemisphere (enter > 0 a.u. "
                 "for a custom reference cutoff)."
             ),
-            "100.0% between limits (Δ 0.00 mA)",
+            "Flat / minimal variation (Δ 0.00 mA)",
+            "Awake mA Distribution",
+            "Mid",
+            "24h: Imin 10.0% · Mid 20.0% · Imax 70.0%",
+            (
+                "Summarizes delivered stimulation current (mA) across "
+                "10-minute timeline bins against the programmed "
+                "Imin–Imax window when configured."
+            ),
+            (
+                "Average daytime stimulation current across awake bins. "
+                "Awake range 2.50–4.00 mA (P25 3.10 · Med 3.80 · P75 4.00 mA)."
+            ),
+            (
+                "Average daytime stimulation current across 10-minute "
+                "awake bins (with 24h reference below)."
+            ),
+            (
+                "Density of daytime 10-min mean mA from Imin (left) to "
+                "Imax (right); dashed vertical line marks median. Imin / "
+                "Imax count bins within tolerance τ = max(0.05 mA, 5% of "
+                "span) of either rail; Mid is the remaining interior "
+                "share between rails (10-min averages may include rapid "
+                "transient swings)."
+            ),
+            (
+                "Observed min–max daytime stimulation current across "
+                "10-minute awake bins (no hardware Imin / Imax bounds "
+                "configured)."
+            ),
+            (
+                "Percent change in mean stimulation current from awake to "
+                "sleep window: 100 × (Night − Awake) / Awake. Negative values "
+                "indicate lower nocturnal output."
+            ),
             (
                 "No daytime awake samples (08:00–22:00) in selected window "
                 "— daytime summary is unavailable (nocturnal bins only)."
@@ -12245,6 +12280,225 @@ class TestExceptionOnlySignalPatternAndReferenceOverlayContracts(
         self.assertNotIn(
             "闭环", tr_text("Stimulation Output Coupling (mA)", lang="zh")
         )
+
+    def test_d348_shape_legendgroup_and_residency_micro_kde_qhelp_contracts(
+        self,
+    ) -> None:
+        """Verify Plotly shape legendgroups, O(N) micro-KDE, and ? tooltips."""
+        import math
+        from view import DataView as _DV
+
+        # 1. Timeline Plotly native layout.Shape legendgroup binding:
+        #    both subplot & single-hemisphere modes + collapsed gaps.
+        dts = [f"2026-02-01T{h:02d}:00:00Z" for h in range(8, 14)] + [
+            f"2026-02-05T{h:02d}:00:00Z" for h in range(8, 14)
+        ]
+        n = len(dts)
+        tl_adbs_gap = [
+            {
+                "Hemisphere": "Left",
+                "DateTime": dts,
+                "LFP": [600.0 + 30.0 * i for i in range(n)],
+                "Amplitude": [2.5, 2.7, 3.2, 3.8, 4.0, 4.0] * 2,
+                "UpperLfpThresholdSequence": [800.0] * n,
+                "LowerLfpThresholdSequence": [400.0] * n,
+                "UpperAmpLimitSequence": [4.0] * n,
+                "LowerAmpLimitSequence": [2.5] * n,
+                "AdaptiveModeSequence": ["DUAL_THRESHOLD_DIRECT"] * n,
+                "adaptive_stamp": [
+                    {"adaptive": True, "start": dts[0], "end": dts[5]},
+                    {"adaptive": True, "start": dts[6], "end": dts[-1]},
+                ],
+                "MonitorFrequencySequence": [16.6] * 6 + [18.5] * 6,
+            }
+        ]
+        dv = _DV()
+        for use_sp in (True, False):
+            fig = dv.display_lfp_trend_logs(
+                tl_adbs_gap,
+                use_subplots=use_sp,
+                collapse_gaps=True,
+                show_legend=True,
+                chart_key=f"test_d348_shape_lg_{use_sp}",
+                render_chart=False,
+            )
+            self.assertIsNotNone(fig)
+            adbs_traces = [tr for tr in fig.data if tr.name == "Adaptive DBS"]
+            self.assertEqual(len(adbs_traces), 1)
+            self.assertEqual(adbs_traces[0].legendgroup, "adbs_bg")
+            self.assertTrue(adbs_traces[0].showlegend)
+
+            adbs_shapes = [
+                sh
+                for sh in (fig.layout.shapes or [])
+                if sh.legendgroup == "adbs_bg"
+            ]
+            self.assertGreaterEqual(len(adbs_shapes), 2 if use_sp else 1)
+            for sh in adbs_shapes:
+                self.assertEqual(sh.type, "rect")
+                self.assertFalse(sh.showlegend)
+
+            gap_traces = [
+                tr for tr in fig.data if tr.name == "Unrecorded Interval"
+            ]
+            self.assertEqual(len(gap_traces), 1)
+            self.assertEqual(gap_traces[0].legendgroup, "unrecorded_gap")
+            gap_shapes = [
+                sh
+                for sh in (fig.layout.shapes or [])
+                if sh.legendgroup == "unrecorded_gap"
+            ]
+            self.assertGreaterEqual(len(gap_shapes), 3)
+            for sh in gap_shapes:
+                self.assertFalse(sh.showlegend)
+
+            # Sensing-frequency change divider lines remain ungrouped
+            if use_sp:
+                ungrp_lines = [
+                    sh
+                    for sh in (fig.layout.shapes or [])
+                    if sh.type == "line" and not sh.legendgroup
+                ]
+                self.assertGreaterEqual(len(ungrp_lines), 1)
+
+        # 2. DSP micro-KDE & quartile metrics on normal, reprogrammed,
+        #    nocturnal-only, and open-loop datasets.
+        res_ok = TimelineProcessor.compute_threshold_zone_residency(
+            tl_adbs_gap, explicit_window=True
+        )["hemispheres"]["Left"]
+        ac_ok = res_ok["amp_coupling"]
+        self.assertEqual(len(ac_ok["awake_kde_density"]), 25)
+        self.assertTrue(
+            all(
+                math.isfinite(v) and 0.0 <= v <= 1.0
+                for v in ac_ok["awake_kde_density"]
+            )
+        )
+        self.assertAlmostEqual(max(ac_ok["awake_kde_density"]), 1.0, places=3)
+        self.assertIsNotNone(ac_ok["awake_p25_ma"])
+        self.assertIsNotNone(ac_ok["awake_p75_ma"])
+        self.assertIsNotNone(ac_ok["kde_rail_frac"])
+        self.assertIsNotNone(ac_ok["awake_norm_median"])
+        self.assertIsNotNone(ac_ok["all_24h_pct_modulating"])
+
+        # Reprogrammed limits normalize each sample to contemporaneous limits
+        tl_reprog = [
+            {
+                "Hemisphere": "Left",
+                "DateTime": dts,
+                "LFP": [650.0] * n,
+                "Amplitude": [3.5] * 6 + [4.0] * 6,
+                "UpperLfpThresholdSequence": [800.0] * n,
+                "LowerLfpThresholdSequence": [400.0] * n,
+                "UpperAmpLimitSequence": [3.5] * 6 + [4.0] * 6,
+                "LowerAmpLimitSequence": [2.0] * 6 + [2.5] * 6,
+                "AdaptiveModeSequence": ["DUAL_THRESHOLD_DIRECT"] * n,
+            }
+        ]
+        res_rep = TimelineProcessor.compute_threshold_zone_residency(
+            tl_reprog, explicit_window=True
+        )["hemispheres"]
+        ac_rep = res_rep["Left"]["amp_coupling"]
+        self.assertTrue(ac_rep["limits_reprogrammed"])
+        self.assertEqual(ac_rep["awake_pct_at_imax"], 100.0)
+        self.assertAlmostEqual(ac_rep["awake_norm_median"], 1.0, places=3)
+        self.assertEqual(ac_rep["awake_kde_density"][-1], 1.0)
+        html_rep = _DV._build_bilateral_residency_html(
+            res_rep, colorblind_safe=False
+        )
+        self.assertIn("I<sub>min</sub>(t)", html_rep)
+        self.assertIn("I<sub>max</sub>(t)", html_rep)
+        self.assertIn("dbs-amp-kde-svg", html_rep)
+
+        # 3. Direct unit checks for _build_amp_micro_kde_svg & _build_qhelp_badge
+        self.assertEqual(_DV._build_amp_micro_kde_svg(None, 0.05, 0.5), "")
+        self.assertEqual(_DV._build_amp_micro_kde_svg([0.5], 0.05, 0.5), "")
+        self.assertEqual(
+            _DV._build_amp_micro_kde_svg([float("nan"), 0.5], 0.05, 0.5), ""
+        )
+        svg_no_med = _DV._build_amp_micro_kde_svg(
+            [0.2, 0.8, 1.0, 0.4], None, None, colorblind_safe=False
+        )
+        self.assertIn('class="dbs-amp-kde-svg"', svg_no_med)
+        self.assertIn("#0F766E", svg_no_med)
+        self.assertNotIn('stroke="#0F172A"', svg_no_med)
+        svg_cvd = _DV._build_amp_micro_kde_svg(
+            [0.1, 0.9, 1.0, 0.3], 0.1, 0.6, colorblind_safe=True
+        )
+        self.assertIn("#0072B2", svg_cvd)
+        self.assertIn('stroke="#0F172A"', svg_cvd)
+        self.assertIn('vector-effect="non-scaling-stroke"', svg_cvd)
+
+        q_badge = _DV._build_qhelp_badge('Test "quote" <tag>', align="center")
+        self.assertIn("dbs-qhelp--center", q_badge)
+        self.assertIn('tabindex="0"', q_badge)
+        self.assertIn("&quot;quote&quot;", q_badge)
+        self.assertIn("&lt;tag&gt;", q_badge)
+        q_bad_align = _DV._build_qhelp_badge("Fallback", align="injected")
+        self.assertIn("dbs-qhelp--left", q_bad_align)
+        self.assertNotIn("injected", q_bad_align)
+
+        # 4. Option A Residency HTML: left-to-right Imin · Mid · Imax,
+        #    ? hover badges, and no-awake 24h fallback.
+        html_ok = _DV._build_bilateral_residency_html(
+            {"Left": res_ok}, colorblind_safe=False
+        )
+        self.assertIn("Awake mA Distribution", html_ok)
+        self.assertIn("dbs-amp-kde-svg", html_ok)
+        self.assertIn("dbs-qhelp--hdr", html_ok)
+        self.assertIn("dbs-qhelp--left", html_ok)
+        self.assertIn("dbs-qhelp--center", html_ok)
+        self.assertIn("dbs-qhelp--right", html_ok)
+        self.assertLess(
+            html_ok.index("dbs-amp-rail-dot--imin"),
+            html_ok.index("dbs-amp-rail-dot--mid"),
+        )
+        self.assertLess(
+            html_ok.index("dbs-amp-rail-dot--mid"),
+            html_ok.index("dbs-amp-rail-dot--imax"),
+        )
+        self.assertNotIn("Imax / Imin Pinning", html_ok)
+
+        # Nocturnal-only hardware-limits fallback shows 24h Imin · Mid · Imax
+        tl_night_only = [
+            {
+                "Hemisphere": "Left",
+                "DateTime": [f"2026-02-01T{h:02d}:00:00Z" for h in range(1, 6)],
+                "LFP": [300.0] * 5,
+                "Amplitude": [2.5, 2.5, 3.2, 4.0, 4.0],
+                "UpperLfpThresholdSequence": [800.0] * 5,
+                "LowerLfpThresholdSequence": [400.0] * 5,
+                "UpperAmpLimitSequence": [4.0] * 5,
+                "LowerAmpLimitSequence": [2.5] * 5,
+                "AdaptiveModeSequence": ["DUAL_THRESHOLD_DIRECT"] * 5,
+            }
+        ]
+        res_no = TimelineProcessor.compute_threshold_zone_residency(
+            tl_night_only, explicit_window=True
+        )["hemispheres"]
+        self.assertEqual(
+            res_no["Left"]["amp_coupling"]["awake_kde_density"], []
+        )
+        html_no = _DV._build_bilateral_residency_html(
+            res_no, colorblind_safe=False
+        )
+        self.assertIn("24h: I<sub>min</sub>", html_no)
+        self.assertIn("Mid", html_no)
+        self.assertIn("I<sub>max</sub>", html_no)
+        res_no_legacy = {
+            "Left": {
+                **res_no["Left"],
+                "amp_coupling": {
+                    k: v
+                    for k, v in res_no["Left"]["amp_coupling"].items()
+                    if k != "all_24h_pct_modulating"
+                },
+            }
+        }
+        html_no_leg = _DV._build_bilateral_residency_html(
+            res_no_legacy, colorblind_safe=False
+        )
+        self.assertIn("24h: I<sub>min</sub>", html_no_leg)
 
 
 if __name__ == "__main__":

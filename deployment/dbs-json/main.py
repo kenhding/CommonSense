@@ -15102,6 +15102,8 @@ class TimelineProcessor(SignalPrimitivesMixin):
                 "n_amp_sleep": 0,
                 "awake_mean_ma": None,
                 "awake_median_ma": None,
+                "awake_p25_ma": None,
+                "awake_p75_ma": None,
                 "awake_min_ma": None,
                 "awake_max_ma": None,
                 "awake_span_ma": None,
@@ -15123,6 +15125,10 @@ class TimelineProcessor(SignalPrimitivesMixin):
                 "awake_pct_modulating": None,
                 "all_24h_pct_at_imax": None,
                 "all_24h_pct_at_imin": None,
+                "all_24h_pct_modulating": None,
+                "awake_kde_density": [],
+                "kde_rail_frac": None,
+                "awake_norm_median": None,
                 "latch_state": "unavailable",
                 "coupling_note": "",
             }
@@ -15140,6 +15146,12 @@ class TimelineProcessor(SignalPrimitivesMixin):
             awake_median_ma: float | None = round(
                 float(np.median(amp_awake)), 2
             )
+            awake_p25_ma: float | None = round(
+                float(np.percentile(amp_awake, 25)), 2
+            )
+            awake_p75_ma: float | None = round(
+                float(np.percentile(amp_awake, 75)), 2
+            )
             awake_min_ma: float | None = round(float(np.min(amp_awake)), 2)
             awake_max_ma: float | None = round(float(np.max(amp_awake)), 2)
             awake_span_ma: float | None = round(
@@ -15149,6 +15161,8 @@ class TimelineProcessor(SignalPrimitivesMixin):
             raw_awake_mean = 0.0
             awake_mean_ma = None
             awake_median_ma = None
+            awake_p25_ma = None
+            awake_p75_ma = None
             awake_min_ma = None
             awake_max_ma = None
             awake_span_ma = None
@@ -15209,11 +15223,12 @@ class TimelineProcessor(SignalPrimitivesMixin):
             tol_24 = np.maximum(0.05, 0.05 * (u_24 - l_24))
             at_max_24 = a_24 >= (u_24 - tol_24)
             at_min_24 = (~at_max_24) & (a_24 <= (l_24 + tol_24))
-            all_24h_pct_at_imax: float | None = round(
-                float(100.0 * np.mean(at_max_24)), 1
-            )
-            all_24h_pct_at_imin: float | None = round(
-                float(100.0 * np.mean(at_min_24)), 1
+            pct_max_24 = round(float(100.0 * np.mean(at_max_24)), 1)
+            pct_min_24 = round(float(100.0 * np.mean(at_min_24)), 1)
+            all_24h_pct_at_imax: float | None = pct_max_24
+            all_24h_pct_at_imin: float | None = pct_min_24
+            all_24h_pct_modulating: float | None = round(
+                max(0.0, 100.0 - pct_max_24 - pct_min_24), 1
             )
 
             lim_aw_m = lim_valid_m & v_awake
@@ -15221,7 +15236,8 @@ class TimelineProcessor(SignalPrimitivesMixin):
                 a_aw = v_amp[lim_aw_m]
                 u_aw = u_amp_col[lim_aw_m]
                 l_aw = l_amp_col[lim_aw_m]
-                tol_aw = np.maximum(0.05, 0.05 * (u_aw - l_aw))
+                span_aw = u_aw - l_aw
+                tol_aw = np.maximum(0.05, 0.05 * span_aw)
                 at_max_aw = a_aw >= (u_aw - tol_aw)
                 at_min_aw = (~at_max_aw) & (a_aw <= (l_aw + tol_aw))
                 pct_max_aw = round(float(100.0 * np.mean(at_max_aw)), 1)
@@ -15231,10 +15247,41 @@ class TimelineProcessor(SignalPrimitivesMixin):
                 awake_pct_modulating: float | None = round(
                     max(0.0, 100.0 - pct_max_aw - pct_min_aw), 1
                 )
+                u_pos = np.clip((a_aw - l_aw) / span_aw, 0.0, 1.0)
+                bw_u = float(
+                    np.clip(
+                        1.06 * float(np.std(u_pos)) * (len(u_pos) ** -0.2),
+                        0.045,
+                        0.14,
+                    )
+                )
+                hist_w, _ = np.histogram(
+                    u_pos,
+                    bins=49,
+                    range=(-1.0 / 96.0, 1.0 + 1.0 / 96.0),
+                )
+                bin_x = np.linspace(0.0, 1.0, 49)
+                kde_grid = np.linspace(0.0, 1.0, 25)
+                diff = (kde_grid[:, None] - bin_x[None, :]) / bw_u
+                raw_kde = np.exp(-0.5 * (diff * diff)) @ hist_w.astype(float)
+                peak_kde = float(np.max(raw_kde))
+                awake_kde_density: list[float] = [
+                    round(float(v / peak_kde), 3) for v in raw_kde
+                ]
+                kde_rail_frac: float | None = round(
+                    float(np.clip(np.median(tol_aw / span_aw), 0.05, 0.45)),
+                    3,
+                )
+                awake_norm_median: float | None = round(
+                    float(np.median(u_pos)), 3
+                )
             else:
                 awake_pct_at_imax = None
                 awake_pct_at_imin = None
                 awake_pct_modulating = None
+                awake_kde_density = []
+                kde_rail_frac = None
+                awake_norm_median = None
         else:
             limits_source = "none"
             lower_limit_ma = None
@@ -15249,6 +15296,10 @@ class TimelineProcessor(SignalPrimitivesMixin):
             awake_pct_modulating = None
             all_24h_pct_at_imax = None
             all_24h_pct_at_imin = None
+            all_24h_pct_modulating = None
+            awake_kde_density = []
+            kde_rail_frac = None
+            awake_norm_median = None
 
         hold_ref = (
             contemp_awake
@@ -15301,6 +15352,8 @@ class TimelineProcessor(SignalPrimitivesMixin):
             "n_amp_sleep": n_amp_sleep,
             "awake_mean_ma": awake_mean_ma,
             "awake_median_ma": awake_median_ma,
+            "awake_p25_ma": awake_p25_ma,
+            "awake_p75_ma": awake_p75_ma,
             "awake_min_ma": awake_min_ma,
             "awake_max_ma": awake_max_ma,
             "awake_span_ma": awake_span_ma,
@@ -15322,6 +15375,10 @@ class TimelineProcessor(SignalPrimitivesMixin):
             "awake_pct_modulating": awake_pct_modulating,
             "all_24h_pct_at_imax": all_24h_pct_at_imax,
             "all_24h_pct_at_imin": all_24h_pct_at_imin,
+            "all_24h_pct_modulating": all_24h_pct_modulating,
+            "awake_kde_density": awake_kde_density,
+            "kde_rail_frac": kde_rail_frac,
+            "awake_norm_median": awake_norm_median,
             "latch_state": latch_state,
             "coupling_note": coupling_note,
         }
@@ -39724,7 +39781,7 @@ class TimelineViewMixin(ViewMixinHost):
         active_style = get_active_plot_style(st.session_state)
         cb_safe_cache = is_colorblind_safe_active()
         fig_cache_key = (
-            "v16_clinical_timeline_palette",
+            "v17_clinical_timeline_shape_legendgroup",
             base_data_key,
             len(plotting_data),
             use_subplots,
@@ -40412,6 +40469,8 @@ class TimelineViewMixin(ViewMixinHost):
                                 opacity=1.0,
                                 layer="below",
                                 line=dict(width=0),
+                                legendgroup="adbs_bg",
+                                showlegend=False,
                             )
                         )
                         adaptive_shapes.append(
@@ -40429,6 +40488,8 @@ class TimelineViewMixin(ViewMixinHost):
                                 opacity=1.0,
                                 layer="below",
                                 line=dict(width=0),
+                                legendgroup="adbs_bg",
+                                showlegend=False,
                             )
                         )
                         if not adaptive_legend_added and show_legend:
@@ -40438,6 +40499,7 @@ class TimelineViewMixin(ViewMixinHost):
                                     y=[None],
                                     mode="markers",
                                     name="Adaptive DBS",
+                                    legendgroup="adbs_bg",
                                     legendrank=50,
                                     marker=dict(
                                         symbol="square",
@@ -40652,6 +40714,8 @@ class TimelineViewMixin(ViewMixinHost):
                                 opacity=1.0,
                                 layer="below",
                                 line=dict(width=0),
+                                legendgroup="adbs_bg",
+                                showlegend=False,
                             )
                         )
                         if not adaptive_legend_added and show_legend:
@@ -40661,6 +40725,7 @@ class TimelineViewMixin(ViewMixinHost):
                                     y=[None],
                                     mode="markers",
                                     name="Adaptive DBS",
+                                    legendgroup="adbs_bg",
                                     legendrank=50,
                                     marker=dict(
                                         symbol="square",
@@ -40706,6 +40771,8 @@ class TimelineViewMixin(ViewMixinHost):
                             layer="below",
                             fillcolor="rgba(241, 245, 249, 0.86)",
                             line=dict(width=0),
+                            legendgroup="unrecorded_gap",
+                            showlegend=False,
                         )
                     )
                     for b_iso in (g_start_iso, g_end_iso):
@@ -40724,6 +40791,8 @@ class TimelineViewMixin(ViewMixinHost):
                                     width=1.2,
                                     dash="dash",
                                 ),
+                                legendgroup="unrecorded_gap",
+                                showlegend=False,
                             )
                         )
             if gap_spans and show_legend:
@@ -40732,6 +40801,7 @@ class TimelineViewMixin(ViewMixinHost):
                     y=[None],
                     mode="markers",
                     name="Unrecorded Interval",
+                    legendgroup="unrecorded_gap",
                     legendrank=55,
                     marker=dict(
                         symbol="square",
@@ -41210,7 +41280,119 @@ class TimelineViewMixin(ViewMixinHost):
         }
 
     @staticmethod
-    def _build_amp_coupling_html(h_info: dict, ui_frags: dict[str, str]) -> str:
+    def _build_qhelp_badge(tip_text: str, align: str = "left") -> str:
+        """Render an accessible CSS hover/focus `?` info badge."""
+        align_cls = (
+            align if align in ("hdr", "left", "center", "right") else "left"
+        )
+        esc_tip = html.escape(tip_text, quote=True)
+        return (
+            f'<span class="dbs-qhelp dbs-qhelp--{align_cls}" '
+            f'tabindex="0" role="note" aria-label="{esc_tip}" '
+            f'data-tip="{esc_tip}">?</span>'
+        )
+
+    @staticmethod
+    def _build_amp_micro_kde_svg(
+        density: list[float] | tuple[float, ...] | None,
+        rail_frac: float | None,
+        norm_med: float | None,
+        *,
+        colorblind_safe: bool = False,
+    ) -> str:
+        """Render a compact inline SVG micro-KDE over [Imin(t), Imax(t)]."""
+        vals = (
+            [
+                min(1.0, max(0.0, fv))
+                for fv in (finite_float_val(d) for d in density)
+                if fv is not None
+            ]
+            if isinstance(density, (list, tuple))
+            else []
+        )
+        if len(vals) < 2:
+            return ""
+        pad_x = 2.0
+        base_y = 24.0
+        plot_w = 136.0
+        plot_h = 21.0
+        rf_raw = finite_float_val(rail_frac)
+        rf = min(0.45, max(0.05, 0.05 if rf_raw is None else rf_raw))
+        rail_w = rf * plot_w
+        left_rail_x = pad_x + rail_w
+        right_rail_x = pad_x + plot_w - rail_w
+        if colorblind_safe:
+            imin_fill = "rgba(86,180,233,0.22)"
+            imax_fill = "rgba(213,94,0,0.18)"
+            curve_stroke = "#0072B2"
+            curve_fill = "rgba(0,114,178,0.20)"
+        else:
+            imin_fill = "rgba(14,165,233,0.16)"
+            imax_fill = "rgba(245,158,11,0.18)"
+            curve_stroke = "#0F766E"
+            curve_fill = "rgba(15,118,110,0.20)"
+
+        n_pts = len(vals)
+        coords = [
+            (
+                pad_x + (idx / (n_pts - 1)) * plot_w,
+                base_y - y_norm * plot_h,
+            )
+            for idx, y_norm in enumerate(vals)
+        ]
+        poly_pts = " ".join(f"{px:.1f},{py:.1f}" for px, py in coords)
+        area_d = (
+            f"M {pad_x:.1f} {base_y:.1f} "
+            + " ".join(f"L {px:.1f} {py:.1f}" for px, py in coords)
+            + f" L {pad_x + plot_w:.1f} {base_y:.1f} Z"
+        )
+        med_f = finite_float_val(norm_med)
+        if med_f is not None:
+            med_x = pad_x + min(1.0, max(0.0, med_f)) * plot_w
+            med_line = (
+                f'<line x1="{med_x:.1f}" y1="2" x2="{med_x:.1f}" y2="24" '
+                'stroke="#0F172A" stroke-width="1.2" '
+                'stroke-dasharray="2.2,1.6" '
+                'vector-effect="non-scaling-stroke"/>'
+            )
+        else:
+            med_line = ""
+
+        return (
+            '<svg class="dbs-amp-kde-svg" viewBox="0 0 140 26" '
+            'preserveAspectRatio="none" aria-hidden="true">'
+            f'<rect x="{pad_x:.1f}" y="2" width="{rail_w:.1f}" height="22" '
+            f'fill="{imin_fill}"/>'
+            f'<rect x="{right_rail_x:.1f}" y="2" width="{rail_w:.1f}" '
+            f'height="22" fill="{imax_fill}"/>'
+            f'<line x1="{left_rail_x:.1f}" y1="2" '
+            f'x2="{left_rail_x:.1f}" y2="24" stroke="#94A3B8" '
+            'stroke-width="0.7" stroke-dasharray="2,1.5" '
+            'vector-effect="non-scaling-stroke"/>'
+            f'<line x1="{right_rail_x:.1f}" y1="2" '
+            f'x2="{right_rail_x:.1f}" y2="24" stroke="#94A3B8" '
+            'stroke-width="0.7" stroke-dasharray="2,1.5" '
+            'vector-effect="non-scaling-stroke"/>'
+            f'<path d="{area_d}" fill="{curve_fill}"/>'
+            f'<polyline fill="none" stroke="{curve_stroke}" '
+            f'stroke-width="1.5" stroke-linejoin="round" '
+            'stroke-linecap="round" vector-effect="non-scaling-stroke" '
+            f'points="{poly_pts}"/>'
+            f"{med_line}"
+            '<line x1="2" y1="24" x2="138" y2="24" '
+            'stroke="#CBD5E1" stroke-width="0.9" '
+            'vector-effect="non-scaling-stroke"/>'
+            "</svg>"
+        )
+
+    @classmethod
+    def _build_amp_coupling_html(
+        cls,
+        h_info: dict,
+        ui_frags: dict[str, str],
+        *,
+        colorblind_safe: bool = False,
+    ) -> str:
         """Render the 3-metric Stimulation Output Coupling (mA) strip."""
         raw_ac = h_info.get("amp_coupling")
         amp_c = raw_ac if isinstance(raw_ac, dict) else {}
@@ -41218,6 +41400,14 @@ class TimelineViewMixin(ViewMixinHost):
             return ""
 
         amp_hdr_txt = html.escape(tr_text("Stimulation Output Coupling (mA)"))
+        amp_hdr_qhelp = cls._build_qhelp_badge(
+            tr_text(
+                "Summarizes delivered stimulation current (mA) across "
+                "10-minute timeline bins against the programmed "
+                "Imin–Imax window when configured."
+            ),
+            align="hdr",
+        )
         lim_src = str(amp_c.get("limits_source") or "none")
         lo_lim = amp_c.get("lower_limit_ma")
         up_lim = amp_c.get("upper_limit_ma")
@@ -41225,11 +41415,25 @@ class TimelineViewMixin(ViewMixinHost):
         is_reprog_lim = bool(
             amp_c.get("limits_reprogrammed") and len(limit_epochs) >= 2
         )
-        if (
-            lim_src == "hardware_limits"
-            and lo_lim is not None
-            and up_lim is not None
-        ):
+        lo_lim_f = (
+            float(lo_lim)
+            if (
+                lim_src == "hardware_limits"
+                and lo_lim is not None
+                and up_lim is not None
+            )
+            else None
+        )
+        up_lim_f = (
+            float(up_lim)
+            if (
+                lim_src == "hardware_limits"
+                and lo_lim is not None
+                and up_lim is not None
+            )
+            else None
+        )
+        if lo_lim_f is not None and up_lim_f is not None:
             lim_badge_cls = "dbs-residency-amp-lim-badge"
             if is_reprog_lim:
                 lo_seq: list[float] = []
@@ -41245,9 +41449,7 @@ class TimelineViewMixin(ViewMixinHost):
                 hi_s = " → ".join(f"{v:.2f}" for v in hi_seq)
                 lim_raw = f"Imin {lo_s} · Imax {hi_s} mA"
             else:
-                lim_raw = (
-                    f"Imin {float(lo_lim):.2f} – Imax {float(up_lim):.2f} mA"
-                )
+                lim_raw = f"Imin {lo_lim_f:.2f} – Imax {up_lim_f:.2f} mA"
             lim_badge_html = (
                 html.escape(tr_text(lim_raw))
                 .replace("Imin", "I<sub>min</sub>")
@@ -41266,10 +41468,34 @@ class TimelineViewMixin(ViewMixinHost):
 
         aw_mean = amp_c.get("awake_mean_ma")
         aw_med = amp_c.get("awake_median_ma")
+        aw_p25 = amp_c.get("awake_p25_ma")
+        aw_p75 = amp_c.get("awake_p75_ma")
+        aw_min = amp_c.get("awake_min_ma")
+        aw_max = amp_c.get("awake_max_ma")
         adbs_aw = amp_c.get("adbs_awake_mean_ma")
         cdbs_aw = amp_c.get("cdbs_awake_mean_ma")
         all_mean = float(amp_c.get("all_24h_mean_ma") or 0.0)
         m1_lbl = html.escape(tr_text("Mean Awake mA"))
+        if (
+            aw_mean is not None
+            and aw_med is not None
+            and aw_min is not None
+            and aw_p25 is not None
+            and aw_p75 is not None
+            and aw_max is not None
+        ):
+            m1_tip = tr_text(
+                "Average daytime stimulation current across awake bins. "
+                f"Awake range {float(aw_min):.2f}–{float(aw_max):.2f} mA "
+                f"(P25 {float(aw_p25):.2f} · Med {float(aw_med):.2f} · "
+                f"P75 {float(aw_p75):.2f} mA)."
+            )
+        else:
+            m1_tip = tr_text(
+                "Average daytime stimulation current across 10-minute "
+                "awake bins (with 24h reference below)."
+            )
+        m1_qhelp = cls._build_qhelp_badge(m1_tip, align="left")
         if aw_mean is not None and aw_med is not None:
             m1_val = html.escape(f"{float(aw_mean):.2f} mA")
             if adbs_aw is not None and cdbs_aw is not None:
@@ -41289,11 +41515,18 @@ class TimelineViewMixin(ViewMixinHost):
             m1_val = "—"
             m1_sub = html.escape(tr_text(f"24h Mean {all_mean:.2f} mA"))
 
-        if lim_src == "hardware_limits":
-            m2_lbl = (
-                html.escape(tr_text("Imax / Imin Pinning"))
-                .replace("Imin", "I<sub>min</sub>")
-                .replace("Imax", "I<sub>max</sub>")
+        if lo_lim_f is not None and up_lim_f is not None:
+            m2_lbl = html.escape(tr_text("Awake mA Distribution"))
+            m2_qhelp = cls._build_qhelp_badge(
+                tr_text(
+                    "Density of daytime 10-min mean mA from Imin (left) to "
+                    "Imax (right); dashed vertical line marks median. Imin / "
+                    "Imax count bins within tolerance τ = max(0.05 mA, 5% of "
+                    "span) of either rail; Mid is the remaining interior "
+                    "share between rails (10-min averages may include rapid "
+                    "transient swings)."
+                ),
+                align="center",
             )
             aw_imax = amp_c.get("awake_pct_at_imax")
             aw_imin = amp_c.get("awake_pct_at_imin")
@@ -41303,8 +41536,42 @@ class TimelineViewMixin(ViewMixinHost):
                 and aw_imin is not None
                 and aw_mod is not None
             ):
-                m2_val = html.escape(
-                    f"{float(aw_imax):.1f}% / {float(aw_imin):.1f}%"
+                m2_cell_cls = " dbs-residency-amp-cell--dist"
+                kde_svg = cls._build_amp_micro_kde_svg(
+                    amp_c.get("awake_kde_density"),
+                    amp_c.get("kde_rail_frac"),
+                    amp_c.get("awake_norm_median"),
+                    colorblind_safe=colorblind_safe,
+                )
+                scale_lo_html = (
+                    "I<sub>min</sub>(t)"
+                    if is_reprog_lim
+                    else html.escape(f"{lo_lim_f:.2f} mA")
+                )
+                scale_hi_html = (
+                    "I<sub>max</sub>(t)"
+                    if is_reprog_lim
+                    else html.escape(f"{up_lim_f:.2f} mA")
+                )
+                mid_lbl = html.escape(tr_text("Mid"))
+                rail_split_html = (
+                    '<div class="dbs-amp-rail-split">'
+                    '<span class="dbs-amp-rail-item">'
+                    '<span class="dbs-amp-rail-dot '
+                    'dbs-amp-rail-dot--imin"></span>'
+                    f"<span>I<sub>min</sub> <b>{float(aw_imin):.1f}%</b></span>"
+                    "</span>"
+                    '<span class="dbs-amp-rail-item">'
+                    '<span class="dbs-amp-rail-dot '
+                    'dbs-amp-rail-dot--mid"></span>'
+                    f"<span>{mid_lbl} <b>{float(aw_mod):.1f}%</b></span>"
+                    "</span>"
+                    '<span class="dbs-amp-rail-item">'
+                    '<span class="dbs-amp-rail-dot '
+                    'dbs-amp-rail-dot--imax"></span>'
+                    f"<span>I<sub>max</sub> <b>{float(aw_imax):.1f}%</b></span>"
+                    "</span>"
+                    "</div>"
                 )
                 aw_span_m2 = finite_float_val(amp_c.get("awake_span_ma"))
                 n_aw_m2 = int(finite_float_val(amp_c.get("n_amp_awake")) or 0)
@@ -41313,31 +41580,63 @@ class TimelineViewMixin(ViewMixinHost):
                     and aw_span_m2 is not None
                     and aw_span_m2 >= 0.25
                 ):
-                    m2_sub_raw = f"{float(aw_mod):.1f}% actively modulating"
+                    flat_note_html = ""
                 else:
                     span_disp = 0.0 if aw_span_m2 is None else aw_span_m2
-                    m2_sub_raw = (
-                        f"{float(aw_mod):.1f}% between limits "
-                        f"(Δ {span_disp:.2f} mA)"
+                    flat_txt = html.escape(
+                        tr_text(
+                            f"Flat / minimal variation (Δ {span_disp:.2f} mA)"
+                        )
                     )
-                m2_sub = html.escape(tr_text(m2_sub_raw))
+                    flat_note_html = (
+                        f'<div class="dbs-residency-amp-sub">{flat_txt}</div>'
+                    )
+                m2_body_html = (
+                    f"{kde_svg}"
+                    '<div class="dbs-amp-kde-scale">'
+                    f"<span>{scale_lo_html}</span>"
+                    f"<span>{scale_hi_html}</span>"
+                    "</div>"
+                    f"{rail_split_html}"
+                    f"{flat_note_html}"
+                )
             else:
+                m2_cell_cls = ""
                 all_imax = float(amp_c.get("all_24h_pct_at_imax") or 0.0)
                 all_imin = float(amp_c.get("all_24h_pct_at_imin") or 0.0)
-                m2_val = "—"
+                raw_all_mod = finite_float_val(
+                    amp_c.get("all_24h_pct_modulating")
+                )
+                all_mod = (
+                    round(max(0.0, 100.0 - all_imax - all_imin), 1)
+                    if raw_all_mod is None
+                    else raw_all_mod
+                )
                 m2_sub = (
                     html.escape(
                         tr_text(
-                            f"24h: {all_imax:.1f}% Imax · {all_imin:.1f}% Imin"
+                            f"24h: Imin {all_imin:.1f}% · Mid {all_mod:.1f}% · "
+                            f"Imax {all_imax:.1f}%"
                         )
                     )
                     .replace("Imin", "I<sub>min</sub>")
                     .replace("Imax", "I<sub>max</sub>")
                 )
+                m2_body_html = (
+                    '<div class="dbs-residency-amp-val">—</div>'
+                    f'<div class="dbs-residency-amp-sub">{m2_sub}</div>'
+                )
         else:
             m2_lbl = html.escape(tr_text("Awake mA Range"))
-            aw_min = amp_c.get("awake_min_ma")
-            aw_max = amp_c.get("awake_max_ma")
+            m2_qhelp = cls._build_qhelp_badge(
+                tr_text(
+                    "Observed min–max daytime stimulation current across "
+                    "10-minute awake bins (no hardware Imin / Imax bounds "
+                    "configured)."
+                ),
+                align="center",
+            )
+            m2_cell_cls = ""
             aw_span = amp_c.get("awake_span_ma")
             if (
                 aw_min is not None
@@ -41351,6 +41650,10 @@ class TimelineViewMixin(ViewMixinHost):
             else:
                 m2_val = "—"
                 m2_sub = html.escape(tr_text("No awake mA bins"))
+            m2_body_html = (
+                f'<div class="dbs-residency-amp-val">{m2_val}</div>'
+                f'<div class="dbs-residency-amp-sub">{m2_sub}</div>'
+            )
 
         raw_ah = h_info.get("awake_hours")
         hr_lo = (
@@ -41364,6 +41667,14 @@ class TimelineViewMixin(ViewMixinHost):
             else 22
         )
         m3_lbl = html.escape(tr_text(f"Sleep mA Δ ({hr_hi:02d}–{hr_lo:02d}h)"))
+        m3_qhelp = cls._build_qhelp_badge(
+            tr_text(
+                "Percent change in mean stimulation current from awake to "
+                "sleep window: 100 × (Night − Awake) / Awake. Negative values "
+                "indicate lower nocturnal output."
+            ),
+            align="right",
+        )
         slp_red = amp_c.get("sleep_reduction_pct")
         slp_mean = amp_c.get("sleep_mean_ma")
         if slp_red is not None and slp_mean is not None:
@@ -41449,15 +41760,19 @@ class TimelineViewMixin(ViewMixinHost):
         return render_html_template(
             ui_frags["residency_amp_coupling_strip"],
             amp_hdr_txt=amp_hdr_txt,
+            amp_hdr_qhelp=amp_hdr_qhelp,
             lim_badge_cls=lim_badge_cls,
             lim_badge_html=lim_badge_html,
             m1_lbl=m1_lbl,
+            m1_qhelp=m1_qhelp,
             m1_val=m1_val,
             m1_sub=m1_sub,
+            m2_cell_cls=m2_cell_cls,
             m2_lbl=m2_lbl,
-            m2_val=m2_val,
-            m2_sub=m2_sub,
+            m2_qhelp=m2_qhelp,
+            m2_body_html=m2_body_html,
             m3_lbl=m3_lbl,
+            m3_qhelp=m3_qhelp,
             m3_val=m3_val,
             m3_val_cls=m3_val_cls,
             m3_sub=m3_sub,
@@ -41520,7 +41835,11 @@ class TimelineViewMixin(ViewMixinHost):
             if bool(h_info.get("is_unconfigured_baseline")):
                 cards.append(
                     cls._build_unconfigured_cdbs_card_html(
-                        hemi, h_info, prop_map.get(hemi, {}), ui_frags
+                        hemi,
+                        h_info,
+                        prop_map.get(hemi, {}),
+                        ui_frags,
+                        colorblind_safe=cb_safe,
                     )
                 )
                 continue
@@ -41757,7 +42076,9 @@ class TimelineViewMixin(ViewMixinHost):
                 if has_sleep
                 else html.escape(tr_text("Night —"))
             )
-            amp_coupling_html = cls._build_amp_coupling_html(h_info, ui_frags)
+            amp_coupling_html = cls._build_amp_coupling_html(
+                h_info, ui_frags, colorblind_safe=cb_safe
+            )
             cards.append(
                 render_html_template(
                     ui_frags["residency_hemi_card"],
@@ -41852,6 +42173,8 @@ class TimelineViewMixin(ViewMixinHost):
         h_info: dict,
         p_info: dict,
         ui_frags: dict,
+        *,
+        colorblind_safe: bool = False,
     ) -> str:
         """Render one descriptive Open-Loop cDBS baseline card."""
         p_map = p_info if isinstance(p_info, dict) else {}
@@ -41961,7 +42284,9 @@ class TimelineViewMixin(ViewMixinHost):
             )
             iqr_lbl = f"Awake IQR: {iqr_v:.1f} a.u."
 
-        amp_coupling_html = cls._build_amp_coupling_html(h_info, ui_frags)
+        amp_coupling_html = cls._build_amp_coupling_html(
+            h_info, ui_frags, colorblind_safe=colorblind_safe
+        )
         guidance_html = cls._build_guidance_html(h_info)
         return render_html_template(
             ui_frags["residency_unconfigured_cdbs_card"],
@@ -42017,7 +42342,11 @@ class TimelineViewMixin(ViewMixinHost):
         prop_map = prop_hemis if isinstance(prop_hemis, dict) else {}
         cards = [
             cls._build_unconfigured_cdbs_card_html(
-                hemi, hemi_map[hemi], prop_map.get(hemi, {}), ui_frags
+                hemi,
+                hemi_map[hemi],
+                prop_map.get(hemi, {}),
+                ui_frags,
+                colorblind_safe=cb_safe,
             )
             for hemi in ordered_keys
             if isinstance(hemi_map[hemi], dict)

@@ -2379,6 +2379,8 @@ class TimelineProcessor(SignalPrimitivesMixin):
                 "n_amp_sleep": 0,
                 "awake_mean_ma": None,
                 "awake_median_ma": None,
+                "awake_p25_ma": None,
+                "awake_p75_ma": None,
                 "awake_min_ma": None,
                 "awake_max_ma": None,
                 "awake_span_ma": None,
@@ -2400,6 +2402,10 @@ class TimelineProcessor(SignalPrimitivesMixin):
                 "awake_pct_modulating": None,
                 "all_24h_pct_at_imax": None,
                 "all_24h_pct_at_imin": None,
+                "all_24h_pct_modulating": None,
+                "awake_kde_density": [],
+                "kde_rail_frac": None,
+                "awake_norm_median": None,
                 "latch_state": "unavailable",
                 "coupling_note": "",
             }
@@ -2417,6 +2423,12 @@ class TimelineProcessor(SignalPrimitivesMixin):
             awake_median_ma: float | None = round(
                 float(np.median(amp_awake)), 2
             )
+            awake_p25_ma: float | None = round(
+                float(np.percentile(amp_awake, 25)), 2
+            )
+            awake_p75_ma: float | None = round(
+                float(np.percentile(amp_awake, 75)), 2
+            )
             awake_min_ma: float | None = round(float(np.min(amp_awake)), 2)
             awake_max_ma: float | None = round(float(np.max(amp_awake)), 2)
             awake_span_ma: float | None = round(
@@ -2426,6 +2438,8 @@ class TimelineProcessor(SignalPrimitivesMixin):
             raw_awake_mean = 0.0
             awake_mean_ma = None
             awake_median_ma = None
+            awake_p25_ma = None
+            awake_p75_ma = None
             awake_min_ma = None
             awake_max_ma = None
             awake_span_ma = None
@@ -2486,11 +2500,12 @@ class TimelineProcessor(SignalPrimitivesMixin):
             tol_24 = np.maximum(0.05, 0.05 * (u_24 - l_24))
             at_max_24 = a_24 >= (u_24 - tol_24)
             at_min_24 = (~at_max_24) & (a_24 <= (l_24 + tol_24))
-            all_24h_pct_at_imax: float | None = round(
-                float(100.0 * np.mean(at_max_24)), 1
-            )
-            all_24h_pct_at_imin: float | None = round(
-                float(100.0 * np.mean(at_min_24)), 1
+            pct_max_24 = round(float(100.0 * np.mean(at_max_24)), 1)
+            pct_min_24 = round(float(100.0 * np.mean(at_min_24)), 1)
+            all_24h_pct_at_imax: float | None = pct_max_24
+            all_24h_pct_at_imin: float | None = pct_min_24
+            all_24h_pct_modulating: float | None = round(
+                max(0.0, 100.0 - pct_max_24 - pct_min_24), 1
             )
 
             lim_aw_m = lim_valid_m & v_awake
@@ -2498,7 +2513,8 @@ class TimelineProcessor(SignalPrimitivesMixin):
                 a_aw = v_amp[lim_aw_m]
                 u_aw = u_amp_col[lim_aw_m]
                 l_aw = l_amp_col[lim_aw_m]
-                tol_aw = np.maximum(0.05, 0.05 * (u_aw - l_aw))
+                span_aw = u_aw - l_aw
+                tol_aw = np.maximum(0.05, 0.05 * span_aw)
                 at_max_aw = a_aw >= (u_aw - tol_aw)
                 at_min_aw = (~at_max_aw) & (a_aw <= (l_aw + tol_aw))
                 pct_max_aw = round(float(100.0 * np.mean(at_max_aw)), 1)
@@ -2508,10 +2524,41 @@ class TimelineProcessor(SignalPrimitivesMixin):
                 awake_pct_modulating: float | None = round(
                     max(0.0, 100.0 - pct_max_aw - pct_min_aw), 1
                 )
+                u_pos = np.clip((a_aw - l_aw) / span_aw, 0.0, 1.0)
+                bw_u = float(
+                    np.clip(
+                        1.06 * float(np.std(u_pos)) * (len(u_pos) ** -0.2),
+                        0.045,
+                        0.14,
+                    )
+                )
+                hist_w, _ = np.histogram(
+                    u_pos,
+                    bins=49,
+                    range=(-1.0 / 96.0, 1.0 + 1.0 / 96.0),
+                )
+                bin_x = np.linspace(0.0, 1.0, 49)
+                kde_grid = np.linspace(0.0, 1.0, 25)
+                diff = (kde_grid[:, None] - bin_x[None, :]) / bw_u
+                raw_kde = np.exp(-0.5 * (diff * diff)) @ hist_w.astype(float)
+                peak_kde = float(np.max(raw_kde))
+                awake_kde_density: list[float] = [
+                    round(float(v / peak_kde), 3) for v in raw_kde
+                ]
+                kde_rail_frac: float | None = round(
+                    float(np.clip(np.median(tol_aw / span_aw), 0.05, 0.45)),
+                    3,
+                )
+                awake_norm_median: float | None = round(
+                    float(np.median(u_pos)), 3
+                )
             else:
                 awake_pct_at_imax = None
                 awake_pct_at_imin = None
                 awake_pct_modulating = None
+                awake_kde_density = []
+                kde_rail_frac = None
+                awake_norm_median = None
         else:
             limits_source = "none"
             lower_limit_ma = None
@@ -2526,6 +2573,10 @@ class TimelineProcessor(SignalPrimitivesMixin):
             awake_pct_modulating = None
             all_24h_pct_at_imax = None
             all_24h_pct_at_imin = None
+            all_24h_pct_modulating = None
+            awake_kde_density = []
+            kde_rail_frac = None
+            awake_norm_median = None
 
         hold_ref = (
             contemp_awake
@@ -2578,6 +2629,8 @@ class TimelineProcessor(SignalPrimitivesMixin):
             "n_amp_sleep": n_amp_sleep,
             "awake_mean_ma": awake_mean_ma,
             "awake_median_ma": awake_median_ma,
+            "awake_p25_ma": awake_p25_ma,
+            "awake_p75_ma": awake_p75_ma,
             "awake_min_ma": awake_min_ma,
             "awake_max_ma": awake_max_ma,
             "awake_span_ma": awake_span_ma,
@@ -2599,6 +2652,10 @@ class TimelineProcessor(SignalPrimitivesMixin):
             "awake_pct_modulating": awake_pct_modulating,
             "all_24h_pct_at_imax": all_24h_pct_at_imax,
             "all_24h_pct_at_imin": all_24h_pct_at_imin,
+            "all_24h_pct_modulating": all_24h_pct_modulating,
+            "awake_kde_density": awake_kde_density,
+            "kde_rail_frac": kde_rail_frac,
+            "awake_norm_median": awake_norm_median,
             "latch_state": latch_state,
             "coupling_note": coupling_note,
         }
